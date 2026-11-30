@@ -5,12 +5,12 @@ const { createCrudRouter } = require('./routeFactory');
 const { requireAuth, requireRole } = require('../middlewares/auth');
 
 const router = express.Router();
-const managementRoles = requireRole('admin', 'manager', 'stock_manager');
+const managementRoles = requireRole('admin', 'manager');
 const adminOnly = requireRole('admin');
 const cashierRoles = requireRole('admin', 'manager', 'caisse', 'caissier');
 	const orderRoles = requireRole('admin', 'manager', 'caisse', 'caissier', 'water', 'barman', 'hotesse', 'serveur');
 	const createOrderRoles = requireRole('admin', 'manager', 'caisse', 'caissier', 'water', 'barman', 'hotesse', 'serveur');
-const tableRoles = requireRole('admin', 'manager', 'stock_manager', 'water', 'barman', 'caisse', 'caissier');
+const tableRoles = requireRole('admin', 'manager', 'water', 'barman', 'caisse', 'caissier');
 
 const orderStatusRoles = (req, res, next) => {
 	const statut = String(req.body?.statut || '').toUpperCase();
