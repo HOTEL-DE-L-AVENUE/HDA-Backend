@@ -78,6 +78,11 @@ async function start() {
     await checkConnection();
     await runDatabaseMigrations();
     const server = app.listen(PORT, () => console.log(`[server] API HDA démarrée sur http://localhost:${PORT}/api`));
+    // Catch asynchronous bind errors such as EADDRINUSE before starting background jobs.
+    await new Promise((resolve, reject) => {
+      server.once('listening', resolve);
+      server.once('error', reject);
+    });
     // Pas de délai maximal pour recevoir le corps d'une requête : les pièces jointes RH
     // n'ont pas de limite de taille et peuvent prendre plus de 5 min (défaut Node) à envoyer.
     // Le délai de réception des en-têtes (headersTimeout) reste actif.
@@ -89,7 +94,11 @@ async function start() {
     // Actualise le statut des chambres en fonction de la date d'arrivée prévue.
     startRoomReservationStatusSync();
   } catch (err) {
-    console.error('[server] Échec de démarrage :', err.message);
+    if (err.code === 'EADDRINUSE') {
+      console.error(`[server] Le port ${PORT} est déjà utilisé. Arrête l'autre serveur (Ctrl+C) ou définis PORT dans HDA-Backend/.env.`);
+    } else {
+      console.error('[server] Échec de démarrage :', err.message);
+    }
     process.exit(1);
   }
 }
