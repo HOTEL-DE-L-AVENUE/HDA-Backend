@@ -730,6 +730,9 @@ async function updateBarOrderStatus(id, statut, moyenPaiement, actorRole = null)
     if (role && statut === 'ENCAISSEE' && !['admin', 'manager', 'caisse', 'caissier'].includes(role)) {
       throw ApiError.forbidden('Votre rôle ne peut pas encaisser cette commande.');
     }
+    if (currentStatus === 'EN_PREPARATION' && statut === 'SERVIE') {
+      throw ApiError.badRequest('La commande doit d’abord être marquée comme prête avant de pouvoir être servie.');
+    }
     if (statut === 'ANNULEE') {
       if (!['EN_ATTENTE', 'EN_PREPARATION'].includes(currentStatus)) {
         throw ApiError.badRequest('Seules les commandes en attente ou en cours peuvent être annulées.');
@@ -770,13 +773,6 @@ async function updateBarOrderStatus(id, statut, moyenPaiement, actorRole = null)
     }
 
     let expectedStatus = allowedTransitions[currentStatus];
-    if (
-      currentStatus === 'EN_PREPARATION'
-      && statut === 'SERVIE'
-      && ['hotesse', 'serveur', 'caisse', 'caissier'].includes(role)
-    ) {
-      expectedStatus = 'SERVIE';
-    }
     if (expectedStatus !== statut) {
       throw ApiError.badRequest('Transition de statut de commande invalide.');
     }
