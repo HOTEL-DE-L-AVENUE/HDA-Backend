@@ -69,6 +69,7 @@ function mapReport(row) {
       c1: numberValue(row.financial_c1),
       mvola: numberValue(row.financial_mvola),
       tpe: numberValue(row.financial_tpe),
+      orangeMoney: numberValue(storedDetails.metrics?.orangeMoney),
       gratuit: numberValue(row.free_total),
       tableOccupee: numberValue(row.tables_occupied),
       np: numberValue(row.financial_np),
@@ -130,7 +131,7 @@ async function saveRestaurantReport({ reportDate, personnel, manual, metrics, cr
       JSON.stringify({ details: manual.gratuit || '' }),
       numberValue(metrics.gratuit),
       numberValue(metrics.tableOccupee),
-      JSON.stringify({ manual }),
+      JSON.stringify({ manual, metrics: { orangeMoney: numberValue(metrics.orangeMoney) } }),
       createdBy ?? null,
     ]
   );

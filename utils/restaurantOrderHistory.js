@@ -47,6 +47,12 @@ function buildRestaurantHistoryResponse(paymentRows, itemRows) {
     montant: Number(payment.montant || 0),
     moyen_paiement: payment.moyen_paiement || null,
     table_numero: payment.table_numero || null,
+    payment_group_id: Number(payment.payment_group_id || payment.payment_id),
+    reversal_of_payment_id: payment.reversal_of_payment_id ? Number(payment.reversal_of_payment_id) : null,
+    correction_of_payment_id: payment.correction_of_payment_id ? Number(payment.correction_of_payment_id) : null,
+    correction_reason: payment.correction_reason || null,
+    is_reversed: Boolean(Number(payment.is_reversed)),
+    can_correct: Boolean(payment.can_correct),
     items: itemsByOrder.get(Number(payment.order_id)) || [],
   }));
 

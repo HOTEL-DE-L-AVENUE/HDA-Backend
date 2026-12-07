@@ -3,6 +3,16 @@ const { createOrder, ensureBarTransactionsSchema } = require('./barTransaction.m
 const stockModel = require('./stockModel');
 const ApiError = require('../utils/ApiError');
 const restaurantModel = require('./restaurantModel');
+const {
+  ensureBarOrderPaymentSchema,
+  listBarOrderPayments,
+} = require('./barOrderPayment.model');
+const {
+  getBarOrderVisibilityFilter,
+  canAppendToBarOrder,
+  canCancelBarOrder,
+  canHardDeleteBarOrder,
+} = require('../utils/barOrderAccess');
 
 const isRestaurantItem = (item) => String(item.source_module || '').toUpperCase() === 'RESTAURANT';
 
@@ -149,16 +159,20 @@ async function ensureBarOrderTables() {
   }
 }
 
-async function listBarOrders({ createdBy } = {}) {
+async function listBarOrders({ createdBy, user } = {}) {
   await ensureBarOrderTables();
   const hasCreatorFilter = createdBy !== undefined && createdBy !== null;
+  const visibility = user ? getBarOrderVisibilityFilter(user) : { sql: '1 = 1', values: [] };
+  const whereValues = [...visibility.values];
+  if (hasCreatorFilter) whereValues.push(createdBy);
+  const creatorPredicate = hasCreatorFilter ? ' AND bo.created_by = ?' : '';
   const [orders] = await pool.query(
     `SELECT bo.*, u.nom AS creator_nom, u.prenom AS creator_prenom
        FROM bar_orders bo
        LEFT JOIN users u ON u.id_admin = bo.created_by
-      WHERE bo.statut <> 'CLOTUREE'${hasCreatorFilter ? ' AND bo.created_by = ?' : ''}
+      WHERE bo.statut <> 'CLOTUREE' AND (${visibility.sql})${creatorPredicate}
       ORDER BY bo.created_at DESC`,
-    hasCreatorFilter ? [createdBy] : []
+    whereValues
   );
   const orderIds = orders.map((order) => order.id);
   if (!orderIds.length) return [];
@@ -175,31 +189,40 @@ async function listBarOrders({ createdBy } = {}) {
     grouped[orderId].push(item);
   }
 
-  return orders.map((order) => ({
-    id: order.id,
-    client: order.client_name,
-    table: Number(order.table_id),
-    nombre_personnes: Number(order.nombre_personnes || 1),
-    moyen_paiement: order.moyen_paiement || 'ESPECES',
-    observation: order.observation || '',
-    statut: order.statut,
-    total: Number(order.montant_total || 0),
-    created_by: order.created_by ?? null,
-    creator_nom: order.creator_nom || null,
-    creator_prenom: order.creator_prenom || null,
-    created_at: order.created_at,
-    hotel_reservation_id: order.hotel_reservation_id ?? null,
-    room_id: order.room_id ?? null,
-    room_guest_name: order.room_guest_name || null,
-    room_account_paid: Boolean(order.room_account_paid),
-    items: (grouped[order.id] || []).map((item) => ({
-      product_id: item.source_product_id == null ? undefined : Number(item.source_product_id),
-      source_module: item.source_module || 'BAR',
-      nom: item.nom,
-      quantite: Number(item.quantite || 1),
-      prix: Number(item.prix || 0),
-    })),
-  }));
+  const paymentMap = await listBarOrderPayments(orderIds);
+  return orders.map((order) => {
+    const total = Number(order.montant_total || 0);
+    const payments = paymentMap.get(Number(order.id)) || [];
+    const paid = payments.reduce((sum, payment) => sum + Number(payment.montant || 0), 0);
+    return {
+      id: order.id,
+      client: order.client_name,
+      table: Number(order.table_id),
+      nombre_personnes: Number(order.nombre_personnes || 1),
+      moyen_paiement: order.moyen_paiement || 'ESPECES',
+      observation: order.observation || '',
+      statut: order.statut,
+      total,
+      montant_paye: paid,
+      solde_restant: Math.max(0, total - paid),
+      payments,
+      created_by: order.created_by ?? null,
+      creator_nom: order.creator_nom || null,
+      creator_prenom: order.creator_prenom || null,
+      created_at: order.created_at,
+      hotel_reservation_id: order.hotel_reservation_id ?? null,
+      room_id: order.room_id ?? null,
+      room_guest_name: order.room_guest_name || null,
+      room_account_paid: Boolean(order.room_account_paid),
+      items: (grouped[order.id] || []).map((item) => ({
+        product_id: item.source_product_id == null ? undefined : Number(item.source_product_id),
+        source_module: item.source_module || 'BAR',
+        nom: item.nom,
+        quantite: Number(item.quantite || 1),
+        prix: Number(item.prix || 0),
+      })),
+    };
+  });
 }
 
 async function listBarHistory() {
@@ -216,6 +239,7 @@ async function listBarHistory() {
   const [items] = await pool.query('SELECT * FROM bar_order_items WHERE order_id IN (?) ORDER BY id ASC', [orderIds]);
   const grouped = {};
   for (const item of items) (grouped[item.order_id] ||= []).push(item);
+  const paymentMap = await listBarOrderPayments(orderIds);
   return orders.map((order) => ({
     id: order.id,
     client: order.client_name,
@@ -225,6 +249,7 @@ async function listBarHistory() {
     observation: order.observation || '',
     statut: order.statut,
     total: Number(order.montant_total || 0),
+    payments: paymentMap.get(Number(order.id)) || [],
     created_by: order.created_by ?? null,
     creator_nom: order.creator_nom || null,
     creator_prenom: order.creator_prenom || null,
@@ -242,6 +267,35 @@ async function listBarHistory() {
       prix: Number(item.prix || 0),
     })),
   }));
+}
+
+async function getActiveBarOrderByTable(tableId) {
+  const orders = await listBarOrders();
+  return orders.find((order) => (
+    Number(order.table) === Number(tableId)
+    && canAppendToBarOrder(order.statut)
+  )) || null;
+}
+
+async function appendItemsToActiveBarOrder(tableId, items, actorRole = null) {
+  const activeOrder = await getActiveBarOrderByTable(tableId);
+  if (!activeOrder) {
+    throw ApiError.conflict('Aucune commande active ne peut recevoir des articles sur cette table.');
+  }
+  return updateBarOrder(activeOrder.id, {
+    clientName: activeOrder.client,
+    tableId: activeOrder.table,
+    nombrePersonnes: activeOrder.nombre_personnes,
+    moyenPaiement: activeOrder.moyen_paiement,
+    observation: activeOrder.observation,
+    hotelReservationId: activeOrder.hotel_reservation_id,
+    roomId: activeOrder.room_id,
+    roomGuestName: activeOrder.room_guest_name,
+    roomAccountPaid: activeOrder.room_account_paid,
+    items: [...activeOrder.items, ...(items || [])],
+    actorRole,
+    appendOnly: true,
+  });
 }
 
 async function createBarOrder({ clientName, tableId, nombrePersonnes = 1, moyenPaiement = 'ESPECES', observation = '', items, createdBy = null, hotelReservationId = null, roomId = null, roomGuestName = null, roomAccountPaid = false }) {
@@ -379,13 +433,16 @@ async function createBarOrder({ clientName, tableId, nombrePersonnes = 1, moyenP
   });
 }
 
-async function updateBarOrder(id, { clientName, tableId, nombrePersonnes = 1, moyenPaiement = 'ESPECES', observation = '', items, createdBy, actorRole = null, hotelReservationId = null, roomId = null, roomGuestName = null, roomAccountPaid = false }) {
+async function updateBarOrder(id, { clientName, tableId, nombrePersonnes = 1, moyenPaiement = 'ESPECES', observation = '', items, createdBy, actorRole = null, appendOnly = false, hotelReservationId = null, roomId = null, roomGuestName = null, roomAccountPaid = false }) {
   await ensureBarOrderTables();
   await ensureBarTransactionsSchema();
 
   return withTransaction(async (conn) => {
     const [orders] = await conn.query('SELECT * FROM bar_orders WHERE id = ? FOR UPDATE', [id]);
     if (!orders.length) return null;
+    if (!canAppendToBarOrder(orders[0].statut)) {
+      throw ApiError.conflict('Une commande encaissée ou annulée ne peut plus être modifiée.');
+    }
     const previousTableId = orders[0].table_id ? Number(orders[0].table_id) : null;
     const nextTableId = tableId !== undefined ? (tableId ? Number(tableId) : null) : previousTableId;
     if (nextTableId && nextTableId !== previousTableId) {
@@ -410,7 +467,7 @@ async function updateBarOrder(id, { clientName, tableId, nombrePersonnes = 1, mo
     );
 
     const addOnlyRoles = ['caisse', 'caissier', 'hotesse', 'serveur'];
-    const isAddOnlyRole = addOnlyRoles.includes(String(actorRole || '').toLowerCase());
+    const isAddOnlyRole = appendOnly || addOnlyRoles.includes(String(actorRole || '').toLowerCase());
     if (isAddOnlyRole && (items || []).some((item) => !Number.isFinite(Number(item.quantite ?? 1)) || Number(item.quantite ?? 1) <= 0)) {
       throw ApiError.forbidden('Vous pouvez ajouter des articles, mais pas retirer ou modifier ceux de la commande.');
     }
@@ -505,15 +562,18 @@ async function updateBarOrder(id, { clientName, tableId, nombrePersonnes = 1, mo
 
     if (!additions.length) {
       const currentOrder = orders[0];
-      const clientValue = clientName !== undefined ? (clientName || null) : currentOrder.client_name;
-      const tableValue = tableId !== undefined ? (tableId || null) : currentOrder.table_id;
-      const guestValue = Number(nombrePersonnes || currentOrder.nombre_personnes || 1);
-      const paymentValue = moyenPaiement || currentOrder.moyen_paiement || 'ESPECES';
-      const observationValue = observation !== undefined ? (observation || null) : currentOrder.observation || null;
-      const hotelReservationValue = hotelReservationId !== null ? (hotelReservationId ?? null) : currentOrder.hotel_reservation_id ?? null;
-      const roomIdValue = roomId !== null ? (roomId ?? null) : currentOrder.room_id ?? null;
-      const roomGuestNameValue = roomGuestName !== null ? (roomGuestName || null) : currentOrder.room_guest_name ?? null;
-      const roomAccountPaidValue = roomAccountPaid !== false ? (roomAccountPaid ? 1 : 0) : (currentOrder.room_account_paid ? 1 : 0);
+      const clientValue = isAddOnlyRole ? currentOrder.client_name : clientName !== undefined ? (clientName || null) : currentOrder.client_name;
+      const tableValue = isAddOnlyRole ? currentOrder.table_id : tableId !== undefined ? (tableId || null) : currentOrder.table_id;
+      const guestValue = isAddOnlyRole ? Number(currentOrder.nombre_personnes || 1) : Number(nombrePersonnes || currentOrder.nombre_personnes || 1);
+      const paymentValue = isAddOnlyRole ? currentOrder.moyen_paiement : moyenPaiement || currentOrder.moyen_paiement || 'ESPECES';
+      const observationValue = isAddOnlyRole ? currentOrder.observation : observation !== undefined ? (observation || null) : currentOrder.observation || null;
+      const nextStatus = additions.length > 0 && ['PRETE', 'SERVIE'].includes(String(currentOrder.statut).toUpperCase())
+        ? 'EN_PREPARATION'
+        : currentOrder.statut;
+      const hotelReservationValue = isAddOnlyRole ? currentOrder.hotel_reservation_id : hotelReservationId !== null ? (hotelReservationId ?? null) : currentOrder.hotel_reservation_id ?? null;
+      const roomIdValue = isAddOnlyRole ? currentOrder.room_id : roomId !== null ? (roomId ?? null) : currentOrder.room_id ?? null;
+      const roomGuestNameValue = isAddOnlyRole ? currentOrder.room_guest_name : roomGuestName !== null ? (roomGuestName || null) : currentOrder.room_guest_name ?? null;
+      const roomAccountPaidValue = isAddOnlyRole ? (currentOrder.room_account_paid ? 1 : 0) : roomAccountPaid !== false ? (roomAccountPaid ? 1 : 0) : (currentOrder.room_account_paid ? 1 : 0);
       await conn.query(
         'UPDATE bar_orders SET client_name = ?, table_id = ?, nombre_personnes = ?, moyen_paiement = ?, observation = ?, hotel_reservation_id = ?, room_id = ?, room_guest_name = ?, room_account_paid = ? WHERE id = ?',
         [clientValue, tableValue, guestValue, paymentValue, observationValue, hotelReservationValue, roomIdValue, roomGuestNameValue, roomAccountPaidValue, id]
@@ -559,15 +619,22 @@ async function updateBarOrder(id, { clientName, tableId, nombrePersonnes = 1, mo
     const currentOrder = orders[0];
     const nextTotal = Number(currentOrder.montant_total || 0) + totalNewItems;
 
-    const clientValue = clientName !== undefined ? (clientName || null) : currentOrder.client_name;
-    const tableValue = tableId !== undefined ? (tableId || null) : currentOrder.table_id;
-    const guestValue = Number(nombrePersonnes || currentOrder.nombre_personnes || 1);
-    const paymentValue = moyenPaiement || currentOrder.moyen_paiement || 'ESPECES';
-    const observationValue = observation !== undefined ? (observation || null) : currentOrder.observation || null;
+    const clientValue = isAddOnlyRole ? currentOrder.client_name : clientName !== undefined ? (clientName || null) : currentOrder.client_name;
+    const tableValue = isAddOnlyRole ? currentOrder.table_id : tableId !== undefined ? (tableId || null) : currentOrder.table_id;
+    const guestValue = isAddOnlyRole ? Number(currentOrder.nombre_personnes || 1) : Number(nombrePersonnes || currentOrder.nombre_personnes || 1);
+    const paymentValue = isAddOnlyRole ? currentOrder.moyen_paiement : moyenPaiement || currentOrder.moyen_paiement || 'ESPECES';
+    const observationValue = isAddOnlyRole ? currentOrder.observation : observation !== undefined ? (observation || null) : currentOrder.observation || null;
+    const hotelReservationValue = isAddOnlyRole ? currentOrder.hotel_reservation_id : hotelReservationId !== null ? (hotelReservationId ?? null) : currentOrder.hotel_reservation_id ?? null;
+    const roomIdValue = isAddOnlyRole ? currentOrder.room_id : roomId !== null ? (roomId ?? null) : currentOrder.room_id ?? null;
+    const roomGuestNameValue = isAddOnlyRole ? currentOrder.room_guest_name : roomGuestName !== null ? (roomGuestName || null) : currentOrder.room_guest_name ?? null;
+    const roomAccountPaidValue = isAddOnlyRole ? (currentOrder.room_account_paid ? 1 : 0) : roomAccountPaid !== false ? (roomAccountPaid ? 1 : 0) : (currentOrder.room_account_paid ? 1 : 0);
+    const nextStatus = additions.length > 0 && ['PRETE', 'SERVIE'].includes(String(currentOrder.statut).toUpperCase())
+      ? 'EN_PREPARATION'
+      : currentOrder.statut;
 
     await conn.query(
-      'UPDATE bar_orders SET client_name = ?, table_id = ?, nombre_personnes = ?, moyen_paiement = ?, observation = ?, montant_total = ? WHERE id = ?',
-      [clientValue, tableValue, guestValue, paymentValue, observationValue, nextTotal, id]
+      'UPDATE bar_orders SET client_name = ?, table_id = ?, nombre_personnes = ?, moyen_paiement = ?, observation = ?, hotel_reservation_id = ?, room_id = ?, room_guest_name = ?, room_account_paid = ?, montant_total = ?, statut = ? WHERE id = ?',
+      [clientValue, tableValue, guestValue, paymentValue, observationValue, hotelReservationValue, roomIdValue, roomGuestNameValue, roomAccountPaidValue, nextTotal, nextStatus, id]
     );
     if (previousTableId && previousTableId !== nextTableId) await releaseBarTableIfFree(conn, previousTableId, id);
     if (nextTableId) await conn.query('UPDATE bar_tables SET statut = "OCCUPEE" WHERE id = ?', [nextTableId]);
@@ -639,7 +706,7 @@ async function updateBarOrder(id, { clientName, tableId, nombrePersonnes = 1, mo
       nombre_personnes: Number(guestValue),
       moyen_paiement: paymentValue,
       observation: observationValue || '',
-      statut: currentOrder.statut,
+      statut: nextStatus,
       total: Number(nextTotal),
       created_at: currentOrder.created_at,
       items: normalizedItems.map((item) => ({
@@ -656,10 +723,22 @@ async function updateBarOrder(id, { clientName, tableId, nombrePersonnes = 1, mo
 async function deleteBarOrder(id) {
   await ensureBarOrderTables();
   await ensureBarTransactionsSchema();
+  await ensureBarOrderPaymentSchema();
 
   return withTransaction(async (conn) => {
-    const [orders] = await conn.query('SELECT id, table_id FROM bar_orders WHERE id = ? FOR UPDATE', [id]);
+    const [orders] = await conn.query('SELECT id, table_id, statut FROM bar_orders WHERE id = ? FOR UPDATE', [id]);
     if (!orders.length) return false;
+
+    const [[paymentRows]] = await conn.query(
+      'SELECT COUNT(*) AS count FROM bar_order_payments WHERE order_id = ?',
+      [id]
+    );
+    if (!canHardDeleteBarOrder({
+      statut: orders[0].statut,
+      has_payment_rows: Number(paymentRows.count) > 0,
+    })) {
+      throw ApiError.conflict('Une commande payée ou ayant un historique de paiement ne peut pas être supprimée.');
+    }
 
     const [restaurantItems] = await conn.query(
       "SELECT source_module, source_product_id, quantite FROM bar_order_items WHERE order_id = ? AND source_module = 'RESTAURANT'",
@@ -693,10 +772,16 @@ async function deleteBarOrder(id) {
   });
 }
 
-async function updateBarOrderStatus(id, statut, moyenPaiement, actorRole = null) {
+async function updateBarOrderStatus(id, statut, moyenPaiement, actor = null) {
   await ensureBarOrderTables();
-  if (statut === 'ANNULEE') await stockModel.ensureBarStockMovementsSchema();
-  const role = String(actorRole || '').toLowerCase();
+  if (statut === 'ANNULEE') {
+    await stockModel.ensureBarStockMovementsSchema();
+    await ensureBarOrderPaymentSchema();
+  }
+  if (statut === 'ENCAISSEE') {
+    throw ApiError.conflict('L’encaissement doit être enregistré avec ses montants et modes de paiement.');
+  }
+  const role = String(typeof actor === 'string' ? actor : actor?.role || '').toLowerCase();
   const isCashier = ['caisse', 'caissier'].includes(role);
   const isPreparationRole = ['admin', 'manager', 'barman', 'water', 'hotesse', 'serveur', 'caisse', 'caissier'].includes(role);
   const isServingRole = ['admin', 'manager', 'hotesse', 'serveur', 'caisse', 'caissier'].includes(role);
@@ -704,12 +789,11 @@ async function updateBarOrderStatus(id, statut, moyenPaiement, actorRole = null)
     EN_ATTENTE: 'EN_PREPARATION',
     EN_PREPARATION: 'PRETE',
     PRETE: 'SERVIE',
-    SERVIE: 'ENCAISSEE',
   };
 
   return withTransaction(async (conn) => {
     const [orders] = await conn.query(
-      'SELECT id, table_id, statut, moyen_paiement FROM bar_orders WHERE id = ? FOR UPDATE',
+      'SELECT id, table_id, statut, moyen_paiement, created_by FROM bar_orders WHERE id = ? FOR UPDATE',
       [id]
     );
     if (!orders.length) return null;
@@ -727,15 +811,33 @@ async function updateBarOrderStatus(id, statut, moyenPaiement, actorRole = null)
     if (role && statut === 'SERVIE' && !isServingRole) {
       throw ApiError.forbidden('Votre rôle ne peut pas marquer cette commande comme servie.');
     }
-    if (role && statut === 'ENCAISSEE' && !['admin', 'manager', 'caisse', 'caissier'].includes(role)) {
-      throw ApiError.forbidden('Votre rôle ne peut pas encaisser cette commande.');
-    }
     if (currentStatus === 'EN_PREPARATION' && statut === 'SERVIE') {
       throw ApiError.badRequest('La commande doit d’abord être marquée comme prête avant de pouvoir être servie.');
     }
     if (statut === 'ANNULEE') {
-      if (!['EN_ATTENTE', 'EN_PREPARATION'].includes(currentStatus)) {
-        throw ApiError.badRequest('Seules les commandes en attente ou en cours peuvent être annulées.');
+      const [[paymentSummary]] = await conn.query(
+        `SELECT COUNT(*) AS count
+           FROM bar_order_payments payment
+          WHERE payment.order_id = ?
+            AND payment.montant > 0
+            AND payment.reversal_of_payment_id IS NULL
+            AND NOT EXISTS (
+              SELECT 1 FROM bar_order_payments reversal
+               WHERE reversal.reversal_of_payment_id = payment.id
+            )`,
+        [id]
+      );
+      if (Number(paymentSummary.count) > 0) {
+        throw ApiError.conflict('Cette commande a déjà été encaissée partiellement ; remboursez ou régularisez le paiement avant de l’annuler.');
+      }
+      if (['ENCAISSEE', 'CLOTUREE', 'ANNULEE'].includes(String(currentStatus).toUpperCase())) {
+        throw ApiError.conflict('Cette commande ne peut plus être annulée.');
+      }
+      if (!canCancelBarOrder({
+        ...orders[0],
+        has_payments: Number(paymentSummary.count) > 0,
+      }, typeof actor === 'string' ? { role: actor } : actor)) {
+        throw ApiError.forbidden('Seule l’hôtesse ou le serveur propriétaire peut annuler une commande en attente ; le manager ou l’admin peut annuler une commande impayée.');
       }
 
       const [orderItems] = await conn.query(
@@ -840,6 +942,8 @@ module.exports = {
   listBarOrders,
   listBarHistory,
   createBarOrder,
+  getActiveBarOrderByTable,
+  appendItemsToActiveBarOrder,
   updateBarOrder,
   deleteBarOrder,
   updateBarOrderStatus,

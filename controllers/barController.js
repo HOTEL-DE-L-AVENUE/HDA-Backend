@@ -5,7 +5,21 @@ const { BarSessions, sessionStats } = require('../models/barSession.model');
 const barProductModel = require('../models/barProduct.model');
 const { addTransaction } = require('../models/barTransaction.model');
 const { getBarReport, saveBarReport } = require('../models/barReport.model');
-const { listBarOrders, listBarHistory, createBarOrder, updateBarOrder, deleteBarOrder, updateBarOrderStatus, closeAllBarOrders } = require('../models/barOrder.model');
+const {
+  listBarOrders,
+  listBarHistory,
+  createBarOrder,
+  appendItemsToActiveBarOrder,
+  updateBarOrder,
+  deleteBarOrder,
+  updateBarOrderStatus,
+  closeAllBarOrders,
+} = require('../models/barOrder.model');
+const {
+  getBarOrderPaymentHistory,
+  recordBarOrderPayments,
+  correctBarOrderPayment,
+} = require('../models/barOrderPayment.model');
 const { getProductHistory } = require('../models/barProductHistory.model');
 const barEquipmentModel = require('../models/barEquipment.model');
 const { createCrudController } = require('./controllerFactory');
@@ -189,10 +203,13 @@ async function listTransactionsHandler(req, res) {
   const { pool } = require('../config/db');
   const [rows] = await pool.query(
     `SELECT t.*, bp.nom, bp.prix, bp.categorie,
-            bo.client_name, bo.moyen_paiement
+            bo.client_name, bo.moyen_paiement, bt.numero AS table_numero,
+            u.nom AS creator_nom, u.prenom AS creator_prenom
      FROM bar_transactions t
      JOIN bar_products bp ON bp.id = t.product_id
      JOIN bar_orders bo ON bo.id = t.order_id
+     LEFT JOIN bar_tables bt ON bt.id = bo.table_id
+     LEFT JOIN users u ON u.id_admin = bo.created_by
      WHERE t.statut = 'PAYEE'
      ORDER BY t.created_at DESC LIMIT 50`
   );
@@ -200,7 +217,7 @@ async function listTransactionsHandler(req, res) {
 }
 
 async function listBarOrdersHandler(req, res) {
-  const orders = await listBarOrders();
+  const orders = await listBarOrders({ user: req.user });
   return ok(res, orders);
 }
 
@@ -291,6 +308,16 @@ async function createBarOrderHandler(req, res) {
   return created(res, order);
 }
 
+async function appendActiveTableItemsHandler(req, res) {
+  const tableId = Number(req.params.tableId);
+  if (!Number.isSafeInteger(tableId) || tableId <= 0) {
+    throw ApiError.badRequest('Identifiant de table invalide.');
+  }
+  const normalized = normalizeBarOrderRequest({ table: tableId, items: req.body?.items });
+  const order = await appendItemsToActiveBarOrder(tableId, normalized.items, req.user?.role);
+  return ok(res, order);
+}
+
 async function updateBarOrderHandler(req, res) {
   const normalized = normalizeBarOrderRequest(req.body || {}, { allowMissingTable: true });
   const order = await updateBarOrder(req.params.id, {
@@ -326,9 +353,46 @@ async function updateBarOrderStatusHandler(req, res) {
   if (!['EN_ATTENTE', 'EN_PREPARATION', 'PRETE', 'SERVIE', 'ENCAISSEE', 'ANNULEE'].includes(statut)) {
     throw ApiError.badRequest('Statut de commande invalide');
   }
-  const order = await updateBarOrderStatus(req.params.id, statut, moyen_paiement, req.user?.role);
+  const order = await updateBarOrderStatus(req.params.id, statut, moyen_paiement, req.user);
   if (!order) throw ApiError.notFound(`Commande #${req.params.id} introuvable`);
   return ok(res, order);
+}
+
+async function getBarOrderPaymentsHandler(req, res) {
+  const orderId = Number(req.params.id);
+  if (!Number.isSafeInteger(orderId) || orderId <= 0) {
+    throw ApiError.badRequest('Identifiant de commande invalide.');
+  }
+  return ok(res, await getBarOrderPaymentHistory(orderId));
+}
+
+async function recordBarOrderPaymentsHandler(req, res) {
+  const orderId = Number(req.params.id);
+  if (!Number.isSafeInteger(orderId) || orderId <= 0) {
+    throw ApiError.badRequest('Identifiant de commande invalide.');
+  }
+  const result = await recordBarOrderPayments({
+    orderId,
+    payments: req.body?.payments,
+    user: req.user,
+  });
+  return created(res, result);
+}
+
+async function correctBarOrderPaymentHandler(req, res) {
+  const orderId = Number(req.params.id);
+  const paymentId = Number(req.params.paymentId);
+  if (!Number.isSafeInteger(orderId) || orderId <= 0 || !Number.isSafeInteger(paymentId) || paymentId <= 0) {
+    throw ApiError.badRequest('Identifiant de commande ou de paiement invalide.');
+  }
+  const result = await correctBarOrderPayment({
+    orderId,
+    paymentId,
+    method: req.body?.moyen_paiement,
+    reason: req.body?.motif,
+    user: req.user,
+  });
+  return created(res, result);
 }
 
 async function closeAllBarOrdersHandler(req, res) {
@@ -349,6 +413,7 @@ module.exports = {
   addTransactionHandler, latestTransactionsByProductHandler, listTransactionsHandler,
   listBarOrdersHandler, listBarHistoryHandler, getBarReportHandler, saveBarReportHandler,
   getProductHistoryHandler,
-  createBarOrderHandler, updateBarOrderHandler, deleteBarOrderHandler, updateBarOrderStatusHandler, closeAllBarOrdersHandler,
+  createBarOrderHandler, appendActiveTableItemsHandler, updateBarOrderHandler, deleteBarOrderHandler, updateBarOrderStatusHandler,
+  getBarOrderPaymentsHandler, recordBarOrderPaymentsHandler, correctBarOrderPaymentHandler, closeAllBarOrdersHandler,
   normalizeBarOrderRequest,
 };

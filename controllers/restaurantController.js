@@ -14,6 +14,25 @@ const {
   getRestaurantHistoryDateRange,
   buildRestaurantHistoryResponse,
 } = require('../utils/restaurantOrderHistory');
+const { getPagination, getSort, buildWhere } = require('../utils/queryHelpers');
+const {
+  canServeRestaurantOrder,
+  getRestaurantStatusAfterStart,
+} = require('../utils/restaurantKitchenRules');
+const {
+  getRestaurantOrderOwnerId,
+  canAccessRestaurantOrder,
+  canViewRestaurantOrder,
+  canUserStartRestaurantOrder,
+  canUserServeRestaurantOrder,
+  canCancelRestaurantOrder,
+} = require('../utils/restaurantOrderAccess');
+const {
+  normalizeRestaurantPayments,
+  normalizeRestaurantPaymentCorrection,
+  canCorrectRestaurantPayment,
+  getRestaurantPaymentStatus,
+} = require('../utils/restaurantPaymentRules');
 
 // Simple HTML escaper for values interpolated into the invoice template
 function escapeHtml(input) {
@@ -27,7 +46,46 @@ function escapeHtml(input) {
 }
 
 const tablesCrud = createCrudController(resto.TablesRestaurant, { filterable: ['statut'] });
-const ordersCrud = createCrudController(resto.Orders, { filterable: ['client_id', 'statut', 'source_module'] });
+const ordersCrudBase = createCrudController(resto.Orders, { filterable: ['client_id', 'statut', 'source_module', 'created_by'] });
+const orderFilters = ['client_id', 'statut', 'source_module', 'created_by'];
+const ordersCrud = {
+  ...ordersCrudBase,
+  list: async (req, res) => {
+    const ownerId = getRestaurantOrderOwnerId(req.user);
+    if (ownerId === null) {
+      throw ApiError.forbidden('Identifiant utilisateur invalide pour consulter les commandes.');
+    }
+    const filters = { ...req.query };
+    if (ownerId !== undefined) delete filters.created_by;
+    const { page, limit, offset } = getPagination(filters);
+    const orderBy = getSort(filters, resto.Orders.sortableCols, resto.Orders.pk);
+    const { sql: baseWhereSql, values: baseWhereValues } = buildWhere(
+      filters,
+      ownerId === undefined ? orderFilters : orderFilters.filter((field) => field !== 'created_by')
+    );
+    let whereSql = baseWhereSql;
+    let whereValues = baseWhereValues;
+    if (ownerId !== undefined) {
+      const requestedPredicate = baseWhereSql.replace(/^WHERE\s*/i, '').trim();
+      const visibilityPredicate = "(created_by = ? OR statut IN ('EN_COURS', 'PRETE'))";
+      whereSql = `WHERE (${visibilityPredicate}${requestedPredicate ? ` AND (${requestedPredicate})` : ''})`;
+      whereValues = [ownerId, ...baseWhereValues];
+    }
+    const [rows, total] = await Promise.all([
+      resto.Orders.findAll({ whereSql, whereValues, orderBy, limit, offset }),
+      resto.Orders.count({ whereSql, whereValues }),
+    ]);
+    return ok(res, rows, { page, limit, total, totalPages: Math.ceil(total / limit) });
+  },
+  getOne: async (req, res) => {
+    const order = await resto.orderWithItems(req.params.id);
+    if (!order) throw ApiError.notFound(`Commande #${req.params.id} introuvable`);
+    if (!canViewRestaurantOrder(order, req.user)) {
+      throw ApiError.forbidden('Cette commande ne fait pas partie de vos commandes.');
+    }
+    return ok(res, order);
+  },
+};
 
 function canonicalOrderStatus(status) {
   const normalized = String(status || '').toUpperCase();
@@ -41,7 +99,8 @@ function isAllowedRestaurantStatusTransition(currentStatus, nextStatus) {
 
   const allowedNextStatuses = {
     EN_ATTENTE: ['EN_COURS', 'ANNULEE'],
-    EN_COURS: ['SERVIE', 'ANNULEE'],
+    EN_COURS: ['PRETE', 'ANNULEE'],
+    PRETE: ['SERVIE', 'ANNULEE'],
     SERVIE: ['PAYEE', 'ANNULEE'],
   };
   return Boolean(allowedNextStatuses[current]?.includes(next));
@@ -594,6 +653,14 @@ async function createOrderHandler(req, res) {
   return created(res, order);
 }
 
+async function activeOrderByTableHandler(req, res) {
+  const tableId = Number(req.params.tableId);
+  if (!Number.isSafeInteger(tableId) || tableId < 1) {
+    throw ApiError.badRequest('Identifiant de table invalide');
+  }
+  return ok(res, await resto.activeOrderByTable(tableId));
+}
+
 async function updateOrderHandler(req, res) {
   const { client_id, table_id, items, notes, location_type, special_person_name, moyen_paiement } = req.body;
   if (!Array.isArray(items) || !items.length) throw ApiError.badRequest('items requis (au moins une ligne)');
@@ -627,6 +694,7 @@ async function updateOrderHandler(req, res) {
     specialPersonName: special_person_name,
     moyenPaiementPrevu: moyen_paiement || null,
     actorRole: req.user?.role,
+    actorUserId: req.user?.id_admin,
   });
   if (!order) throw ApiError.notFound(`Commande #${req.params.id} introuvable`);
   return ok(res, order);
@@ -635,12 +703,27 @@ async function updateOrderHandler(req, res) {
 async function orderDetailHandler(req, res) {
   const order = await resto.orderWithItems(req.params.id);
   if (!order) throw ApiError.notFound(`Commande #${req.params.id} introuvable`);
+  if (!canViewRestaurantOrder(order, req.user)) {
+    throw ApiError.forbidden('Cette commande ne fait pas partie de vos commandes.');
+  }
+  return ok(res, order);
+}
+
+async function orderByIdHandler(req, res) {
+  const order = await resto.orderWithItems(req.params.id);
+  if (!order) throw ApiError.notFound(`Commande #${req.params.id} introuvable`);
+  if (!canViewRestaurantOrder(order, req.user)) {
+    throw ApiError.forbidden('Cette commande ne fait pas partie de vos commandes.');
+  }
   return ok(res, order);
 }
 
 async function orderInvoiceHandler(req, res) {
   const order = await resto.orderWithItems(req.params.id);
   if (!order) throw ApiError.notFound(`Commande #${req.params.id} introuvable`);
+  if (!canAccessRestaurantOrder(order, req.user)) {
+    throw ApiError.forbidden('Cette commande ne fait pas partie de vos commandes.');
+  }
 
   let client = null;
   if (order.client_id) {
@@ -739,6 +822,9 @@ async function orderInvoiceHandler(req, res) {
 async function orderInvoicePdfHandler(req, res) {
   const order = await resto.orderWithItems(req.params.id);
   if (!order) throw ApiError.notFound(`Commande #${req.params.id} introuvable`);
+  if (!canAccessRestaurantOrder(order, req.user)) {
+    throw ApiError.forbidden('Cette commande ne fait pas partie de vos commandes.');
+  }
 
   let client = null;
   if (order.client_id) {
@@ -811,6 +897,12 @@ async function orderInvoicePdfHandler(req, res) {
 }
 
 async function ordersInProgressHandler(req, res) {
+  const ownerId = getRestaurantOrderOwnerId(req.user);
+  if (ownerId === null) {
+    throw ApiError.forbidden('Identifiant utilisateur invalide pour consulter les commandes.');
+  }
+  const ownerFilter = ownerId === undefined ? '' : " AND (o.created_by = ? OR o.statut IN ('EN_COURS', 'PRETE'))";
+  const params = ownerId === undefined ? [] : [ownerId];
   const [rows] = await pool.query(
     `SELECT o.*, c.nom as client_nom, c.prenom as client_prenom,
             t.numero as table_numero,
@@ -819,8 +911,9 @@ async function ordersInProgressHandler(req, res) {
        LEFT JOIN clients c ON c.id = o.client_id
        LEFT JOIN tables_restaurant t ON t.id = o.table_id
        LEFT JOIN users u ON u.id_admin = o.created_by
-      WHERE o.source_module = 'RESTAURANT' AND o.statut != 'ANNULEE' AND o.statut != 'PAYEE'
-      ORDER BY o.created_at ASC`
+      WHERE o.source_module = 'RESTAURANT' AND o.statut != 'ANNULEE' AND o.statut != 'PAYEE'${ownerFilter}
+      ORDER BY o.created_at ASC`,
+    params
   );
   return ok(res, rows);
 }
@@ -1064,22 +1157,62 @@ async function menuHandler(req, res) {
 
 async function updateOrderStatusHandler(req, res) {
   const { statut } = req.body;
-  if (!statut || !['EN_ATTENTE', 'EN_COURS', 'PRETE', 'SERVIE', 'PAYEE', 'ANNULEE'].includes(statut)) {
+  if (!statut || !['EN_COURS', 'SERVIE', 'ANNULEE'].includes(statut)) {
     throw ApiError.badRequest('statut invalide');
   }
 
   await resto.ensureRestaurantSchema();
+  let updatedStatus = statut;
   await withTransaction(async (conn) => {
     const [[order]] = await conn.query(
       'SELECT * FROM orders WHERE id = ? AND source_module = "RESTAURANT" LIMIT 1 FOR UPDATE',
       [req.params.id]
     );
     if (!order) throw ApiError.notFound('Commande introuvable');
+    if (statut === 'ANNULEE' && !canCancelRestaurantOrder(order, req.user)) {
+      throw ApiError.forbidden('Seule l’hôtesse propriétaire peut annuler une commande en attente ; le manager ou l’admin peut annuler toute commande non payée.');
+    }
+    if (statut === 'EN_COURS' && !canUserStartRestaurantOrder(req.user)) {
+      throw ApiError.forbidden('Votre rôle ne permet pas de démarrer une commande.');
+    }
+    if (statut === 'SERVIE' && !canUserServeRestaurantOrder(req.user)) {
+      throw ApiError.forbidden('Votre rôle ne permet pas de servir une commande.');
+    }
+    if (statut === 'SERVIE' && !canViewRestaurantOrder(order, req.user)) {
+      throw ApiError.forbidden('Cette commande n’est pas visible pour votre rôle.');
+    }
+    if (statut !== 'ANNULEE' && statut !== 'SERVIE' && !canAccessRestaurantOrder(order, req.user)) {
+      throw ApiError.forbidden('Seule l’hôtesse qui a créé cette commande peut modifier son statut.');
+    }
     if (!isAllowedRestaurantStatusTransition(order.statut, statut)) {
       throw ApiError.conflict(`La commande a déjà changé d’état (${order.statut}). Actualisez la liste avant de réessayer.`);
     }
     if (canonicalOrderStatus(order.statut) === canonicalOrderStatus(statut)) {
       return;
+    }
+    if (statut === 'SERVIE') {
+      const [[pendingKitchenItems]] = await conn.query(
+        `SELECT COUNT(*) AS total
+           FROM order_items oi
+           JOIN products p ON p.id = oi.product_id AND p.envoyer_en_cuisine = 1
+          WHERE oi.order_id = ? AND oi.statut_cuisine <> 'PRETE'`,
+        [req.params.id]
+      );
+      if (!canServeRestaurantOrder(order.statut, pendingKitchenItems.total)) {
+        throw ApiError.conflict('La cuisine doit d’abord marquer tous les plats comme prêts.');
+      }
+    }
+
+    if (statut === 'EN_COURS') {
+      const [[kitchenItems]] = await conn.query(
+        `SELECT COUNT(*) AS total,
+                COALESCE(SUM(CASE WHEN oi.statut_cuisine <> 'PRETE' THEN 1 ELSE 0 END), 0) AS pending
+           FROM order_items oi
+           JOIN products p ON p.id = oi.product_id AND p.envoyer_en_cuisine = 1
+          WHERE oi.order_id = ?`,
+        [req.params.id]
+      );
+      updatedStatus = getRestaurantStatusAfterStart(kitchenItems.total, kitchenItems.pending);
     }
     
     // Si on annule une commande avec stock déduit, rétablir le stock
@@ -1089,9 +1222,9 @@ async function updateOrderStatusHandler(req, res) {
     
     await conn.query(
       'UPDATE orders SET statut = ? WHERE id = ?',
-      [statut, req.params.id]
+      [updatedStatus, req.params.id]
     );
-    if (['PAYEE', 'PAYE', 'ANNULEE'].includes(String(statut).toUpperCase()) && order.table_id) {
+    if (['PAYEE', 'PAYE', 'ANNULEE'].includes(String(updatedStatus).toUpperCase()) && order.table_id) {
       const [[activeOrder]] = await conn.query(
         `SELECT COUNT(*) AS total FROM orders
          WHERE table_id = ? AND id <> ? AND source_module = 'RESTAURANT'
@@ -1104,15 +1237,34 @@ async function updateOrderStatusHandler(req, res) {
     }
   });
   
-  return ok(res, { message: 'Statut mis à jour' });
+  return ok(res, { message: 'Statut mis à jour', statut: updatedStatus });
+}
+
+async function kitchenOrdersHandler(req, res) {
+  return ok(res, await resto.getKitchenOrders());
+}
+
+async function markKitchenOrderItemReadyHandler(req, res) {
+  const itemId = Number(req.params.itemId);
+  if (!Number.isSafeInteger(itemId) || itemId < 1) {
+    throw ApiError.badRequest('Identifiant d’article invalide.');
+  }
+  return ok(res, await resto.markRestaurantKitchenItemReady(itemId));
 }
 
 async function removeOrderHandler(req, res) {
-  const role = String(req.user?.role || '').toLowerCase();
-  const [[order]] = await pool.query('SELECT statut FROM orders WHERE id = ? AND source_module = "RESTAURANT" LIMIT 1', [req.params.id]);
+  await resto.ensureRestaurantSchema();
+  const [[order]] = await pool.query(
+    `SELECT o.statut,
+            (SELECT COUNT(*) FROM payments p WHERE p.order_id = o.id) AS payment_count
+       FROM orders o
+      WHERE o.id = ? AND o.source_module = 'RESTAURANT'
+      LIMIT 1`,
+    [req.params.id]
+  );
   if (!order) throw ApiError.notFound('Commande introuvable');
-  if (['EN_COURS', 'PRETE', 'SERVIE', 'PAYE', 'PAYEE'].includes(String(order.statut).toUpperCase()) && role !== 'admin') {
-    throw ApiError.forbidden('Seul un administrateur peut supprimer une commande déjà démarrée ou servie');
+  if (['PAYE', 'PAYEE'].includes(String(order.statut).toUpperCase()) || Number(order.payment_count) > 0) {
+    throw ApiError.conflict('Une commande ayant un paiement doit rester dans l’historique ; annulez-la si nécessaire.');
   }
   const deleted = await resto.Orders.remove(req.params.id);
   if (!deleted) throw ApiError.notFound('Commande introuvable');
@@ -1136,7 +1288,10 @@ async function historyTotalHandler(req, res) {
   const [payments] = await pool.query(
     `SELECT p.id AS payment_id, p.order_id,
             COALESCE(p.date_paiement, o.created_at) AS date_paiement,
-            p.montant, p.moyen_paiement, t.numero AS table_numero
+            p.montant, p.moyen_paiement, t.numero AS table_numero,
+            p.payment_group_id, p.reversal_of_payment_id, p.correction_of_payment_id, p.correction_reason,
+            p.created_by, p.cashier_session_id,
+            EXISTS(SELECT 1 FROM payments reversed WHERE reversed.reversal_of_payment_id = p.id) AS is_reversed
        FROM payments p
        JOIN orders o ON o.id = p.order_id
        LEFT JOIN tables_restaurant t ON t.id = o.table_id
@@ -1144,9 +1299,27 @@ async function historyTotalHandler(req, res) {
       ORDER BY COALESCE(p.date_paiement, o.created_at) DESC, p.id DESC`,
     params
   );
+  const userId = Number(req.user?.id_admin);
+  let activeSession = null;
+  if (['caisse', 'caissier'].includes(String(req.user?.role || '').toLowerCase()) && userId > 0) {
+    const [[session]] = await pool.query(
+      `SELECT id, user_id, fermeture_at FROM restaurant_sessions
+       WHERE user_id = ? AND fermeture_at IS NULL
+       ORDER BY ouverture_at DESC LIMIT 1`,
+      [userId]
+    );
+    activeSession = session || null;
+  }
+  const authorizedPayments = payments.map((payment) => ({
+    ...payment,
+    can_correct: Number(payment.montant) > 0
+      && !Number(payment.is_reversed)
+      && !Number(payment.reversal_of_payment_id)
+      && canCorrectRestaurantPayment(payment, req.user, activeSession),
+  }));
   let items = [];
-  if (payments.length > 0) {
-    const orderIds = [...new Set(payments.map((payment) => Number(payment.order_id)))];
+  if (authorizedPayments.length > 0) {
+    const orderIds = [...new Set(authorizedPayments.map((payment) => Number(payment.order_id)))];
     const placeholders = orderIds.map(() => '?').join(', ');
     [items] = await pool.query(
       `SELECT oi.id, oi.order_id, oi.quantite, oi.prix_unitaire,
@@ -1162,7 +1335,7 @@ async function historyTotalHandler(req, res) {
     );
   }
 
-  return ok(res, buildRestaurantHistoryResponse(payments, items));
+  return ok(res, buildRestaurantHistoryResponse(authorizedPayments, items));
 }
 
 async function openCashierHandler(req, res) {
@@ -1204,22 +1377,73 @@ async function cashierStatusHandler(req, res) {
 }
 
 async function processPaymentHandler(req, res) {
-  const { order_id, moyen_paiement, montant } = req.body;
+  const { order_id, moyen_paiement, montant, payments: requestedPayments } = req.body;
+  await resto.ensureRestaurantSchema();
+  const actorId = Number(req.user?.id_admin) || null;
   const result = await withTransaction(async (conn) => {
     const [[order]] = await conn.query(
-      'SELECT id, table_id, montant_total FROM orders WHERE id = ? AND source_module = "RESTAURANT" FOR UPDATE',
+      'SELECT id, table_id, montant_total, statut FROM orders WHERE id = ? AND source_module = "RESTAURANT" FOR UPDATE',
       [order_id]
     );
     if (!order) throw ApiError.notFound('Commande introuvable');
 
-    const [payment] = await conn.query(
-      `INSERT INTO payments (order_id, moyen_paiement, montant, date_paiement)
-       VALUES (?, ?, ?, NOW())`,
-      [order_id, moyen_paiement, montant || order.montant_total]
-    );
+    if (!['SERVIE', 'PAYE', 'PAYEE'].includes(String(order.statut).toUpperCase())) {
+      throw ApiError.conflict('La commande doit être servie avant l’encaissement.');
+    }
 
-    await conn.query('UPDATE orders SET statut = "PAYEE" WHERE id = ?', [order_id]);
-    if (order.table_id) {
+    const [[paymentSummary]] = await conn.query(
+      'SELECT COALESCE(SUM(montant), 0) AS montant_paye FROM payments WHERE order_id = ?',
+      [order_id]
+    );
+    const montantPaye = Number(paymentSummary.montant_paye || 0);
+    const soldeRestant = Math.max(0, Number(order.montant_total || 0) - montantPaye);
+    if (soldeRestant <= 0) throw ApiError.conflict('Cette commande est déjà entièrement réglée.');
+
+    const paymentItems = Array.isArray(requestedPayments)
+      ? requestedPayments
+      : [{
+        moyen_paiement,
+        montant: montant === undefined || montant === null ? soldeRestant : montant,
+      }];
+    let normalized;
+    try {
+      normalized = normalizeRestaurantPayments(paymentItems, soldeRestant);
+    } catch (error) {
+      throw ApiError.badRequest(error.message);
+    }
+
+    let activeSessionId = null;
+    if (actorId) {
+      const [[session]] = await conn.query(
+        `SELECT id FROM restaurant_sessions
+         WHERE user_id = ? AND fermeture_at IS NULL
+         ORDER BY ouverture_at DESC LIMIT 1`,
+        [actorId]
+      );
+      activeSessionId = session?.id || null;
+    }
+    const paymentIds = [];
+    let paymentGroupId = null;
+    for (const paymentItem of normalized.payments) {
+      const [payment] = await conn.query(
+        `INSERT INTO payments
+          (order_id, moyen_paiement, montant, date_paiement, created_by, cashier_session_id, payment_group_id)
+         VALUES (?, ?, ?, NOW(), ?, ?, ?)`,
+        [order_id, paymentItem.moyen_paiement, paymentItem.montant, actorId, activeSessionId, paymentGroupId]
+      );
+      paymentIds.push(payment.insertId);
+      if (paymentGroupId === null) {
+        paymentGroupId = payment.insertId;
+        await conn.query('UPDATE payments SET payment_group_id = ? WHERE id = ?', [paymentGroupId, payment.insertId]);
+      }
+    }
+
+    const nouveauSolde = Math.max(0, soldeRestant - normalized.total);
+    const nouveauStatut = getRestaurantPaymentStatus(order.statut, nouveauSolde);
+    if (nouveauStatut !== String(order.statut).toUpperCase()) {
+      await conn.query('UPDATE orders SET statut = ? WHERE id = ?', [nouveauStatut, order_id]);
+    }
+    if (nouveauSolde === 0 && order.table_id) {
       const [[activeOrder]] = await conn.query(
         `SELECT COUNT(*) AS total FROM orders
          WHERE table_id = ? AND id <> ? AND source_module = 'RESTAURANT'
@@ -1230,7 +1454,101 @@ async function processPaymentHandler(req, res) {
         await conn.query('UPDATE tables_restaurant SET statut = "LIBRE" WHERE id = ?', [order.table_id]);
       }
     }
-    return payment;
+    return {
+      payment_ids: paymentIds,
+      montant_encaisse: normalized.total,
+      solde_restant: nouveauSolde,
+      payee: nouveauSolde === 0,
+    };
+  });
+
+  return created(res, result);
+}
+
+async function correctPaymentHandler(req, res) {
+  await resto.ensureRestaurantSchema();
+  const actorId = Number(req.user?.id_admin) || null;
+  const role = String(req.user?.role || '').toLowerCase();
+  const result = await withTransaction(async (conn) => {
+    const [[payment]] = await conn.query(
+      `SELECT p.id, p.order_id, p.moyen_paiement, p.montant, p.created_by, p.cashier_session_id,
+              p.reversal_of_payment_id, o.montant_total, o.table_id
+         FROM payments p
+         JOIN orders o ON o.id = p.order_id
+        WHERE p.id = ? AND o.source_module = 'RESTAURANT'
+        FOR UPDATE`,
+      [req.params.paymentId]
+    );
+    if (!payment) throw ApiError.notFound('Paiement introuvable');
+    if (Number(payment.montant) <= 0 || payment.reversal_of_payment_id) {
+      throw ApiError.badRequest('Seul un paiement actif peut être corrigé.');
+    }
+
+    const [[existingReversal]] = await conn.query(
+      'SELECT id FROM payments WHERE reversal_of_payment_id = ? LIMIT 1 FOR UPDATE',
+      [payment.id]
+    );
+    if (existingReversal) throw ApiError.conflict('Ce paiement a déjà été corrigé.');
+
+    let activeSession = null;
+    if (actorId && ['caisse', 'caissier'].includes(role)) {
+      const [[session]] = await conn.query(
+        `SELECT id, user_id, fermeture_at FROM restaurant_sessions
+         WHERE user_id = ? AND fermeture_at IS NULL
+         ORDER BY ouverture_at DESC LIMIT 1 FOR UPDATE`,
+        [actorId]
+      );
+      activeSession = session || null;
+    }
+
+    let correction;
+    try {
+      correction = normalizeRestaurantPaymentCorrection({
+        payment,
+        method: req.body?.moyen_paiement,
+        reason: req.body?.motif,
+        user: req.user,
+        activeSession,
+      });
+    } catch (error) {
+      if (error.message.startsWith('La correction est réservée')) throw ApiError.forbidden(error.message);
+      throw ApiError.badRequest(error.message);
+    }
+
+    const [reversal] = await conn.query(
+      `INSERT INTO payments
+        (order_id, moyen_paiement, montant, date_paiement, created_by, cashier_session_id,
+         reversal_of_payment_id, correction_reason, payment_group_id)
+       VALUES (?, ?, ?, NOW(), ?, ?, ?, ?, NULL)`,
+      [
+        payment.order_id,
+        payment.moyen_paiement,
+        -Number(payment.montant),
+        actorId,
+        activeSession?.id || null,
+        payment.id,
+        correction.motif,
+      ]
+    );
+    const correctionGroupId = reversal.insertId;
+    await conn.query('UPDATE payments SET payment_group_id = ? WHERE id = ?', [correctionGroupId, correctionGroupId]);
+    const [replacement] = await conn.query(
+      `INSERT INTO payments
+        (order_id, moyen_paiement, montant, date_paiement, created_by, cashier_session_id,
+         correction_of_payment_id, correction_reason, payment_group_id)
+       VALUES (?, ?, ?, NOW(), ?, ?, ?, ?, ?)`,
+      [
+        payment.order_id,
+        correction.moyen_paiement,
+        Number(payment.montant),
+        actorId,
+        activeSession?.id || null,
+        payment.id,
+        correction.motif,
+        correctionGroupId,
+      ]
+    );
+    return { payment_id: replacement.insertId, motif: correction.motif };
   });
 
   return created(res, result);
@@ -1314,14 +1632,14 @@ module.exports = {
   getRestaurantReportHandler, saveRestaurantReportHandler,
   getProductHistoryHandler,
   tablesCrud, ordersCrud, orderItemsCrud, cashiersCrud, sessionsCrud, productsCrud,
-  createOrderHandler, updateOrderHandler, orderDetailHandler, orderInvoiceHandler, ordersInProgressHandler,
+  createOrderHandler, updateOrderHandler, orderDetailHandler, orderByIdHandler, activeOrderByTableHandler, orderInvoiceHandler, ordersInProgressHandler,
   orderInvoicePdfHandler, closeAllRestaurantOrdersHandler,
   restaurantStockHandler, restaurantStockMovementsHandler,
   restaurantIngredientsHandler, createRestaurantIngredientHandler, updateRestaurantIngredientHandler, listRestaurantRecipesHandler, getRestaurantProductRecipeHandler, saveRestaurantProductRecipeHandler,
   adjustRestaurantStockHandler, removeRestaurantStockHandler, consumeRestaurantPortionHandler,
   getRestaurantPurchasesHandler, getRestaurantPurchaseByIdHandler,
   listRestaurantPurchasesHandler, restaurantPurchaseDetailHandler, createRestaurantPurchaseHandler,
-  menuHandler, updateOrderStatusHandler, removeOrderHandler, historyTotalHandler, openCashierHandler, closeCashierHandler,
+  menuHandler, updateOrderStatusHandler, kitchenOrdersHandler, markKitchenOrderItemReadyHandler, removeOrderHandler, historyTotalHandler, openCashierHandler, closeCashierHandler,
   isAllowedRestaurantStatusTransition,
-  cashierStatusHandler, processPaymentHandler, billToRoomHandler, statsHandler,
+  cashierStatusHandler, processPaymentHandler, correctPaymentHandler, billToRoomHandler, statsHandler,
 };

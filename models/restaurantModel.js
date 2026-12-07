@@ -4,6 +4,10 @@ const { createCrudModel } = require('./crudFactory');
 const stockModel = require('./stockModel');
 const { convertQuantity } = require('../utils/unitConversion');
 const ApiError = require('../utils/ApiError');
+const {
+  canModifyRestaurantOrderMetadata,
+  isEditableRestaurantOrderStatus,
+} = require('../utils/restaurantOrderAccess');
 
 let restaurantSchemaReady;
 
@@ -18,6 +22,9 @@ async function ensureRestaurantSchema() {
         throw new Error(
           'La migration Database/migrations/20261112_restaurant_products_bar_visibility.sql doit être appliquée avant d’utiliser le module Restaurant.'
         );
+      }
+      if (!productColumns.some((column) => column.Field === 'envoyer_en_cuisine')) {
+        await pool.query('ALTER TABLE products ADD COLUMN envoyer_en_cuisine TINYINT(1) NOT NULL DEFAULT 0');
       }
 
       await stockModel.ensureBarStockMovementsSchema();
@@ -48,6 +55,19 @@ async function ensureRestaurantSchema() {
       }
       if (!paymentColumns.some((column) => column.Field === 'date_paiement')) {
         await pool.query('ALTER TABLE payments ADD COLUMN date_paiement DATETIME NULL AFTER moyen_paiement');
+      }
+      const paymentAuditColumns = [
+        ['created_by', 'BIGINT UNSIGNED NULL'],
+        ['cashier_session_id', 'BIGINT UNSIGNED NULL'],
+        ['payment_group_id', 'BIGINT UNSIGNED NULL'],
+        ['reversal_of_payment_id', 'BIGINT UNSIGNED NULL'],
+        ['correction_of_payment_id', 'BIGINT UNSIGNED NULL'],
+        ['correction_reason', 'VARCHAR(500) NULL'],
+      ];
+      for (const [name, definition] of paymentAuditColumns) {
+        if (!paymentColumns.some((column) => column.Field === name)) {
+          await pool.query(`ALTER TABLE payments ADD COLUMN ${name} ${definition}`);
+        }
       }
 
       const [ftColumns] = await pool.query('SHOW COLUMNS FROM financial_transactions');
@@ -91,6 +111,9 @@ async function ensureRestaurantSchema() {
       }
       if (!orderItemColumns.some((column) => column.Field === 'product_nom')) {
         await pool.query('ALTER TABLE order_items ADD COLUMN product_nom VARCHAR(150) NULL AFTER source_product_id');
+      }
+      if (!orderItemColumns.some((column) => column.Field === 'statut_cuisine')) {
+        await pool.query("ALTER TABLE order_items ADD COLUMN statut_cuisine VARCHAR(20) NOT NULL DEFAULT 'EN_ATTENTE'");
       }
 
       const [recipeItemColumns] = await pool.query('SHOW COLUMNS FROM recipe_items');
@@ -276,7 +299,7 @@ function restaurantOrderScope(whereSql = '') {
 
 const OrderItems = createCrudModel({
   table: 'order_items', pk: 'id',
-  fields: ['order_id', 'product_id', 'quantite', 'prix_unitaire', 'cuisson'],
+  fields: ['order_id', 'product_id', 'quantite', 'prix_unitaire', 'cuisson', 'statut_cuisine'],
   sortable: ['id'],
 });
 
@@ -284,6 +307,70 @@ const OrderItems = createCrudModel({
 // Une commande sort du stock du restaurant pour les plats suivis en stock et
 // pour chacun des ingrédients de leur recette.
 const RESTAURANT_LOCATION_ID = 2;
+
+function getOrderItemIdentity(item) {
+  const sourceModule = String(item.source_module || 'RESTAURANT').toUpperCase();
+  const productId = sourceModule === 'BAR'
+    ? Number(item.source_product_id ?? item.product_id)
+    : Number(item.product_id ?? item.source_product_id);
+  return [
+    sourceModule,
+    productId,
+    String(item.cuisson || '').trim().toLowerCase(),
+    Number(item.quantite),
+    Number(item.prix_unitaire),
+  ].join(':');
+}
+
+async function insertRestaurantOrderItems(conn, orderId, items, previousItems = []) {
+  const productIds = [...new Set(items
+    .filter((item) => String(item.source_module || 'RESTAURANT').toUpperCase() !== 'BAR')
+    .map((item) => Number(item.product_id))
+    .filter(Number.isSafeInteger))];
+  const [products] = productIds.length
+    ? await conn.query('SELECT id, envoyer_en_cuisine FROM products WHERE id IN (?)', [productIds])
+    : [[]];
+  const kitchenFlagByProductId = new Map(products.map((product) => [
+    Number(product.id),
+    Boolean(Number(product.envoyer_en_cuisine)),
+  ]));
+  const previousKitchenStatuses = new Map();
+  for (const previousItem of previousItems) {
+    if (!Boolean(Number(previousItem.envoyer_en_cuisine))) continue;
+    const key = getOrderItemIdentity(previousItem);
+    const statuses = previousKitchenStatuses.get(key) || [];
+    statuses.push(previousItem.statut_cuisine === 'PRETE' ? 'PRETE' : 'EN_ATTENTE');
+    previousKitchenStatuses.set(key, statuses);
+  }
+
+  let pendingKitchenItems = 0;
+  for (const item of items) {
+    const sourceModule = String(item.source_module || 'RESTAURANT').toUpperCase();
+    const productId = Number(item.product_id);
+    const envoyerEnCuisine = sourceModule !== 'BAR' && kitchenFlagByProductId.get(productId) === true;
+    const previousStatuses = previousKitchenStatuses.get(getOrderItemIdentity(item));
+    const statutCuisine = envoyerEnCuisine ? previousStatuses?.shift() || 'EN_ATTENTE' : 'EN_ATTENTE';
+    if (envoyerEnCuisine && statutCuisine !== 'PRETE') pendingKitchenItems += 1;
+    await conn.query(
+      `INSERT INTO order_items
+        (order_id, product_id, quantite, prix_unitaire, cuisson, source_module, source_product_id,
+         product_nom, statut_cuisine)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      [
+        orderId,
+        sourceModule === 'BAR' ? null : item.product_id,
+        item.quantite,
+        item.prix_unitaire,
+        item.cuisson || null,
+        sourceModule,
+        sourceModule === 'BAR' ? item.source_product_id : null,
+        item.nom || null,
+        statutCuisine,
+      ]
+    );
+  }
+  return pendingKitchenItems;
+}
 
 // Calcule le stock des produits et, pour les commandes historiques, des ingrédients de recette.
 async function ingredientNeeds(conn, items, { includeProductStock = true, includeRecipeIngredients = true } = {}) {
@@ -575,12 +662,7 @@ async function createOrderWithItems({ clientId, tableId, items, notes, locationT
     );
     const orderId = result.insertId;
 
-    for (const it of items) {
-      await conn.query(
-        `INSERT INTO order_items (order_id, product_id, quantite, prix_unitaire, cuisson, source_module, source_product_id, product_nom) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-        [orderId, it.source_module === 'BAR' ? null : it.product_id, it.quantite, it.prix_unitaire, it.cuisson || null, it.source_module || 'RESTAURANT', it.source_module === 'BAR' ? it.source_product_id : null, it.nom || null]
-      );
-    }
+    await insertRestaurantOrderItems(conn, orderId, items);
     await syncBarDrinkStock(conn, [], items, orderId, `Vente boisson Restaurant #${orderId}`);
     await syncOrderIngredients(conn, {
       orderId,
@@ -598,17 +680,32 @@ async function createOrderWithItems({ clientId, tableId, items, notes, locationT
   });
 }
 
-async function updateOrderWithItems({ orderId, clientId, tableId, items, notes, locationType, specialPersonName, moyenPaiementPrevu = null, actorRole = null }) {
+async function updateOrderWithItems({ orderId, clientId, tableId, items, notes, locationType, specialPersonName, moyenPaiementPrevu = null, actorRole = null, actorUserId = null }) {
   await ensureRestaurantSchema();
   return withTransaction(async (conn) => {
     const montantTotal = items.reduce((sum, item) => sum + Number(item.quantite) * Number(item.prix_unitaire), 0);
     const [existingRows] = await conn.query(
-      'SELECT id, table_id, statut, stock_deducted_at, order_ingredients_deducted FROM orders WHERE id = ? LIMIT 1 FOR UPDATE',
+      `SELECT id, table_id, statut, created_by, client_id, moyen_paiement_prevu, notes, location_type, special_person_name,
+              stock_deducted_at, order_ingredients_deducted
+         FROM orders WHERE id = ? AND source_module = 'RESTAURANT' LIMIT 1 FOR UPDATE`,
       [orderId]
     );
     if (!existingRows[0]) return null;
+    if (!isEditableRestaurantOrderStatus(existingRows[0].statut)) {
+      throw ApiError.conflict('Cette commande est déjà payée ou annulée et ne peut plus être modifiée.');
+    }
     const previousTableId = existingRows[0].table_id ? Number(existingRows[0].table_id) : null;
     const nextTableId = tableId ? Number(tableId) : null;
+    if (!canModifyRestaurantOrderMetadata(existingRows[0], actorRole, actorUserId, {
+      clientId,
+      tableId,
+      notes,
+      locationType,
+      specialPersonName,
+      moyenPaiementPrevu,
+    })) {
+      throw ApiError.forbidden('Vous pouvez ajouter des articles à cette commande, mais seul son créateur peut modifier ses informations.');
+    }
     if (nextTableId && nextTableId !== previousTableId) {
       const [[tableRow]] = await conn.query(
         'SELECT id, statut FROM tables_restaurant WHERE id = ? LIMIT 1 FOR UPDATE',
@@ -626,7 +723,14 @@ async function updateOrderWithItems({ orderId, clientId, tableId, items, notes, 
       }
     }
     // Seul l'écart entre l'ancienne et la nouvelle commande passe dans le stock.
-    const [previousItems] = await conn.query('SELECT product_id, quantite, prix_unitaire, cuisson, source_module, source_product_id FROM order_items WHERE order_id = ?', [orderId]);
+    const [previousItems] = await conn.query(
+      `SELECT oi.product_id, oi.quantite, oi.prix_unitaire, oi.cuisson, oi.source_module, oi.source_product_id,
+              p.envoyer_en_cuisine, oi.statut_cuisine
+         FROM order_items oi
+         LEFT JOIN products p ON p.id = oi.product_id
+        WHERE oi.order_id = ?`,
+      [orderId]
+    );
     if (['caisse', 'caissier', 'hotesse', 'serveur'].includes(String(actorRole || '').toLowerCase())) {
       const getItemKey = (item) => {
         const sourceModule = String(item.source_module || 'RESTAURANT').toUpperCase();
@@ -689,11 +793,12 @@ async function updateOrderWithItems({ orderId, clientId, tableId, items, notes, 
       [clientId || null, tableId || null, montantTotal, moyenPaiementPrevu, notes || null, locationType || null, specialPersonName || null, orderId]
     );
     await conn.query('DELETE FROM order_items WHERE order_id = ?', [orderId]);
-    for (const item of items) {
-      await conn.query(
-        `INSERT INTO order_items (order_id, product_id, quantite, prix_unitaire, cuisson, source_module, source_product_id, product_nom) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-        [orderId, item.source_module === 'BAR' ? null : item.product_id, item.quantite, item.prix_unitaire, item.cuisson || null, item.source_module || 'RESTAURANT', item.source_module === 'BAR' ? item.source_product_id : null, item.nom || null]
-      );
+    const pendingKitchenItems = await insertRestaurantOrderItems(conn, orderId, items, previousItems);
+    const currentStatus = String(existingRows[0].statut).toUpperCase();
+    if (pendingKitchenItems > 0 && ['PRETE', 'SERVIE'].includes(currentStatus)) {
+      await conn.query('UPDATE orders SET statut = "EN_COURS" WHERE id = ?', [orderId]);
+    } else if (pendingKitchenItems === 0 && currentStatus === 'EN_COURS') {
+      await conn.query('UPDATE orders SET statut = "PRETE" WHERE id = ?', [orderId]);
     }
     if (previousTableId && previousTableId !== nextTableId) {
       const [[activeOrder]] = await conn.query(
@@ -712,7 +817,10 @@ async function updateOrderWithItems({ orderId, clientId, tableId, items, notes, 
 
     const [orders] = await conn.query('SELECT * FROM orders WHERE id = ?', [orderId]);
     const [orderItems] = await conn.query(
-      `SELECT oi.*, COALESCE(oi.product_nom, p.nom, bp.nom) AS product_nom FROM order_items oi
+      `SELECT oi.*, COALESCE(oi.product_nom, p.nom, bp.nom) AS product_nom,
+              COALESCE(p.envoyer_en_cuisine, 0) AS envoyer_en_cuisine,
+              COALESCE(oi.statut_cuisine, 'EN_ATTENTE') AS statut_cuisine
+         FROM order_items oi
        LEFT JOIN products p ON p.id = oi.product_id
        LEFT JOIN bar_products bp ON bp.id = oi.source_product_id AND oi.source_module = 'BAR'
        WHERE oi.order_id = ?`,
@@ -723,10 +831,13 @@ async function updateOrderWithItems({ orderId, clientId, tableId, items, notes, 
 }
 
 async function orderWithItems(orderId) {
+  await ensureRestaurantSchema();
   const [orderRows] = await pool.query(
-    `SELECT o.*, t.numero AS table_numero,
+    `SELECT o.*, c.nom AS client_nom, c.prenom AS client_prenom,
+            t.numero AS table_numero,
             u.nom AS creator_nom, u.prenom AS creator_prenom
      FROM orders o
+     LEFT JOIN clients c ON c.id = o.client_id
      LEFT JOIN tables_restaurant t ON t.id = o.table_id
      LEFT JOIN users u ON u.id_admin = o.created_by
      WHERE o.id = ?`,
@@ -734,19 +845,30 @@ async function orderWithItems(orderId) {
   );
   if (!orderRows[0]) return null;
   const [items] = await pool.query(
-    `SELECT oi.*, COALESCE(oi.product_nom, p.nom, bp.nom) AS product_nom FROM order_items oi
+    `SELECT oi.*, COALESCE(oi.product_nom, p.nom, bp.nom) AS product_nom,
+            COALESCE(p.envoyer_en_cuisine, 0) AS envoyer_en_cuisine,
+            COALESCE(oi.statut_cuisine, 'EN_ATTENTE') AS statut_cuisine
+       FROM order_items oi
      LEFT JOIN products p ON p.id = oi.product_id
      LEFT JOIN bar_products bp ON bp.id = oi.source_product_id AND oi.source_module = 'BAR'
      WHERE oi.order_id = ?`,
     [orderId]
   );
-  const [payments] = await pool.query(
-    'SELECT moyen_paiement FROM payments WHERE order_id = ? ORDER BY date_paiement DESC, id DESC LIMIT 1',
-    [orderId]
+  const [[paymentSummary]] = await pool.query(
+    `SELECT COALESCE(SUM(montant), 0) AS montant_paye,
+            (SELECT moyen_paiement FROM payments
+              WHERE order_id = ? AND montant > 0 AND reversal_of_payment_id IS NULL
+              ORDER BY date_paiement DESC, id DESC LIMIT 1) AS moyen_paiement
+       FROM payments WHERE order_id = ?`,
+    [orderId, orderId]
   );
+  const montantPaye = Number(paymentSummary.montant_paye || 0);
+  const montantTotal = Number(orderRows[0].montant_total || 0);
   return {
     ...orderRows[0],
-    moyen_paiement: payments[0]?.moyen_paiement || orderRows[0].moyen_paiement_prevu || null,
+    moyen_paiement: paymentSummary.moyen_paiement || orderRows[0].moyen_paiement_prevu || null,
+    montant_paye: montantPaye,
+    solde_restant: Math.max(0, montantTotal - montantPaye),
     items,
   };
 }
@@ -790,10 +912,17 @@ Orders.remove = async function(id) {
   await ensureRestaurantSchema();
   return withTransaction(async (conn) => {
     const [orders] = await conn.query(
-      "SELECT id, table_id FROM orders WHERE id = ? AND source_module = 'RESTAURANT' LIMIT 1 FOR UPDATE",
+      "SELECT id, table_id, statut FROM orders WHERE id = ? AND source_module = 'RESTAURANT' LIMIT 1 FOR UPDATE",
       [id]
     );
     if (!orders[0]) return false;
+    const [[paymentSummary]] = await conn.query(
+      'SELECT COUNT(*) AS total FROM payments WHERE order_id = ?',
+      [id]
+    );
+    if (['PAYE', 'PAYEE'].includes(String(orders[0].statut).toUpperCase()) || Number(paymentSummary.total) > 0) {
+      throw ApiError.conflict('Une commande ayant un paiement doit rester dans l’historique ; annulez-la si nécessaire.');
+    }
 
     await restoreOrderIngredients(conn, id, `Commande restaurant #${id} supprimée`);
 
@@ -878,6 +1007,21 @@ async function closeAllRestaurantOrders(orderIds = []) {
   });
 }
 
+async function activeOrderByTable(tableId) {
+  const [rows] = await pool.query(
+    `SELECT id FROM orders
+      WHERE table_id = ? AND source_module = 'RESTAURANT'
+        AND statut NOT IN ('PAYEE', 'PAYE', 'ANNULEE')
+      ORDER BY created_at DESC, id DESC
+      LIMIT 2`,
+    [tableId]
+  );
+  if (rows.length > 1) {
+    throw ApiError.conflict('Plusieurs commandes actives sont associées à cette table. Contactez un responsable.');
+  }
+  return rows.length ? orderWithItems(rows[0].id) : null;
+}
+
 async function ordersByTable(statutFilter = 'EN_COURS') {
   const [rows] = await pool.query(
     `SELECT * FROM orders WHERE source_module = 'RESTAURANT' AND statut = ? AND (cloturee = 0 OR cloturee IS NULL) ORDER BY created_at DESC`,
@@ -886,10 +1030,83 @@ async function ordersByTable(statutFilter = 'EN_COURS') {
   return rows;
 }
 
+async function getKitchenOrders() {
+  await ensureRestaurantSchema();
+  const [rows] = await pool.query(
+    `SELECT o.id
+       FROM orders o
+      WHERE o.source_module = 'RESTAURANT'
+        AND o.statut = 'EN_COURS'
+        AND (o.cloturee = 0 OR o.cloturee IS NULL)
+        AND EXISTS (
+          SELECT 1
+            FROM order_items oi
+            JOIN products p ON p.id = oi.product_id AND p.envoyer_en_cuisine = 1
+           WHERE oi.order_id = o.id
+        )
+      ORDER BY o.created_at ASC, o.id ASC`
+  );
+  const orders = await Promise.all(rows.map(({ id }) => orderWithItems(id)));
+  return orders.map((order) => ({
+    ...order,
+    items: (order.items || []).filter((item) => Boolean(Number(item.envoyer_en_cuisine))),
+  }));
+}
+
+async function markRestaurantKitchenItemReady(itemId) {
+  await ensureRestaurantSchema();
+  return withTransaction(async (conn) => {
+    const [[item]] = await conn.query(
+      `SELECT oi.id, oi.order_id, p.envoyer_en_cuisine, oi.statut_cuisine,
+              o.statut AS order_status
+         FROM order_items oi
+         JOIN orders o ON o.id = oi.order_id
+         JOIN products p ON p.id = oi.product_id
+        WHERE oi.id = ? AND o.source_module = 'RESTAURANT'
+        LIMIT 1 FOR UPDATE`,
+      [itemId]
+    );
+    if (!item) throw ApiError.notFound('Article de cuisine introuvable.');
+    if (!Boolean(Number(item.envoyer_en_cuisine))) {
+      throw ApiError.forbidden('Cet article n’est pas destiné à la cuisine.');
+    }
+    if (item.statut_cuisine === 'PRETE') {
+      return { order_id: Number(item.order_id), statut: item.order_status, already_ready: true };
+    }
+    if (String(item.order_status).toUpperCase() !== 'EN_COURS') {
+      throw ApiError.conflict('Cette commande n’est plus en préparation.');
+    }
+
+    await conn.query(
+      "UPDATE order_items SET statut_cuisine = 'PRETE' WHERE id = ?",
+      [item.id]
+    );
+    const [[remaining]] = await conn.query(
+      `SELECT COUNT(*) AS total
+         FROM order_items oi
+         JOIN products p ON p.id = oi.product_id AND p.envoyer_en_cuisine = 1
+        WHERE oi.order_id = ? AND oi.statut_cuisine <> 'PRETE'`,
+      [item.order_id]
+    );
+    let orderStatus = String(item.order_status).toUpperCase();
+    if (Number(remaining.total) === 0) {
+      await conn.query(
+        `UPDATE orders SET statut = 'PRETE'
+          WHERE id = ? AND source_module = 'RESTAURANT'
+            AND statut = 'EN_COURS'`,
+        [item.order_id]
+      );
+      orderStatus = 'PRETE';
+    }
+    return { order_id: Number(item.order_id), statut: orderStatus, already_ready: false };
+  });
+}
+
 module.exports = {
   TablesRestaurant, Orders, OrderItems,
   RestaurantCashiers, RestaurantSessions,
-  createOrderWithItems, updateOrderWithItems, orderWithItems, ordersByTable, ensureRestaurantSchema, ingredientNeeds, restoreOrderIngredients,
+  createOrderWithItems, updateOrderWithItems, orderWithItems, activeOrderByTable, ordersByTable, ensureRestaurantSchema, ingredientNeeds, restoreOrderIngredients,
+  getKitchenOrders, markRestaurantKitchenItemReady,
   syncOrderIngredients,
   recordRestaurantIngredientMovement, consumeRestaurantRecipeIngredients,
   closeAllRestaurantOrders, updateOrderStatus,

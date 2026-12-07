@@ -19,7 +19,7 @@ const orderStatusRoles = (req, res, next) => {
 		EN_PREPARATION: ['admin', 'manager', 'barman', 'water', 'hotesse', 'serveur', 'caisse', 'caissier'],
 		PRETE: ['admin', 'manager', 'barman', 'water'],
 		SERVIE: ['admin', 'manager', 'hotesse', 'serveur', 'caisse', 'caissier'],
-		ANNULEE: ['admin', 'manager', 'caisse', 'caissier', 'barman', 'water', 'hotesse', 'serveur'],
+		ANNULEE: ['admin', 'manager', 'hotesse', 'serveur'],
 	};
 	const middleware = requireRole(...(rolesByStatus[statut] || ['admin', 'manager']));
 	return middleware(req, res, next);
@@ -46,7 +46,13 @@ router.use(requireAuth, (req, res, next) => {
 	const path = req.path;
 	if (role === 'caisse' || role === 'caissier') {
 		if (method === 'GET' && ['/products', '/stock', '/tables', '/orders', '/transactions', '/sessions/open', '/cashier-status'].includes(path)) return next();
+		if (method === 'GET' && /^\/orders\/\d+\/payments$/.test(path)) return next();
+		if (method === 'GET' && /^\/reports\/\d{4}-\d{2}-\d{2}$/.test(path)) return next();
 		if (method === 'POST' && path === '/orders') return next();
+		if (method === 'POST' && /^\/orders\/active-table\/\d+\/items$/.test(path)) return next();
+		if (method === 'POST' && path === '/reports') return next();
+		if (method === 'POST' && /^\/orders\/\d+\/payments$/.test(path)) return next();
+		if (method === 'POST' && /^\/orders\/\d+\/payments\/\d+\/correct$/.test(path)) return next();
 		if (method === 'PUT' && /^\/orders\/\d+$/.test(path)) return next();
 		if (method === 'PUT' && /^\/orders\/\d+\/status$/.test(path)) return next();
 		if (method === 'POST' && ['/orders/close-all', '/sessions/open', '/sessions/close'].includes(path)) return next();
@@ -55,7 +61,7 @@ router.use(requireAuth, (req, res, next) => {
 	const canViewProducts = method === 'GET' && (/^\/products(?:\/\d+)?$/.test(path) || path === '/stock' || path === '/tables');
 	const canManageOrders = /^\/orders(?:\/\d+)?(?:\/status)?$/.test(path) && (
 		method === 'GET' || method === 'POST' && path === '/orders' || method === 'PUT'
-	);
+	) || method === 'POST' && /^\/orders\/active-table\/\d+\/items$/.test(path);
 	if (canViewProducts || canManageOrders) return next();
 	return next(require('../utils/ApiError').forbidden('Le rÃ´le serveur est limitÃ© aux produits et aux commandes'));
 });
@@ -99,16 +105,20 @@ router.use('/sessions', managementRoles, createCrudRouter(ctrl.sessionsCrud));
 
 // Commandes bar
 router.get('/history', adminOnly, ctrl.listBarHistoryHandler);
-router.get('/reports/:date', ctrl.getBarReportHandler);
-router.post('/reports', orderRoles, ctrl.saveBarReportHandler);
+router.get('/reports/:date', cashierRoles, ctrl.getBarReportHandler);
+router.post('/reports', cashierRoles, ctrl.saveBarReportHandler);
 
 // Historique produits (admin uniquement)
 router.get('/product-history', adminOnly, ctrl.getProductHistoryHandler);
 
 router.get('/orders', ctrl.listBarOrdersHandler);
 router.post('/orders', createOrderRoles, ctrl.createBarOrderHandler);
+router.post('/orders/active-table/:tableId/items', createOrderRoles, ctrl.appendActiveTableItemsHandler);
 router.put('/orders/:id', orderRoles, ctrl.updateBarOrderHandler);
 router.put('/orders/:id/status', orderStatusRoles, ctrl.updateBarOrderStatusHandler);
+router.get('/orders/:id/payments', cashierRoles, ctrl.getBarOrderPaymentsHandler);
+router.post('/orders/:id/payments', cashierRoles, ctrl.recordBarOrderPaymentsHandler);
+router.post('/orders/:id/payments/:paymentId/correct', cashierRoles, ctrl.correctBarOrderPaymentHandler);
 router.post('/orders/close-all', cashierRoles, ctrl.closeAllBarOrdersHandler);
 router.delete('/orders/:id', adminOnly, ctrl.deleteBarOrderHandler);
 
