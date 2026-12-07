@@ -7,7 +7,12 @@ const {
   ensureBarOrderPaymentSchema,
   listBarOrderPayments,
 } = require('./barOrderPayment.model');
-const { getBarOrderVisibilityFilter, canAppendToBarOrder } = require('../utils/barOrderAccess');
+const {
+  getBarOrderVisibilityFilter,
+  canAppendToBarOrder,
+  canCancelBarOrder,
+  canHardDeleteBarOrder,
+} = require('../utils/barOrderAccess');
 
 const isRestaurantItem = (item) => String(item.source_module || '').toUpperCase() === 'RESTAURANT';
 
@@ -718,10 +723,22 @@ async function updateBarOrder(id, { clientName, tableId, nombrePersonnes = 1, mo
 async function deleteBarOrder(id) {
   await ensureBarOrderTables();
   await ensureBarTransactionsSchema();
+  await ensureBarOrderPaymentSchema();
 
   return withTransaction(async (conn) => {
-    const [orders] = await conn.query('SELECT id, table_id FROM bar_orders WHERE id = ? FOR UPDATE', [id]);
+    const [orders] = await conn.query('SELECT id, table_id, statut FROM bar_orders WHERE id = ? FOR UPDATE', [id]);
     if (!orders.length) return false;
+
+    const [[paymentRows]] = await conn.query(
+      'SELECT COUNT(*) AS count FROM bar_order_payments WHERE order_id = ?',
+      [id]
+    );
+    if (!canHardDeleteBarOrder({
+      statut: orders[0].statut,
+      has_payment_rows: Number(paymentRows.count) > 0,
+    })) {
+      throw ApiError.conflict('Une commande payée ou ayant un historique de paiement ne peut pas être supprimée.');
+    }
 
     const [restaurantItems] = await conn.query(
       "SELECT source_module, source_product_id, quantite FROM bar_order_items WHERE order_id = ? AND source_module = 'RESTAURANT'",
@@ -755,13 +772,16 @@ async function deleteBarOrder(id) {
   });
 }
 
-async function updateBarOrderStatus(id, statut, moyenPaiement, actorRole = null) {
+async function updateBarOrderStatus(id, statut, moyenPaiement, actor = null) {
   await ensureBarOrderTables();
-  if (statut === 'ANNULEE') await stockModel.ensureBarStockMovementsSchema();
+  if (statut === 'ANNULEE') {
+    await stockModel.ensureBarStockMovementsSchema();
+    await ensureBarOrderPaymentSchema();
+  }
   if (statut === 'ENCAISSEE') {
     throw ApiError.conflict('L’encaissement doit être enregistré avec ses montants et modes de paiement.');
   }
-  const role = String(actorRole || '').toLowerCase();
+  const role = String(typeof actor === 'string' ? actor : actor?.role || '').toLowerCase();
   const isCashier = ['caisse', 'caissier'].includes(role);
   const isPreparationRole = ['admin', 'manager', 'barman', 'water', 'hotesse', 'serveur', 'caisse', 'caissier'].includes(role);
   const isServingRole = ['admin', 'manager', 'hotesse', 'serveur', 'caisse', 'caissier'].includes(role);
@@ -773,7 +793,7 @@ async function updateBarOrderStatus(id, statut, moyenPaiement, actorRole = null)
 
   return withTransaction(async (conn) => {
     const [orders] = await conn.query(
-      'SELECT id, table_id, statut, moyen_paiement FROM bar_orders WHERE id = ? FOR UPDATE',
+      'SELECT id, table_id, statut, moyen_paiement, created_by FROM bar_orders WHERE id = ? FOR UPDATE',
       [id]
     );
     if (!orders.length) return null;
@@ -795,8 +815,29 @@ async function updateBarOrderStatus(id, statut, moyenPaiement, actorRole = null)
       throw ApiError.badRequest('La commande doit d’abord être marquée comme prête avant de pouvoir être servie.');
     }
     if (statut === 'ANNULEE') {
-      if (!['EN_ATTENTE', 'EN_PREPARATION'].includes(currentStatus)) {
-        throw ApiError.badRequest('Seules les commandes en attente ou en cours peuvent être annulées.');
+      const [[paymentSummary]] = await conn.query(
+        `SELECT COUNT(*) AS count
+           FROM bar_order_payments payment
+          WHERE payment.order_id = ?
+            AND payment.montant > 0
+            AND payment.reversal_of_payment_id IS NULL
+            AND NOT EXISTS (
+              SELECT 1 FROM bar_order_payments reversal
+               WHERE reversal.reversal_of_payment_id = payment.id
+            )`,
+        [id]
+      );
+      if (Number(paymentSummary.count) > 0) {
+        throw ApiError.conflict('Cette commande a déjà été encaissée partiellement ; remboursez ou régularisez le paiement avant de l’annuler.');
+      }
+      if (['ENCAISSEE', 'CLOTUREE', 'ANNULEE'].includes(String(currentStatus).toUpperCase())) {
+        throw ApiError.conflict('Cette commande ne peut plus être annulée.');
+      }
+      if (!canCancelBarOrder({
+        ...orders[0],
+        has_payments: Number(paymentSummary.count) > 0,
+      }, typeof actor === 'string' ? { role: actor } : actor)) {
+        throw ApiError.forbidden('Seule l’hôtesse ou le serveur propriétaire peut annuler une commande en attente ; le manager ou l’admin peut annuler une commande impayée.');
       }
 
       const [orderItems] = await conn.query(

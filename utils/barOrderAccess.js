@@ -31,4 +31,27 @@ function canAppendToBarOrder(orderStatus) {
   return !['ENCAISSEE', 'CLOTUREE', 'ANNULEE'].includes(String(orderStatus || '').toUpperCase());
 }
 
-module.exports = { canViewBarOrder, getBarOrderVisibilityFilter, canAppendToBarOrder };
+function canCancelBarOrder(order, user) {
+  const role = String(user?.role || '').toLowerCase();
+  const status = String(order?.statut || '').toUpperCase();
+  const hasPayments = Boolean(order?.has_payments) || Number(order?.montant_paye || 0) > 0;
+  if (hasPayments || ['ENCAISSEE', 'CLOTUREE', 'ANNULEE'].includes(status)) return false;
+  if (['admin', 'manager'].includes(role)) return true;
+
+  if (!['hotesse', 'serveur'].includes(role) || status !== 'EN_ATTENTE') return false;
+  const userId = getUserId(user);
+  return userId !== null && Number(order?.created_by) === userId;
+}
+
+function canHardDeleteBarOrder(order) {
+  const status = String(order?.statut || '').toUpperCase();
+  return !order?.has_payment_rows && !['ENCAISSEE', 'CLOTUREE'].includes(status);
+}
+
+module.exports = {
+  canViewBarOrder,
+  getBarOrderVisibilityFilter,
+  canAppendToBarOrder,
+  canCancelBarOrder,
+  canHardDeleteBarOrder,
+};

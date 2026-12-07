@@ -203,10 +203,13 @@ async function listTransactionsHandler(req, res) {
   const { pool } = require('../config/db');
   const [rows] = await pool.query(
     `SELECT t.*, bp.nom, bp.prix, bp.categorie,
-            bo.client_name, bo.moyen_paiement
+            bo.client_name, bo.moyen_paiement, bt.numero AS table_numero,
+            u.nom AS creator_nom, u.prenom AS creator_prenom
      FROM bar_transactions t
      JOIN bar_products bp ON bp.id = t.product_id
      JOIN bar_orders bo ON bo.id = t.order_id
+     LEFT JOIN bar_tables bt ON bt.id = bo.table_id
+     LEFT JOIN users u ON u.id_admin = bo.created_by
      WHERE t.statut = 'PAYEE'
      ORDER BY t.created_at DESC LIMIT 50`
   );
@@ -350,7 +353,7 @@ async function updateBarOrderStatusHandler(req, res) {
   if (!['EN_ATTENTE', 'EN_PREPARATION', 'PRETE', 'SERVIE', 'ENCAISSEE', 'ANNULEE'].includes(statut)) {
     throw ApiError.badRequest('Statut de commande invalide');
   }
-  const order = await updateBarOrderStatus(req.params.id, statut, moyen_paiement, req.user?.role);
+  const order = await updateBarOrderStatus(req.params.id, statut, moyen_paiement, req.user);
   if (!order) throw ApiError.notFound(`Commande #${req.params.id} introuvable`);
   return ok(res, order);
 }
