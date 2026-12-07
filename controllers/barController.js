@@ -9,6 +9,7 @@ const {
   listBarOrders,
   listBarHistory,
   createBarOrder,
+  getActiveBarOrderByTable,
   appendItemsToActiveBarOrder,
   updateBarOrder,
   deleteBarOrder,
@@ -25,6 +26,7 @@ const barEquipmentModel = require('../models/barEquipment.model');
 const { createCrudController } = require('./controllerFactory');
 const ApiError = require('../utils/ApiError');
 const { ok, created } = require('../utils/apiResponse');
+const { canViewBarOrder, canAppendToBarOrderByUser } = require('../utils/barOrderAccess');
 
 const tablesCrud = {
   ...createCrudController(BarTables, { filterable: ['statut'] }),
@@ -314,8 +316,36 @@ async function appendActiveTableItemsHandler(req, res) {
     throw ApiError.badRequest('Identifiant de table invalide.');
   }
   const normalized = normalizeBarOrderRequest({ table: tableId, items: req.body?.items });
-  const order = await appendItemsToActiveBarOrder(tableId, normalized.items, req.user?.role);
+  const order = await appendItemsToActiveBarOrder(tableId, normalized.items, req.user?.role, req.user);
   return ok(res, order);
+}
+
+async function activeOrderByTableHandler(req, res) {
+  const tableId = Number(req.params.tableId);
+  if (!Number.isSafeInteger(tableId) || tableId <= 0) {
+    throw ApiError.badRequest('Identifiant de table invalide.');
+  }
+  const order = await getActiveBarOrderByTable(tableId);
+  if (!order || Number(order.table) !== tableId) return ok(res, null);
+  const detailsAvailable = canViewBarOrder(order, req.user);
+  return ok(res, {
+    id: Number(order.id),
+    table_id: Number(order.table),
+    statut: order.statut,
+    created_by: order.created_by ?? null,
+    creator_nom: order.creator_nom ?? null,
+    creator_prenom: order.creator_prenom ?? null,
+    can_add: canAppendToBarOrderByUser(order, req.user),
+    details_available: detailsAvailable,
+    ...(detailsAvailable ? {
+      created_at: order.created_at,
+      montant_total: Number(order.total) || 0,
+      items: (order.items || []).map((item) => ({
+        product_nom: item.nom || `Article #${item.product_id}`,
+        quantite: Number(item.quantite) || 0,
+      })),
+    } : {}),
+  });
 }
 
 async function updateBarOrderHandler(req, res) {
@@ -413,7 +443,7 @@ module.exports = {
   addTransactionHandler, latestTransactionsByProductHandler, listTransactionsHandler,
   listBarOrdersHandler, listBarHistoryHandler, getBarReportHandler, saveBarReportHandler,
   getProductHistoryHandler,
-  createBarOrderHandler, appendActiveTableItemsHandler, updateBarOrderHandler, deleteBarOrderHandler, updateBarOrderStatusHandler,
+  createBarOrderHandler, activeOrderByTableHandler, appendActiveTableItemsHandler, updateBarOrderHandler, deleteBarOrderHandler, updateBarOrderStatusHandler,
   getBarOrderPaymentsHandler, recordBarOrderPaymentsHandler, correctBarOrderPaymentHandler, closeAllBarOrdersHandler,
   normalizeBarOrderRequest,
 };

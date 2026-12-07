@@ -658,7 +658,30 @@ async function activeOrderByTableHandler(req, res) {
   if (!Number.isSafeInteger(tableId) || tableId < 1) {
     throw ApiError.badRequest('Identifiant de table invalide');
   }
-  return ok(res, await resto.activeOrderByTable(tableId));
+  const order = await resto.activeOrderByTable(tableId);
+  if (order && !canAccessRestaurantOrder(order, req.user)) {
+    const creatorName = [order.creator_prenom, order.creator_nom].filter(Boolean).join(' ');
+    const detailsAvailable = canViewRestaurantOrder(order, req.user);
+    return ok(res, {
+      occupied: true,
+      can_add: false,
+      table_id: Number(order.table_id),
+      statut: order.statut,
+      creator_name: creatorName || null,
+      details_available: detailsAvailable,
+      ...(detailsAvailable ? {
+        created_at: order.created_at,
+        montant_total: Number(order.montant_total) || 0,
+        items: (order.items || []).map((item) => ({
+          product_nom: item.product_nom || item.product?.nom || `Article #${item.product_id}`,
+          quantite: Number(item.quantite) || 0,
+          cuisson: item.cuisson || null,
+          statut_cuisine: item.statut_cuisine || null,
+        })),
+      } : {}),
+    });
+  }
+  return ok(res, order ? { ...order, occupied: true, can_add: true } : null);
 }
 
 async function updateOrderHandler(req, res) {

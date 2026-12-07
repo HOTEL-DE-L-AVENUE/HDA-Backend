@@ -46,6 +46,7 @@ router.use(requireAuth, (req, res, next) => {
 	const path = req.path;
 	if (role === 'caisse' || role === 'caissier') {
 		if (method === 'GET' && ['/products', '/stock', '/tables', '/orders', '/transactions', '/sessions/open', '/cashier-status'].includes(path)) return next();
+		if (method === 'GET' && /^\/orders\/active-by-table\/\d+$/.test(path)) return next();
 		if (method === 'GET' && /^\/orders\/\d+\/payments$/.test(path)) return next();
 		if (method === 'GET' && /^\/reports\/\d{4}-\d{2}-\d{2}$/.test(path)) return next();
 		if (method === 'POST' && path === '/orders') return next();
@@ -61,7 +62,8 @@ router.use(requireAuth, (req, res, next) => {
 	const canViewProducts = method === 'GET' && (/^\/products(?:\/\d+)?$/.test(path) || path === '/stock' || path === '/tables');
 	const canManageOrders = /^\/orders(?:\/\d+)?(?:\/status)?$/.test(path) && (
 		method === 'GET' || method === 'POST' && path === '/orders' || method === 'PUT'
-	) || method === 'POST' && /^\/orders\/active-table\/\d+\/items$/.test(path);
+	) || method === 'GET' && /^\/orders\/active-by-table\/\d+$/.test(path)
+		|| method === 'POST' && /^\/orders\/active-table\/\d+\/items$/.test(path);
 	if (canViewProducts || canManageOrders) return next();
 	return next(require('../utils/ApiError').forbidden('Le rÃ´le serveur est limitÃ© aux produits et aux commandes'));
 });
@@ -112,6 +114,7 @@ router.post('/reports', cashierRoles, ctrl.saveBarReportHandler);
 router.get('/product-history', adminOnly, ctrl.getProductHistoryHandler);
 
 router.get('/orders', ctrl.listBarOrdersHandler);
+router.get('/orders/active-by-table/:tableId', ctrl.activeOrderByTableHandler);
 router.post('/orders', createOrderRoles, ctrl.createBarOrderHandler);
 router.post('/orders/active-table/:tableId/items', createOrderRoles, ctrl.appendActiveTableItemsHandler);
 router.put('/orders/:id', orderRoles, ctrl.updateBarOrderHandler);

@@ -31,6 +31,11 @@ function canAppendToBarOrder(orderStatus) {
   return !['ENCAISSEE', 'CLOTUREE', 'ANNULEE'].includes(String(orderStatus || '').toUpperCase());
 }
 
+function canAppendToBarOrderByUser(order, user) {
+  const userId = getUserId(user);
+  return userId !== null && Number(order?.created_by) === userId;
+}
+
 function canCancelBarOrder(order, user) {
   const role = String(user?.role || '').toLowerCase();
   const status = String(order?.statut || '').toUpperCase();
@@ -52,6 +57,7 @@ module.exports = {
   canViewBarOrder,
   getBarOrderVisibilityFilter,
   canAppendToBarOrder,
+  canAppendToBarOrderByUser,
   canCancelBarOrder,
   canHardDeleteBarOrder,
 };

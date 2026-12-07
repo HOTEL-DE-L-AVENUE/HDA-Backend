@@ -7,21 +7,40 @@ const BarTables = createCrudModel({
   sortable: ['id', 'numero', 'statut'],
 });
 
+let defaultBarTablesPromise;
+
+function getMissingStandardBarTableNumbers(existingTables) {
+  const existingNumbers = new Set(existingTables
+    .map((table) => String(table.numero ?? '').trim().toUpperCase().replace(/^TB?\s*/, ''))
+    .filter((numero) => /^\d+$/.test(numero))
+    .map(Number));
+  return Array.from({ length: 16 }, (_, index) => index + 1)
+    .filter((number) => !existingNumbers.has(number));
+}
+
 async function ensureDefaultBarTables() {
   const { pool } = require('../config/db');
-  const defaultTables = Array.from({ length: 16 }, (_, index) => [
-    `T${index + 1}`,
-    index % 2 === 0 ? 4 : 2,
-    'LIBRE',
-  ]);
-
-  for (const [numero, capacite, statut] of defaultTables) {
-    await pool.query(
-      `INSERT INTO bar_tables (numero, capacite, statut)
-       SELECT ?, ?, ?
-       WHERE NOT EXISTS (SELECT 1 FROM bar_tables WHERE numero = ? LIMIT 1)`,
-      [numero, capacite, statut, numero]
-    );
+  if (!defaultBarTablesPromise) {
+    defaultBarTablesPromise = (async () => {
+      const [existingTables] = await pool.query('SELECT id, numero FROM bar_tables');
+      const missingTables = getMissingStandardBarTableNumbers(existingTables)
+        .map((number) => [`T${number}`, number % 2 === 1 ? 4 : 2, 'LIBRE']);
+      if (missingTables.length) {
+        await pool.query(
+          'INSERT INTO bar_tables (numero, capacite, statut) VALUES ?',
+          [missingTables]
+        );
+      }
+    })().catch((error) => {
+      defaultBarTablesPromise = undefined;
+      throw error;
+    });
+  }
+  const pending = defaultBarTablesPromise;
+  try {
+    await pending;
+  } finally {
+    if (defaultBarTablesPromise === pending) defaultBarTablesPromise = undefined;
   }
 }
 
@@ -53,4 +72,10 @@ async function reconcileBarTableStatuses() {
   `);
 }
 
-module.exports = { BarTables, tablesStats, ensureDefaultBarTables, reconcileBarTableStatuses };
+module.exports = {
+  BarTables,
+  tablesStats,
+  ensureDefaultBarTables,
+  reconcileBarTableStatuses,
+  getMissingStandardBarTableNumbers,
+};
