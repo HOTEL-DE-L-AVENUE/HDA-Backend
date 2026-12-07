@@ -4,6 +4,10 @@ const { createCrudModel } = require('./crudFactory');
 const stockModel = require('./stockModel');
 const { convertQuantity } = require('../utils/unitConversion');
 const ApiError = require('../utils/ApiError');
+const {
+  canModifyRestaurantOrderMetadata,
+  isEditableRestaurantOrderStatus,
+} = require('../utils/restaurantOrderAccess');
 
 let restaurantSchemaReady;
 
@@ -598,17 +602,32 @@ async function createOrderWithItems({ clientId, tableId, items, notes, locationT
   });
 }
 
-async function updateOrderWithItems({ orderId, clientId, tableId, items, notes, locationType, specialPersonName, moyenPaiementPrevu = null, actorRole = null }) {
+async function updateOrderWithItems({ orderId, clientId, tableId, items, notes, locationType, specialPersonName, moyenPaiementPrevu = null, actorRole = null, actorUserId = null }) {
   await ensureRestaurantSchema();
   return withTransaction(async (conn) => {
     const montantTotal = items.reduce((sum, item) => sum + Number(item.quantite) * Number(item.prix_unitaire), 0);
     const [existingRows] = await conn.query(
-      'SELECT id, table_id, statut, stock_deducted_at, order_ingredients_deducted FROM orders WHERE id = ? LIMIT 1 FOR UPDATE',
+      `SELECT id, table_id, statut, created_by, client_id, moyen_paiement_prevu, notes, location_type, special_person_name,
+              stock_deducted_at, order_ingredients_deducted
+         FROM orders WHERE id = ? AND source_module = 'RESTAURANT' LIMIT 1 FOR UPDATE`,
       [orderId]
     );
     if (!existingRows[0]) return null;
+    if (!isEditableRestaurantOrderStatus(existingRows[0].statut)) {
+      throw ApiError.conflict('Cette commande est déjà payée ou annulée et ne peut plus être modifiée.');
+    }
     const previousTableId = existingRows[0].table_id ? Number(existingRows[0].table_id) : null;
     const nextTableId = tableId ? Number(tableId) : null;
+    if (!canModifyRestaurantOrderMetadata(existingRows[0], actorRole, actorUserId, {
+      clientId,
+      tableId,
+      notes,
+      locationType,
+      specialPersonName,
+      moyenPaiementPrevu,
+    })) {
+      throw ApiError.forbidden('Vous pouvez ajouter des articles à cette commande, mais seul son créateur peut modifier ses informations.');
+    }
     if (nextTableId && nextTableId !== previousTableId) {
       const [[tableRow]] = await conn.query(
         'SELECT id, statut FROM tables_restaurant WHERE id = ? LIMIT 1 FOR UPDATE',
@@ -878,6 +897,21 @@ async function closeAllRestaurantOrders(orderIds = []) {
   });
 }
 
+async function activeOrderByTable(tableId) {
+  const [rows] = await pool.query(
+    `SELECT id FROM orders
+      WHERE table_id = ? AND source_module = 'RESTAURANT'
+        AND statut NOT IN ('PAYEE', 'PAYE', 'ANNULEE')
+      ORDER BY created_at DESC, id DESC
+      LIMIT 2`,
+    [tableId]
+  );
+  if (rows.length > 1) {
+    throw ApiError.conflict('Plusieurs commandes actives sont associées à cette table. Contactez un responsable.');
+  }
+  return rows.length ? orderWithItems(rows[0].id) : null;
+}
+
 async function ordersByTable(statutFilter = 'EN_COURS') {
   const [rows] = await pool.query(
     `SELECT * FROM orders WHERE source_module = 'RESTAURANT' AND statut = ? AND (cloturee = 0 OR cloturee IS NULL) ORDER BY created_at DESC`,
@@ -889,7 +923,7 @@ async function ordersByTable(statutFilter = 'EN_COURS') {
 module.exports = {
   TablesRestaurant, Orders, OrderItems,
   RestaurantCashiers, RestaurantSessions,
-  createOrderWithItems, updateOrderWithItems, orderWithItems, ordersByTable, ensureRestaurantSchema, ingredientNeeds, restoreOrderIngredients,
+  createOrderWithItems, updateOrderWithItems, orderWithItems, activeOrderByTable, ordersByTable, ensureRestaurantSchema, ingredientNeeds, restoreOrderIngredients,
   syncOrderIngredients,
   recordRestaurantIngredientMovement, consumeRestaurantRecipeIngredients,
   closeAllRestaurantOrders, updateOrderStatus,

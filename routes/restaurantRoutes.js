@@ -24,7 +24,7 @@ router.use(requireAuth, (req, res, next) => {
     if (!hasRestaurant) return next(ApiError.forbidden('Le module Restaurant n’est pas attribué à cet utilisateur'));
     if (method === 'GET' && ['/orders', '/stats', '/menu', '/products', '/categories', '/tables'].includes(path)) return next();
     if (method === 'POST' && path === '/orders') return next();
-    if (method === 'GET' && /^\/orders\/[^/]+\/(?:detail|invoice(?:\.pdf)?)$/.test(path)) return next();
+    if (method === 'GET' && (/^\/orders\/[^/]+\/(?:detail|invoice(?:\.pdf)?)$/.test(path) || /^\/orders\/active-by-table\/\d+$/.test(path))) return next();
     if (method === 'PUT' && (/^\/orders\/[^/]+$/.test(path) || /^\/orders\/[^/]+\/status$/.test(path))) return next();
     if (method === 'POST' && ['/payments', '/orders/close-all', '/cashier/open', '/cashier/close'].includes(path)) return next();
     return next(ApiError.forbidden('Le rôle caisse est limité aux chiffres et aux opérations d’encaissement du restaurant'));
@@ -34,7 +34,8 @@ router.use(requireAuth, (req, res, next) => {
     const canReadProducts = method === 'GET' && (
       path === '/products' || path === '/categories' || path === '/tables'
     );
-    const isOrderPath = /^\/orders(?:\/[^/]+(?:\/(?:status|detail|invoice(?:\.pdf)?))?)?$/.test(path);
+    const isOrderPath = /^\/orders(?:\/[^/]+(?:\/(?:status|detail|invoice(?:\.pdf)?))?)?$/.test(path)
+      || /^\/orders\/active-by-table\/\d+$/.test(path);
     const canHandleOrders = isOrderPath && (
       (method === 'GET') ||
       (method === 'POST' && path === '/orders') ||
@@ -82,11 +83,14 @@ router.get('/menu', ctrl.menuHandler);
 // Orders - specific routes BEFORE CRUD
 router.post('/orders', ctrl.createOrderHandler);
 router.post('/orders/close-all', ctrl.closeAllRestaurantOrdersHandler);
+router.get('/orders', ctrl.ordersCrud.list);
 router.get('/orders/in-progress', ctrl.ordersInProgressHandler);
+router.get('/orders/active-by-table/:tableId', ctrl.activeOrderByTableHandler);
 router.get('/orders/history-total', ctrl.historyTotalHandler);
 router.get('/orders/:id/invoice', ctrl.orderInvoiceHandler);
 router.get('/orders/:id/invoice.pdf', ctrl.orderInvoicePdfHandler);
 router.get('/orders/:id/detail', ctrl.orderDetailHandler);
+router.get('/orders/:id(\\d+)', ctrl.orderByIdHandler);
 router.put('/orders/:id', ctrl.updateOrderHandler);
 router.put('/orders/:id/status', requireRole('admin', 'manager', 'caisse', 'caissier', 'hotesse', 'serveur'), ctrl.updateOrderStatusHandler);
 router.delete('/orders/:id', requireRole('admin'), ctrl.removeOrderHandler);

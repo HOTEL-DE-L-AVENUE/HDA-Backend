@@ -14,6 +14,8 @@ const {
   getRestaurantHistoryDateRange,
   buildRestaurantHistoryResponse,
 } = require('../utils/restaurantOrderHistory');
+const { getPagination, getSort, buildWhere } = require('../utils/queryHelpers');
+const { getRestaurantOrderOwnerId, canAccessRestaurantOrder } = require('../utils/restaurantOrderAccess');
 
 // Simple HTML escaper for values interpolated into the invoice template
 function escapeHtml(input) {
@@ -27,7 +29,35 @@ function escapeHtml(input) {
 }
 
 const tablesCrud = createCrudController(resto.TablesRestaurant, { filterable: ['statut'] });
-const ordersCrud = createCrudController(resto.Orders, { filterable: ['client_id', 'statut', 'source_module'] });
+const ordersCrudBase = createCrudController(resto.Orders, { filterable: ['client_id', 'statut', 'source_module', 'created_by'] });
+const orderFilters = ['client_id', 'statut', 'source_module', 'created_by'];
+const ordersCrud = {
+  ...ordersCrudBase,
+  list: async (req, res) => {
+    const ownerId = getRestaurantOrderOwnerId(req.user);
+    if (ownerId === null) {
+      throw ApiError.forbidden('Identifiant utilisateur invalide pour consulter les commandes.');
+    }
+    const filters = { ...req.query };
+    if (ownerId !== undefined) filters.created_by = ownerId;
+    const { page, limit, offset } = getPagination(filters);
+    const orderBy = getSort(filters, resto.Orders.sortableCols, resto.Orders.pk);
+    const { sql: whereSql, values: whereValues } = buildWhere(filters, orderFilters);
+    const [rows, total] = await Promise.all([
+      resto.Orders.findAll({ whereSql, whereValues, orderBy, limit, offset }),
+      resto.Orders.count({ whereSql, whereValues }),
+    ]);
+    return ok(res, rows, { page, limit, total, totalPages: Math.ceil(total / limit) });
+  },
+  getOne: async (req, res) => {
+    const order = await resto.orderWithItems(req.params.id);
+    if (!order) throw ApiError.notFound(`Commande #${req.params.id} introuvable`);
+    if (!canAccessRestaurantOrder(order, req.user)) {
+      throw ApiError.forbidden('Cette commande ne fait pas partie de vos commandes.');
+    }
+    return ok(res, order);
+  },
+};
 
 function canonicalOrderStatus(status) {
   const normalized = String(status || '').toUpperCase();
@@ -594,6 +624,14 @@ async function createOrderHandler(req, res) {
   return created(res, order);
 }
 
+async function activeOrderByTableHandler(req, res) {
+  const tableId = Number(req.params.tableId);
+  if (!Number.isSafeInteger(tableId) || tableId < 1) {
+    throw ApiError.badRequest('Identifiant de table invalide');
+  }
+  return ok(res, await resto.activeOrderByTable(tableId));
+}
+
 async function updateOrderHandler(req, res) {
   const { client_id, table_id, items, notes, location_type, special_person_name, moyen_paiement } = req.body;
   if (!Array.isArray(items) || !items.length) throw ApiError.badRequest('items requis (au moins une ligne)');
@@ -627,6 +665,7 @@ async function updateOrderHandler(req, res) {
     specialPersonName: special_person_name,
     moyenPaiementPrevu: moyen_paiement || null,
     actorRole: req.user?.role,
+    actorUserId: req.user?.id_admin,
   });
   if (!order) throw ApiError.notFound(`Commande #${req.params.id} introuvable`);
   return ok(res, order);
@@ -635,12 +674,27 @@ async function updateOrderHandler(req, res) {
 async function orderDetailHandler(req, res) {
   const order = await resto.orderWithItems(req.params.id);
   if (!order) throw ApiError.notFound(`Commande #${req.params.id} introuvable`);
+  if (!canAccessRestaurantOrder(order, req.user)) {
+    throw ApiError.forbidden('Cette commande ne fait pas partie de vos commandes.');
+  }
+  return ok(res, order);
+}
+
+async function orderByIdHandler(req, res) {
+  const order = await resto.orderWithItems(req.params.id);
+  if (!order) throw ApiError.notFound(`Commande #${req.params.id} introuvable`);
+  if (!canAccessRestaurantOrder(order, req.user)) {
+    throw ApiError.forbidden('Cette commande ne fait pas partie de vos commandes.');
+  }
   return ok(res, order);
 }
 
 async function orderInvoiceHandler(req, res) {
   const order = await resto.orderWithItems(req.params.id);
   if (!order) throw ApiError.notFound(`Commande #${req.params.id} introuvable`);
+  if (!canAccessRestaurantOrder(order, req.user)) {
+    throw ApiError.forbidden('Cette commande ne fait pas partie de vos commandes.');
+  }
 
   let client = null;
   if (order.client_id) {
@@ -739,6 +793,9 @@ async function orderInvoiceHandler(req, res) {
 async function orderInvoicePdfHandler(req, res) {
   const order = await resto.orderWithItems(req.params.id);
   if (!order) throw ApiError.notFound(`Commande #${req.params.id} introuvable`);
+  if (!canAccessRestaurantOrder(order, req.user)) {
+    throw ApiError.forbidden('Cette commande ne fait pas partie de vos commandes.');
+  }
 
   let client = null;
   if (order.client_id) {
@@ -811,6 +868,12 @@ async function orderInvoicePdfHandler(req, res) {
 }
 
 async function ordersInProgressHandler(req, res) {
+  const ownerId = getRestaurantOrderOwnerId(req.user);
+  if (ownerId === null) {
+    throw ApiError.forbidden('Identifiant utilisateur invalide pour consulter les commandes.');
+  }
+  const ownerFilter = ownerId === undefined ? '' : ' AND o.created_by = ?';
+  const params = ownerId === undefined ? [] : [ownerId];
   const [rows] = await pool.query(
     `SELECT o.*, c.nom as client_nom, c.prenom as client_prenom,
             t.numero as table_numero,
@@ -819,8 +882,9 @@ async function ordersInProgressHandler(req, res) {
        LEFT JOIN clients c ON c.id = o.client_id
        LEFT JOIN tables_restaurant t ON t.id = o.table_id
        LEFT JOIN users u ON u.id_admin = o.created_by
-      WHERE o.source_module = 'RESTAURANT' AND o.statut != 'ANNULEE' AND o.statut != 'PAYEE'
-      ORDER BY o.created_at ASC`
+      WHERE o.source_module = 'RESTAURANT' AND o.statut != 'ANNULEE' AND o.statut != 'PAYEE'${ownerFilter}
+      ORDER BY o.created_at ASC`,
+    params
   );
   return ok(res, rows);
 }
@@ -1075,6 +1139,9 @@ async function updateOrderStatusHandler(req, res) {
       [req.params.id]
     );
     if (!order) throw ApiError.notFound('Commande introuvable');
+    if (!canAccessRestaurantOrder(order, req.user)) {
+      throw ApiError.forbidden('Seule l’hôtesse qui a créé cette commande peut modifier son statut.');
+    }
     if (!isAllowedRestaurantStatusTransition(order.statut, statut)) {
       throw ApiError.conflict(`La commande a déjà changé d’état (${order.statut}). Actualisez la liste avant de réessayer.`);
     }
@@ -1314,7 +1381,7 @@ module.exports = {
   getRestaurantReportHandler, saveRestaurantReportHandler,
   getProductHistoryHandler,
   tablesCrud, ordersCrud, orderItemsCrud, cashiersCrud, sessionsCrud, productsCrud,
-  createOrderHandler, updateOrderHandler, orderDetailHandler, orderInvoiceHandler, ordersInProgressHandler,
+  createOrderHandler, updateOrderHandler, orderDetailHandler, orderByIdHandler, activeOrderByTableHandler, orderInvoiceHandler, ordersInProgressHandler,
   orderInvoicePdfHandler, closeAllRestaurantOrdersHandler,
   restaurantStockHandler, restaurantStockMovementsHandler,
   restaurantIngredientsHandler, createRestaurantIngredientHandler, updateRestaurantIngredientHandler, listRestaurantRecipesHandler, getRestaurantProductRecipeHandler, saveRestaurantProductRecipeHandler,
