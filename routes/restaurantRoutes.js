@@ -20,6 +20,12 @@ router.use(requireAuth, (req, res, next) => {
   const path = req.path;
   const method = req.method;
   const hasRestaurant = assignedModules(req.user?.module).includes('restaurant');
+  if (role === 'cuisine') {
+    if (!hasRestaurant) return next(ApiError.forbidden('Le module Restaurant n’est pas attribué à cet utilisateur'));
+    if (method === 'GET' && path === '/kitchen/orders') return next();
+    if (method === 'PUT' && /^\/kitchen\/items\/\d+\/ready$/.test(path)) return next();
+    return next(ApiError.forbidden('Le rôle cuisine est limité à la file de préparation Restaurant'));
+  }
   if (role === 'caisse' || role === 'caissier') {
     if (!hasRestaurant) return next(ApiError.forbidden('Le module Restaurant n’est pas attribué à cet utilisateur'));
     if (method === 'GET' && ['/orders', '/orders/history-total', '/stats', '/menu', '/products', '/categories', '/tables'].includes(path)) return next();
@@ -89,8 +95,10 @@ router.get('/orders', ctrl.ordersCrud.list);
 router.get('/orders/in-progress', ctrl.ordersInProgressHandler);
 router.get('/orders/active-by-table/:tableId', ctrl.activeOrderByTableHandler);
 router.get('/orders/history-total', ctrl.historyTotalHandler);
-router.get('/orders/:id/invoice', ctrl.orderInvoiceHandler);
-router.get('/orders/:id/invoice.pdf', ctrl.orderInvoicePdfHandler);
+router.get('/kitchen/orders', requireRole('admin', 'cuisine'), ctrl.kitchenOrdersHandler);
+router.put('/kitchen/items/:itemId/ready', requireRole('admin', 'cuisine'), ctrl.markKitchenOrderItemReadyHandler);
+router.get('/orders/:id/invoice', requireRole('admin', 'manager', 'caisse', 'caissier'), ctrl.orderInvoiceHandler);
+router.get('/orders/:id/invoice.pdf', requireRole('admin', 'manager', 'caisse', 'caissier'), ctrl.orderInvoicePdfHandler);
 router.get('/orders/:id/detail', ctrl.orderDetailHandler);
 router.get('/orders/:id(\\d+)', ctrl.orderByIdHandler);
 router.put('/orders/:id', ctrl.updateOrderHandler);

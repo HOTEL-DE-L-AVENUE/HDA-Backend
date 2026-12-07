@@ -15,7 +15,12 @@ const {
   buildRestaurantHistoryResponse,
 } = require('../utils/restaurantOrderHistory');
 const { getPagination, getSort, buildWhere } = require('../utils/queryHelpers');
-const { getRestaurantOrderOwnerId, canAccessRestaurantOrder } = require('../utils/restaurantOrderAccess');
+const { canServeRestaurantOrder } = require('../utils/restaurantKitchenRules');
+const {
+  getRestaurantOrderOwnerId,
+  canAccessRestaurantOrder,
+  canCancelRestaurantOrder,
+} = require('../utils/restaurantOrderAccess');
 const {
   normalizeRestaurantPayments,
   normalizeRestaurantPaymentCorrection,
@@ -76,8 +81,9 @@ function isAllowedRestaurantStatusTransition(currentStatus, nextStatus) {
   if (current === next) return true;
 
   const allowedNextStatuses = {
-    EN_ATTENTE: ['EN_COURS', 'ANNULEE'],
-    EN_COURS: ['SERVIE', 'ANNULEE'],
+    EN_ATTENTE: ['EN_COURS', 'PRETE', 'ANNULEE'],
+    EN_COURS: ['PRETE', 'SERVIE', 'ANNULEE'],
+    PRETE: ['SERVIE', 'ANNULEE'],
     SERVIE: ['PAYEE', 'ANNULEE'],
   };
   return Boolean(allowedNextStatuses[current]?.includes(next));
@@ -1134,7 +1140,7 @@ async function menuHandler(req, res) {
 
 async function updateOrderStatusHandler(req, res) {
   const { statut } = req.body;
-  if (!statut || !['EN_ATTENTE', 'EN_COURS', 'PRETE', 'SERVIE', 'PAYEE', 'ANNULEE'].includes(statut)) {
+  if (!statut || !['EN_ATTENTE', 'EN_COURS', 'SERVIE', 'PAYEE', 'ANNULEE'].includes(statut)) {
     throw ApiError.badRequest('statut invalide');
   }
 
@@ -1145,7 +1151,10 @@ async function updateOrderStatusHandler(req, res) {
       [req.params.id]
     );
     if (!order) throw ApiError.notFound('Commande introuvable');
-    if (!canAccessRestaurantOrder(order, req.user)) {
+    if (statut === 'ANNULEE' && !canCancelRestaurantOrder(order, req.user)) {
+      throw ApiError.forbidden('Seule l’hôtesse propriétaire peut annuler une commande en attente ; le manager ou l’admin peut annuler toute commande non payée.');
+    }
+    if (statut !== 'ANNULEE' && !canAccessRestaurantOrder(order, req.user)) {
       throw ApiError.forbidden('Seule l’hôtesse qui a créé cette commande peut modifier son statut.');
     }
     if (!isAllowedRestaurantStatusTransition(order.statut, statut)) {
@@ -1153,6 +1162,18 @@ async function updateOrderStatusHandler(req, res) {
     }
     if (canonicalOrderStatus(order.statut) === canonicalOrderStatus(statut)) {
       return;
+    }
+    if (statut === 'SERVIE' && ['EN_COURS', 'PRETE'].includes(canonicalOrderStatus(order.statut))) {
+      const [[pendingKitchenItems]] = await conn.query(
+        `SELECT COUNT(*) AS total
+           FROM order_items oi
+           JOIN products p ON p.id = oi.product_id AND p.envoyer_en_cuisine = 1
+          WHERE oi.order_id = ? AND oi.statut_cuisine <> 'PRETE'`,
+        [req.params.id]
+      );
+      if (!canServeRestaurantOrder(order.statut, pendingKitchenItems.total)) {
+        throw ApiError.conflict('La cuisine doit d’abord marquer tous les plats comme prêts.');
+      }
     }
     
     // Si on annule une commande avec stock déduit, rétablir le stock
@@ -1180,12 +1201,31 @@ async function updateOrderStatusHandler(req, res) {
   return ok(res, { message: 'Statut mis à jour' });
 }
 
+async function kitchenOrdersHandler(req, res) {
+  return ok(res, await resto.getKitchenOrders());
+}
+
+async function markKitchenOrderItemReadyHandler(req, res) {
+  const itemId = Number(req.params.itemId);
+  if (!Number.isSafeInteger(itemId) || itemId < 1) {
+    throw ApiError.badRequest('Identifiant d’article invalide.');
+  }
+  return ok(res, await resto.markRestaurantKitchenItemReady(itemId));
+}
+
 async function removeOrderHandler(req, res) {
-  const role = String(req.user?.role || '').toLowerCase();
-  const [[order]] = await pool.query('SELECT statut FROM orders WHERE id = ? AND source_module = "RESTAURANT" LIMIT 1', [req.params.id]);
+  await resto.ensureRestaurantSchema();
+  const [[order]] = await pool.query(
+    `SELECT o.statut,
+            (SELECT COUNT(*) FROM payments p WHERE p.order_id = o.id) AS payment_count
+       FROM orders o
+      WHERE o.id = ? AND o.source_module = 'RESTAURANT'
+      LIMIT 1`,
+    [req.params.id]
+  );
   if (!order) throw ApiError.notFound('Commande introuvable');
-  if (['EN_COURS', 'PRETE', 'SERVIE', 'PAYE', 'PAYEE'].includes(String(order.statut).toUpperCase()) && role !== 'admin') {
-    throw ApiError.forbidden('Seul un administrateur peut supprimer une commande déjà démarrée ou servie');
+  if (['PAYE', 'PAYEE'].includes(String(order.statut).toUpperCase()) || Number(order.payment_count) > 0) {
+    throw ApiError.conflict('Une commande ayant un paiement doit rester dans l’historique ; annulez-la si nécessaire.');
   }
   const deleted = await resto.Orders.remove(req.params.id);
   if (!deleted) throw ApiError.notFound('Commande introuvable');
@@ -1560,7 +1600,7 @@ module.exports = {
   adjustRestaurantStockHandler, removeRestaurantStockHandler, consumeRestaurantPortionHandler,
   getRestaurantPurchasesHandler, getRestaurantPurchaseByIdHandler,
   listRestaurantPurchasesHandler, restaurantPurchaseDetailHandler, createRestaurantPurchaseHandler,
-  menuHandler, updateOrderStatusHandler, removeOrderHandler, historyTotalHandler, openCashierHandler, closeCashierHandler,
+  menuHandler, updateOrderStatusHandler, kitchenOrdersHandler, markKitchenOrderItemReadyHandler, removeOrderHandler, historyTotalHandler, openCashierHandler, closeCashierHandler,
   isAllowedRestaurantStatusTransition,
   cashierStatusHandler, processPaymentHandler, correctPaymentHandler, billToRoomHandler, statsHandler,
 };

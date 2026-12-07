@@ -31,7 +31,17 @@ function canModifyRestaurantOrderMetadata(order, actorRole, actorUserId, updates
 }
 
 function isEditableRestaurantOrderStatus(status) {
-  return ['EN_ATTENTE', 'EN_COURS', 'SERVIE'].includes(String(status || '').toUpperCase());
+  return ['EN_ATTENTE', 'EN_COURS', 'PRETE', 'SERVIE'].includes(String(status || '').toUpperCase());
+}
+
+function canCancelRestaurantOrder(order, user) {
+  const role = String(user?.role || '').toLowerCase();
+  const status = String(order?.statut || '').toUpperCase();
+  if (!['EN_ATTENTE', 'EN_COURS', 'PRETE', 'SERVIE'].includes(status)) return false;
+  if (role === 'admin' || role === 'manager') return true;
+  return role === 'hotesse'
+    && status === 'EN_ATTENTE'
+    && canAccessRestaurantOrder(order, user);
 }
 
 module.exports = {
@@ -39,4 +49,5 @@ module.exports = {
   canAccessRestaurantOrder,
   canModifyRestaurantOrderMetadata,
   isEditableRestaurantOrderStatus,
+  canCancelRestaurantOrder,
 };
