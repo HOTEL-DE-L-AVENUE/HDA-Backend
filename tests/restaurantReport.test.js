@@ -47,21 +47,23 @@ test('restaurant reports are created, saved, updated and read from their dedicat
       reportDate: '2026-01-01',
       personnel: { gerante: 'Mme A' },
       manual: { depense: '1000' },
-      metrics: { c1: 5000 },
+      metrics: { c1: 5000, orangeMoney: 250 },
       createdBy: 7,
     });
     assert.equal(first.reportDate, '2026-01-01');
     assert.equal(first.metrics.c1, 5000);
+    assert.equal(first.metrics.orangeMoney, 250);
 
     const updated = await reportModel.saveRestaurantReport({
       reportDate: '2026-01-01',
       personnel: { gerante: 'Mme B' },
       manual: { depense: '2000' },
-      metrics: { c1: 9000 },
+      metrics: { c1: 9000, orangeMoney: 500 },
       createdBy: 8,
     });
     assert.equal(updated.personnel.gerante, 'Mme B');
     assert.equal(updated.metrics.c1, 9000);
+    assert.equal(updated.metrics.orangeMoney, 500);
 
     const loaded = await reportModel.getRestaurantReport('2026-01-01');
     assert.equal(loaded.manual.depense, '2000');

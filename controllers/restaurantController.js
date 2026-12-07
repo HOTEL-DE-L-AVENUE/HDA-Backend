@@ -16,6 +16,12 @@ const {
 } = require('../utils/restaurantOrderHistory');
 const { getPagination, getSort, buildWhere } = require('../utils/queryHelpers');
 const { getRestaurantOrderOwnerId, canAccessRestaurantOrder } = require('../utils/restaurantOrderAccess');
+const {
+  normalizeRestaurantPayments,
+  normalizeRestaurantPaymentCorrection,
+  canCorrectRestaurantPayment,
+  getRestaurantPaymentStatus,
+} = require('../utils/restaurantPaymentRules');
 
 // Simple HTML escaper for values interpolated into the invoice template
 function escapeHtml(input) {
@@ -1203,7 +1209,10 @@ async function historyTotalHandler(req, res) {
   const [payments] = await pool.query(
     `SELECT p.id AS payment_id, p.order_id,
             COALESCE(p.date_paiement, o.created_at) AS date_paiement,
-            p.montant, p.moyen_paiement, t.numero AS table_numero
+            p.montant, p.moyen_paiement, t.numero AS table_numero,
+            p.payment_group_id, p.reversal_of_payment_id, p.correction_of_payment_id, p.correction_reason,
+            p.created_by, p.cashier_session_id,
+            EXISTS(SELECT 1 FROM payments reversed WHERE reversed.reversal_of_payment_id = p.id) AS is_reversed
        FROM payments p
        JOIN orders o ON o.id = p.order_id
        LEFT JOIN tables_restaurant t ON t.id = o.table_id
@@ -1211,9 +1220,27 @@ async function historyTotalHandler(req, res) {
       ORDER BY COALESCE(p.date_paiement, o.created_at) DESC, p.id DESC`,
     params
   );
+  const userId = Number(req.user?.id_admin);
+  let activeSession = null;
+  if (['caisse', 'caissier'].includes(String(req.user?.role || '').toLowerCase()) && userId > 0) {
+    const [[session]] = await pool.query(
+      `SELECT id, user_id, fermeture_at FROM restaurant_sessions
+       WHERE user_id = ? AND fermeture_at IS NULL
+       ORDER BY ouverture_at DESC LIMIT 1`,
+      [userId]
+    );
+    activeSession = session || null;
+  }
+  const authorizedPayments = payments.map((payment) => ({
+    ...payment,
+    can_correct: Number(payment.montant) > 0
+      && !Number(payment.is_reversed)
+      && !Number(payment.reversal_of_payment_id)
+      && canCorrectRestaurantPayment(payment, req.user, activeSession),
+  }));
   let items = [];
-  if (payments.length > 0) {
-    const orderIds = [...new Set(payments.map((payment) => Number(payment.order_id)))];
+  if (authorizedPayments.length > 0) {
+    const orderIds = [...new Set(authorizedPayments.map((payment) => Number(payment.order_id)))];
     const placeholders = orderIds.map(() => '?').join(', ');
     [items] = await pool.query(
       `SELECT oi.id, oi.order_id, oi.quantite, oi.prix_unitaire,
@@ -1229,7 +1256,7 @@ async function historyTotalHandler(req, res) {
     );
   }
 
-  return ok(res, buildRestaurantHistoryResponse(payments, items));
+  return ok(res, buildRestaurantHistoryResponse(authorizedPayments, items));
 }
 
 async function openCashierHandler(req, res) {
@@ -1271,22 +1298,73 @@ async function cashierStatusHandler(req, res) {
 }
 
 async function processPaymentHandler(req, res) {
-  const { order_id, moyen_paiement, montant } = req.body;
+  const { order_id, moyen_paiement, montant, payments: requestedPayments } = req.body;
+  await resto.ensureRestaurantSchema();
+  const actorId = Number(req.user?.id_admin) || null;
   const result = await withTransaction(async (conn) => {
     const [[order]] = await conn.query(
-      'SELECT id, table_id, montant_total FROM orders WHERE id = ? AND source_module = "RESTAURANT" FOR UPDATE',
+      'SELECT id, table_id, montant_total, statut FROM orders WHERE id = ? AND source_module = "RESTAURANT" FOR UPDATE',
       [order_id]
     );
     if (!order) throw ApiError.notFound('Commande introuvable');
 
-    const [payment] = await conn.query(
-      `INSERT INTO payments (order_id, moyen_paiement, montant, date_paiement)
-       VALUES (?, ?, ?, NOW())`,
-      [order_id, moyen_paiement, montant || order.montant_total]
-    );
+    if (!['SERVIE', 'PAYE', 'PAYEE'].includes(String(order.statut).toUpperCase())) {
+      throw ApiError.conflict('La commande doit être servie avant l’encaissement.');
+    }
 
-    await conn.query('UPDATE orders SET statut = "PAYEE" WHERE id = ?', [order_id]);
-    if (order.table_id) {
+    const [[paymentSummary]] = await conn.query(
+      'SELECT COALESCE(SUM(montant), 0) AS montant_paye FROM payments WHERE order_id = ?',
+      [order_id]
+    );
+    const montantPaye = Number(paymentSummary.montant_paye || 0);
+    const soldeRestant = Math.max(0, Number(order.montant_total || 0) - montantPaye);
+    if (soldeRestant <= 0) throw ApiError.conflict('Cette commande est déjà entièrement réglée.');
+
+    const paymentItems = Array.isArray(requestedPayments)
+      ? requestedPayments
+      : [{
+        moyen_paiement,
+        montant: montant === undefined || montant === null ? soldeRestant : montant,
+      }];
+    let normalized;
+    try {
+      normalized = normalizeRestaurantPayments(paymentItems, soldeRestant);
+    } catch (error) {
+      throw ApiError.badRequest(error.message);
+    }
+
+    let activeSessionId = null;
+    if (actorId) {
+      const [[session]] = await conn.query(
+        `SELECT id FROM restaurant_sessions
+         WHERE user_id = ? AND fermeture_at IS NULL
+         ORDER BY ouverture_at DESC LIMIT 1`,
+        [actorId]
+      );
+      activeSessionId = session?.id || null;
+    }
+    const paymentIds = [];
+    let paymentGroupId = null;
+    for (const paymentItem of normalized.payments) {
+      const [payment] = await conn.query(
+        `INSERT INTO payments
+          (order_id, moyen_paiement, montant, date_paiement, created_by, cashier_session_id, payment_group_id)
+         VALUES (?, ?, ?, NOW(), ?, ?, ?)`,
+        [order_id, paymentItem.moyen_paiement, paymentItem.montant, actorId, activeSessionId, paymentGroupId]
+      );
+      paymentIds.push(payment.insertId);
+      if (paymentGroupId === null) {
+        paymentGroupId = payment.insertId;
+        await conn.query('UPDATE payments SET payment_group_id = ? WHERE id = ?', [paymentGroupId, payment.insertId]);
+      }
+    }
+
+    const nouveauSolde = Math.max(0, soldeRestant - normalized.total);
+    const nouveauStatut = getRestaurantPaymentStatus(order.statut, nouveauSolde);
+    if (nouveauStatut !== String(order.statut).toUpperCase()) {
+      await conn.query('UPDATE orders SET statut = ? WHERE id = ?', [nouveauStatut, order_id]);
+    }
+    if (nouveauSolde === 0 && order.table_id) {
       const [[activeOrder]] = await conn.query(
         `SELECT COUNT(*) AS total FROM orders
          WHERE table_id = ? AND id <> ? AND source_module = 'RESTAURANT'
@@ -1297,7 +1375,101 @@ async function processPaymentHandler(req, res) {
         await conn.query('UPDATE tables_restaurant SET statut = "LIBRE" WHERE id = ?', [order.table_id]);
       }
     }
-    return payment;
+    return {
+      payment_ids: paymentIds,
+      montant_encaisse: normalized.total,
+      solde_restant: nouveauSolde,
+      payee: nouveauSolde === 0,
+    };
+  });
+
+  return created(res, result);
+}
+
+async function correctPaymentHandler(req, res) {
+  await resto.ensureRestaurantSchema();
+  const actorId = Number(req.user?.id_admin) || null;
+  const role = String(req.user?.role || '').toLowerCase();
+  const result = await withTransaction(async (conn) => {
+    const [[payment]] = await conn.query(
+      `SELECT p.id, p.order_id, p.moyen_paiement, p.montant, p.created_by, p.cashier_session_id,
+              p.reversal_of_payment_id, o.montant_total, o.table_id
+         FROM payments p
+         JOIN orders o ON o.id = p.order_id
+        WHERE p.id = ? AND o.source_module = 'RESTAURANT'
+        FOR UPDATE`,
+      [req.params.paymentId]
+    );
+    if (!payment) throw ApiError.notFound('Paiement introuvable');
+    if (Number(payment.montant) <= 0 || payment.reversal_of_payment_id) {
+      throw ApiError.badRequest('Seul un paiement actif peut être corrigé.');
+    }
+
+    const [[existingReversal]] = await conn.query(
+      'SELECT id FROM payments WHERE reversal_of_payment_id = ? LIMIT 1 FOR UPDATE',
+      [payment.id]
+    );
+    if (existingReversal) throw ApiError.conflict('Ce paiement a déjà été corrigé.');
+
+    let activeSession = null;
+    if (actorId && ['caisse', 'caissier'].includes(role)) {
+      const [[session]] = await conn.query(
+        `SELECT id, user_id, fermeture_at FROM restaurant_sessions
+         WHERE user_id = ? AND fermeture_at IS NULL
+         ORDER BY ouverture_at DESC LIMIT 1 FOR UPDATE`,
+        [actorId]
+      );
+      activeSession = session || null;
+    }
+
+    let correction;
+    try {
+      correction = normalizeRestaurantPaymentCorrection({
+        payment,
+        method: req.body?.moyen_paiement,
+        reason: req.body?.motif,
+        user: req.user,
+        activeSession,
+      });
+    } catch (error) {
+      if (error.message.startsWith('La correction est réservée')) throw ApiError.forbidden(error.message);
+      throw ApiError.badRequest(error.message);
+    }
+
+    const [reversal] = await conn.query(
+      `INSERT INTO payments
+        (order_id, moyen_paiement, montant, date_paiement, created_by, cashier_session_id,
+         reversal_of_payment_id, correction_reason, payment_group_id)
+       VALUES (?, ?, ?, NOW(), ?, ?, ?, ?, NULL)`,
+      [
+        payment.order_id,
+        payment.moyen_paiement,
+        -Number(payment.montant),
+        actorId,
+        activeSession?.id || null,
+        payment.id,
+        correction.motif,
+      ]
+    );
+    const correctionGroupId = reversal.insertId;
+    await conn.query('UPDATE payments SET payment_group_id = ? WHERE id = ?', [correctionGroupId, correctionGroupId]);
+    const [replacement] = await conn.query(
+      `INSERT INTO payments
+        (order_id, moyen_paiement, montant, date_paiement, created_by, cashier_session_id,
+         correction_of_payment_id, correction_reason, payment_group_id)
+       VALUES (?, ?, ?, NOW(), ?, ?, ?, ?, ?)`,
+      [
+        payment.order_id,
+        correction.moyen_paiement,
+        Number(payment.montant),
+        actorId,
+        activeSession?.id || null,
+        payment.id,
+        correction.motif,
+        correctionGroupId,
+      ]
+    );
+    return { payment_id: replacement.insertId, motif: correction.motif };
   });
 
   return created(res, result);
@@ -1390,5 +1562,5 @@ module.exports = {
   listRestaurantPurchasesHandler, restaurantPurchaseDetailHandler, createRestaurantPurchaseHandler,
   menuHandler, updateOrderStatusHandler, removeOrderHandler, historyTotalHandler, openCashierHandler, closeCashierHandler,
   isAllowedRestaurantStatusTransition,
-  cashierStatusHandler, processPaymentHandler, billToRoomHandler, statsHandler,
+  cashierStatusHandler, processPaymentHandler, correctPaymentHandler, billToRoomHandler, statsHandler,
 };

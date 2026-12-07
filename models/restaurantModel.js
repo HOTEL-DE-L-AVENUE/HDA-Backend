@@ -53,6 +53,19 @@ async function ensureRestaurantSchema() {
       if (!paymentColumns.some((column) => column.Field === 'date_paiement')) {
         await pool.query('ALTER TABLE payments ADD COLUMN date_paiement DATETIME NULL AFTER moyen_paiement');
       }
+      const paymentAuditColumns = [
+        ['created_by', 'BIGINT UNSIGNED NULL'],
+        ['cashier_session_id', 'BIGINT UNSIGNED NULL'],
+        ['payment_group_id', 'BIGINT UNSIGNED NULL'],
+        ['reversal_of_payment_id', 'BIGINT UNSIGNED NULL'],
+        ['correction_of_payment_id', 'BIGINT UNSIGNED NULL'],
+        ['correction_reason', 'VARCHAR(500) NULL'],
+      ];
+      for (const [name, definition] of paymentAuditColumns) {
+        if (!paymentColumns.some((column) => column.Field === name)) {
+          await pool.query(`ALTER TABLE payments ADD COLUMN ${name} ${definition}`);
+        }
+      }
 
       const [ftColumns] = await pool.query('SHOW COLUMNS FROM financial_transactions');
       if (!ftColumns.some((column) => column.Field === 'cloturee')) {
@@ -742,6 +755,7 @@ async function updateOrderWithItems({ orderId, clientId, tableId, items, notes, 
 }
 
 async function orderWithItems(orderId) {
+  await ensureRestaurantSchema();
   const [orderRows] = await pool.query(
     `SELECT o.*, t.numero AS table_numero,
             u.nom AS creator_nom, u.prenom AS creator_prenom
@@ -759,13 +773,21 @@ async function orderWithItems(orderId) {
      WHERE oi.order_id = ?`,
     [orderId]
   );
-  const [payments] = await pool.query(
-    'SELECT moyen_paiement FROM payments WHERE order_id = ? ORDER BY date_paiement DESC, id DESC LIMIT 1',
-    [orderId]
+  const [[paymentSummary]] = await pool.query(
+    `SELECT COALESCE(SUM(montant), 0) AS montant_paye,
+            (SELECT moyen_paiement FROM payments
+              WHERE order_id = ? AND montant > 0 AND reversal_of_payment_id IS NULL
+              ORDER BY date_paiement DESC, id DESC LIMIT 1) AS moyen_paiement
+       FROM payments WHERE order_id = ?`,
+    [orderId, orderId]
   );
+  const montantPaye = Number(paymentSummary.montant_paye || 0);
+  const montantTotal = Number(orderRows[0].montant_total || 0);
   return {
     ...orderRows[0],
-    moyen_paiement: payments[0]?.moyen_paiement || orderRows[0].moyen_paiement_prevu || null,
+    moyen_paiement: paymentSummary.moyen_paiement || orderRows[0].moyen_paiement_prevu || null,
+    montant_paye: montantPaye,
+    solde_restant: Math.max(0, montantTotal - montantPaye),
     items,
   };
 }
