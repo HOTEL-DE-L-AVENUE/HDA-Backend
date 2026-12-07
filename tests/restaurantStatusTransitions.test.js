@@ -4,8 +4,8 @@ const { isAllowedRestaurantStatusTransition } = require('../controllers/restaura
 
 test('allows only forward restaurant order transitions and cancellation', () => {
   assert.equal(isAllowedRestaurantStatusTransition('EN_ATTENTE', 'EN_COURS'), true);
-  assert.equal(isAllowedRestaurantStatusTransition('EN_ATTENTE', 'PRETE'), true);
-  assert.equal(isAllowedRestaurantStatusTransition('EN_COURS', 'SERVIE'), true);
+  assert.equal(isAllowedRestaurantStatusTransition('EN_ATTENTE', 'PRETE'), false);
+  assert.equal(isAllowedRestaurantStatusTransition('EN_COURS', 'SERVIE'), false);
   assert.equal(isAllowedRestaurantStatusTransition('EN_COURS', 'PRETE'), true);
   assert.equal(isAllowedRestaurantStatusTransition('PRETE', 'SERVIE'), true);
   assert.equal(isAllowedRestaurantStatusTransition('SERVIE', 'PAYEE'), true);

@@ -15,10 +15,16 @@ const {
   buildRestaurantHistoryResponse,
 } = require('../utils/restaurantOrderHistory');
 const { getPagination, getSort, buildWhere } = require('../utils/queryHelpers');
-const { canServeRestaurantOrder } = require('../utils/restaurantKitchenRules');
+const {
+  canServeRestaurantOrder,
+  getRestaurantStatusAfterStart,
+} = require('../utils/restaurantKitchenRules');
 const {
   getRestaurantOrderOwnerId,
   canAccessRestaurantOrder,
+  canViewRestaurantOrder,
+  canUserStartRestaurantOrder,
+  canUserServeRestaurantOrder,
   canCancelRestaurantOrder,
 } = require('../utils/restaurantOrderAccess');
 const {
@@ -50,10 +56,21 @@ const ordersCrud = {
       throw ApiError.forbidden('Identifiant utilisateur invalide pour consulter les commandes.');
     }
     const filters = { ...req.query };
-    if (ownerId !== undefined) filters.created_by = ownerId;
+    if (ownerId !== undefined) delete filters.created_by;
     const { page, limit, offset } = getPagination(filters);
     const orderBy = getSort(filters, resto.Orders.sortableCols, resto.Orders.pk);
-    const { sql: whereSql, values: whereValues } = buildWhere(filters, orderFilters);
+    const { sql: baseWhereSql, values: baseWhereValues } = buildWhere(
+      filters,
+      ownerId === undefined ? orderFilters : orderFilters.filter((field) => field !== 'created_by')
+    );
+    let whereSql = baseWhereSql;
+    let whereValues = baseWhereValues;
+    if (ownerId !== undefined) {
+      const requestedPredicate = baseWhereSql.replace(/^WHERE\s*/i, '').trim();
+      const visibilityPredicate = "(created_by = ? OR statut IN ('EN_COURS', 'PRETE'))";
+      whereSql = `WHERE (${visibilityPredicate}${requestedPredicate ? ` AND (${requestedPredicate})` : ''})`;
+      whereValues = [ownerId, ...baseWhereValues];
+    }
     const [rows, total] = await Promise.all([
       resto.Orders.findAll({ whereSql, whereValues, orderBy, limit, offset }),
       resto.Orders.count({ whereSql, whereValues }),
@@ -63,7 +80,7 @@ const ordersCrud = {
   getOne: async (req, res) => {
     const order = await resto.orderWithItems(req.params.id);
     if (!order) throw ApiError.notFound(`Commande #${req.params.id} introuvable`);
-    if (!canAccessRestaurantOrder(order, req.user)) {
+    if (!canViewRestaurantOrder(order, req.user)) {
       throw ApiError.forbidden('Cette commande ne fait pas partie de vos commandes.');
     }
     return ok(res, order);
@@ -81,8 +98,8 @@ function isAllowedRestaurantStatusTransition(currentStatus, nextStatus) {
   if (current === next) return true;
 
   const allowedNextStatuses = {
-    EN_ATTENTE: ['EN_COURS', 'PRETE', 'ANNULEE'],
-    EN_COURS: ['PRETE', 'SERVIE', 'ANNULEE'],
+    EN_ATTENTE: ['EN_COURS', 'ANNULEE'],
+    EN_COURS: ['PRETE', 'ANNULEE'],
     PRETE: ['SERVIE', 'ANNULEE'],
     SERVIE: ['PAYEE', 'ANNULEE'],
   };
@@ -686,7 +703,7 @@ async function updateOrderHandler(req, res) {
 async function orderDetailHandler(req, res) {
   const order = await resto.orderWithItems(req.params.id);
   if (!order) throw ApiError.notFound(`Commande #${req.params.id} introuvable`);
-  if (!canAccessRestaurantOrder(order, req.user)) {
+  if (!canViewRestaurantOrder(order, req.user)) {
     throw ApiError.forbidden('Cette commande ne fait pas partie de vos commandes.');
   }
   return ok(res, order);
@@ -695,7 +712,7 @@ async function orderDetailHandler(req, res) {
 async function orderByIdHandler(req, res) {
   const order = await resto.orderWithItems(req.params.id);
   if (!order) throw ApiError.notFound(`Commande #${req.params.id} introuvable`);
-  if (!canAccessRestaurantOrder(order, req.user)) {
+  if (!canViewRestaurantOrder(order, req.user)) {
     throw ApiError.forbidden('Cette commande ne fait pas partie de vos commandes.');
   }
   return ok(res, order);
@@ -884,7 +901,7 @@ async function ordersInProgressHandler(req, res) {
   if (ownerId === null) {
     throw ApiError.forbidden('Identifiant utilisateur invalide pour consulter les commandes.');
   }
-  const ownerFilter = ownerId === undefined ? '' : ' AND o.created_by = ?';
+  const ownerFilter = ownerId === undefined ? '' : " AND (o.created_by = ? OR o.statut IN ('EN_COURS', 'PRETE'))";
   const params = ownerId === undefined ? [] : [ownerId];
   const [rows] = await pool.query(
     `SELECT o.*, c.nom as client_nom, c.prenom as client_prenom,
@@ -1140,11 +1157,12 @@ async function menuHandler(req, res) {
 
 async function updateOrderStatusHandler(req, res) {
   const { statut } = req.body;
-  if (!statut || !['EN_ATTENTE', 'EN_COURS', 'SERVIE', 'PAYEE', 'ANNULEE'].includes(statut)) {
+  if (!statut || !['EN_COURS', 'SERVIE', 'ANNULEE'].includes(statut)) {
     throw ApiError.badRequest('statut invalide');
   }
 
   await resto.ensureRestaurantSchema();
+  let updatedStatus = statut;
   await withTransaction(async (conn) => {
     const [[order]] = await conn.query(
       'SELECT * FROM orders WHERE id = ? AND source_module = "RESTAURANT" LIMIT 1 FOR UPDATE',
@@ -1154,7 +1172,16 @@ async function updateOrderStatusHandler(req, res) {
     if (statut === 'ANNULEE' && !canCancelRestaurantOrder(order, req.user)) {
       throw ApiError.forbidden('Seule l’hôtesse propriétaire peut annuler une commande en attente ; le manager ou l’admin peut annuler toute commande non payée.');
     }
-    if (statut !== 'ANNULEE' && !canAccessRestaurantOrder(order, req.user)) {
+    if (statut === 'EN_COURS' && !canUserStartRestaurantOrder(req.user)) {
+      throw ApiError.forbidden('Votre rôle ne permet pas de démarrer une commande.');
+    }
+    if (statut === 'SERVIE' && !canUserServeRestaurantOrder(req.user)) {
+      throw ApiError.forbidden('Votre rôle ne permet pas de servir une commande.');
+    }
+    if (statut === 'SERVIE' && !canViewRestaurantOrder(order, req.user)) {
+      throw ApiError.forbidden('Cette commande n’est pas visible pour votre rôle.');
+    }
+    if (statut !== 'ANNULEE' && statut !== 'SERVIE' && !canAccessRestaurantOrder(order, req.user)) {
       throw ApiError.forbidden('Seule l’hôtesse qui a créé cette commande peut modifier son statut.');
     }
     if (!isAllowedRestaurantStatusTransition(order.statut, statut)) {
@@ -1163,7 +1190,7 @@ async function updateOrderStatusHandler(req, res) {
     if (canonicalOrderStatus(order.statut) === canonicalOrderStatus(statut)) {
       return;
     }
-    if (statut === 'SERVIE' && ['EN_COURS', 'PRETE'].includes(canonicalOrderStatus(order.statut))) {
+    if (statut === 'SERVIE') {
       const [[pendingKitchenItems]] = await conn.query(
         `SELECT COUNT(*) AS total
            FROM order_items oi
@@ -1175,6 +1202,18 @@ async function updateOrderStatusHandler(req, res) {
         throw ApiError.conflict('La cuisine doit d’abord marquer tous les plats comme prêts.');
       }
     }
+
+    if (statut === 'EN_COURS') {
+      const [[kitchenItems]] = await conn.query(
+        `SELECT COUNT(*) AS total,
+                COALESCE(SUM(CASE WHEN oi.statut_cuisine <> 'PRETE' THEN 1 ELSE 0 END), 0) AS pending
+           FROM order_items oi
+           JOIN products p ON p.id = oi.product_id AND p.envoyer_en_cuisine = 1
+          WHERE oi.order_id = ?`,
+        [req.params.id]
+      );
+      updatedStatus = getRestaurantStatusAfterStart(kitchenItems.total, kitchenItems.pending);
+    }
     
     // Si on annule une commande avec stock déduit, rétablir le stock
     if (statut === 'ANNULEE' && order.stock_deducted_at && order.statut !== 'ANNULEE') {
@@ -1183,9 +1222,9 @@ async function updateOrderStatusHandler(req, res) {
     
     await conn.query(
       'UPDATE orders SET statut = ? WHERE id = ?',
-      [statut, req.params.id]
+      [updatedStatus, req.params.id]
     );
-    if (['PAYEE', 'PAYE', 'ANNULEE'].includes(String(statut).toUpperCase()) && order.table_id) {
+    if (['PAYEE', 'PAYE', 'ANNULEE'].includes(String(updatedStatus).toUpperCase()) && order.table_id) {
       const [[activeOrder]] = await conn.query(
         `SELECT COUNT(*) AS total FROM orders
          WHERE table_id = ? AND id <> ? AND source_module = 'RESTAURANT'
@@ -1198,7 +1237,7 @@ async function updateOrderStatusHandler(req, res) {
     }
   });
   
-  return ok(res, { message: 'Statut mis à jour' });
+  return ok(res, { message: 'Statut mis à jour', statut: updatedStatus });
 }
 
 async function kitchenOrdersHandler(req, res) {

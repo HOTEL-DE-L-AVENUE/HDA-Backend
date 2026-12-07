@@ -3,6 +3,9 @@ const assert = require('node:assert/strict');
 const {
   getRestaurantOrderOwnerId,
   canAccessRestaurantOrder,
+  canViewRestaurantOrder,
+  canUserStartRestaurantOrder,
+  canUserServeRestaurantOrder,
   canModifyRestaurantOrderMetadata,
   isEditableRestaurantOrderStatus,
   canCancelRestaurantOrder,
@@ -24,6 +27,22 @@ test('ne permet la lecture directe d’une commande qu’à son propriétaire', 
   assert.equal(canAccessRestaurantOrder(order, { role: 'hotesse', id_admin: 13 }), false);
   assert.equal(canAccessRestaurantOrder(order, { role: 'caisse', id_admin: 13 }), true);
   assert.equal(canAccessRestaurantOrder(order, { role: 'hotesse' }), false);
+});
+
+test('partage les commandes démarrées et prêtes avec les hôtesses et serveurs autorisés', () => {
+  const otherHostess = { role: 'hotesse', id_admin: 13 };
+  assert.equal(canViewRestaurantOrder({ created_by: 12, statut: 'EN_ATTENTE' }, otherHostess), false);
+  assert.equal(canViewRestaurantOrder({ created_by: 12, statut: 'EN_COURS' }, otherHostess), true);
+  assert.equal(canViewRestaurantOrder({ created_by: 12, statut: 'PRETE' }, otherHostess), true);
+  assert.equal(canViewRestaurantOrder({ created_by: 12, statut: 'SERVIE' }, otherHostess), false);
+  assert.equal(canViewRestaurantOrder({ created_by: 12, statut: 'PAYEE' }, { role: 'manager' }), true);
+});
+
+test('applique les rôles distincts pour démarrer et servir une commande', () => {
+  assert.equal(canUserStartRestaurantOrder({ role: 'caissier' }), true);
+  assert.equal(canUserStartRestaurantOrder({ role: 'cuisine' }), false);
+  assert.equal(canUserServeRestaurantOrder({ role: 'serveur' }), true);
+  assert.equal(canUserServeRestaurantOrder({ role: 'caisse' }), false);
 });
 
 test('permet à une autre hôtesse d’ajouter des articles sans changer les informations du ticket', () => {

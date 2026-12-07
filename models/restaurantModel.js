@@ -794,8 +794,11 @@ async function updateOrderWithItems({ orderId, clientId, tableId, items, notes, 
     );
     await conn.query('DELETE FROM order_items WHERE order_id = ?', [orderId]);
     const pendingKitchenItems = await insertRestaurantOrderItems(conn, orderId, items, previousItems);
-    if (pendingKitchenItems > 0 && ['PRETE', 'SERVIE'].includes(String(existingRows[0].statut).toUpperCase())) {
+    const currentStatus = String(existingRows[0].statut).toUpperCase();
+    if (pendingKitchenItems > 0 && ['PRETE', 'SERVIE'].includes(currentStatus)) {
       await conn.query('UPDATE orders SET statut = "EN_COURS" WHERE id = ?', [orderId]);
+    } else if (pendingKitchenItems === 0 && currentStatus === 'EN_COURS') {
+      await conn.query('UPDATE orders SET statut = "PRETE" WHERE id = ?', [orderId]);
     }
     if (previousTableId && previousTableId !== nextTableId) {
       const [[activeOrder]] = await conn.query(
@@ -830,9 +833,11 @@ async function updateOrderWithItems({ orderId, clientId, tableId, items, notes, 
 async function orderWithItems(orderId) {
   await ensureRestaurantSchema();
   const [orderRows] = await pool.query(
-    `SELECT o.*, t.numero AS table_numero,
+    `SELECT o.*, c.nom AS client_nom, c.prenom AS client_prenom,
+            t.numero AS table_numero,
             u.nom AS creator_nom, u.prenom AS creator_prenom
      FROM orders o
+     LEFT JOIN clients c ON c.id = o.client_id
      LEFT JOIN tables_restaurant t ON t.id = o.table_id
      LEFT JOIN users u ON u.id_admin = o.created_by
      WHERE o.id = ?`,
@@ -1031,7 +1036,7 @@ async function getKitchenOrders() {
     `SELECT o.id
        FROM orders o
       WHERE o.source_module = 'RESTAURANT'
-        AND o.statut IN ('EN_ATTENTE', 'EN_COURS')
+        AND o.statut = 'EN_COURS'
         AND (o.cloturee = 0 OR o.cloturee IS NULL)
         AND EXISTS (
           SELECT 1
@@ -1068,7 +1073,7 @@ async function markRestaurantKitchenItemReady(itemId) {
     if (item.statut_cuisine === 'PRETE') {
       return { order_id: Number(item.order_id), statut: item.order_status, already_ready: true };
     }
-    if (!['EN_ATTENTE', 'EN_COURS'].includes(String(item.order_status).toUpperCase())) {
+    if (String(item.order_status).toUpperCase() !== 'EN_COURS') {
       throw ApiError.conflict('Cette commande n’est plus en préparation.');
     }
 
@@ -1088,7 +1093,7 @@ async function markRestaurantKitchenItemReady(itemId) {
       await conn.query(
         `UPDATE orders SET statut = 'PRETE'
           WHERE id = ? AND source_module = 'RESTAURANT'
-            AND statut IN ('EN_ATTENTE', 'EN_COURS')`,
+            AND statut = 'EN_COURS'`,
         [item.order_id]
       );
       orderStatus = 'PRETE';

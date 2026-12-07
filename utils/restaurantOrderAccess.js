@@ -1,4 +1,6 @@
 const ORDER_OWNER_ROLES = new Set(['hotesse', 'serveur']);
+const ORDER_START_ROLES = new Set(['admin', 'manager', 'caisse', 'caissier', 'hotesse', 'serveur']);
+const ORDER_SERVE_ROLES = new Set(['admin', 'manager', 'hotesse', 'serveur']);
 
 function getRestaurantOrderOwnerId(user) {
   const role = String(user?.role || '').toLowerCase();
@@ -12,6 +14,22 @@ function canAccessRestaurantOrder(order, user) {
   const ownerId = getRestaurantOrderOwnerId(user);
   if (ownerId === undefined) return true;
   return ownerId !== null && Number(order?.created_by) === ownerId;
+}
+
+function canViewRestaurantOrder(order, user) {
+  const ownerId = getRestaurantOrderOwnerId(user);
+  if (ownerId === undefined) return true;
+  if (ownerId === null) return false;
+  if (Number(order?.created_by) === ownerId) return true;
+  return ['EN_COURS', 'PRETE'].includes(String(order?.statut || '').toUpperCase());
+}
+
+function canUserStartRestaurantOrder(user) {
+  return ORDER_START_ROLES.has(String(user?.role || '').toLowerCase());
+}
+
+function canUserServeRestaurantOrder(user) {
+  return ORDER_SERVE_ROLES.has(String(user?.role || '').toLowerCase());
 }
 
 function canModifyRestaurantOrderMetadata(order, actorRole, actorUserId, updates) {
@@ -47,6 +65,9 @@ function canCancelRestaurantOrder(order, user) {
 module.exports = {
   getRestaurantOrderOwnerId,
   canAccessRestaurantOrder,
+  canViewRestaurantOrder,
+  canUserStartRestaurantOrder,
+  canUserServeRestaurantOrder,
   canModifyRestaurantOrderMetadata,
   isEditableRestaurantOrderStatus,
   canCancelRestaurantOrder,
