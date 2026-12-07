@@ -10,6 +10,7 @@ const {
 } = require('../utils/restaurantOrderAccess');
 
 let restaurantSchemaReady;
+let standardRestaurantTablesReady;
 
 // Older installations used the generic orders/payments tables before the
 // restaurant columns were introduced. Make the restaurant API self-healing so
@@ -256,12 +257,37 @@ const TablesRestaurant = createCrudModel({
 });
 
 const tablesRestaurantFindAll = TablesRestaurant.findAll;
+function getMissingStandardRestaurantTableNumbers(existingTables) {
+  const existingNumbers = new Set(existingTables
+    .map((table) => String(table.numero ?? '').trim().toUpperCase().replace(/^TB?\s*/, ''))
+    .filter((numero) => /^\d+$/.test(numero))
+    .map(Number));
+  return Array.from({ length: 16 }, (_, index) => index + 1)
+    .filter((number) => !existingNumbers.has(number));
+}
+
+async function ensureStandardRestaurantTables() {
+  if (!standardRestaurantTablesReady) {
+    standardRestaurantTablesReady = (async () => {
+      const [existingTables] = await pool.query('SELECT id, numero FROM tables_restaurant');
+      const missingTables = getMissingStandardRestaurantTableNumbers(existingTables)
+        .map((number) => [String(number), 4, 'LIBRE']);
+      if (missingTables.length) {
+        await pool.query(
+          'INSERT INTO tables_restaurant (numero, capacite, statut) VALUES ?',
+          [missingTables]
+        );
+      }
+    })().catch((error) => {
+      standardRestaurantTablesReady = undefined;
+      throw error;
+    });
+  }
+  return standardRestaurantTablesReady;
+}
+
 TablesRestaurant.findAll = async function(options) {
-  const tableRows = Array.from({ length: 16 }, (_, index) => [index + 1, String(index + 1), 4, 'LIBRE']);
-  await pool.query(
-    'INSERT INTO tables_restaurant (id, numero, capacite, statut) VALUES ? ON DUPLICATE KEY UPDATE id = id',
-    [tableRows]
-  );
+  await ensureStandardRestaurantTables();
   await pool.query(`
     UPDATE tables_restaurant tr
        SET tr.statut = CASE
@@ -1105,6 +1131,7 @@ async function markRestaurantKitchenItemReady(itemId) {
 module.exports = {
   TablesRestaurant, Orders, OrderItems,
   RestaurantCashiers, RestaurantSessions,
+  getMissingStandardRestaurantTableNumbers,
   createOrderWithItems, updateOrderWithItems, orderWithItems, activeOrderByTable, ordersByTable, ensureRestaurantSchema, ingredientNeeds, restoreOrderIngredients,
   getKitchenOrders, markRestaurantKitchenItemReady,
   syncOrderIngredients,
