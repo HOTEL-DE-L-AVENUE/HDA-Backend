@@ -10,6 +10,7 @@ const {
 const {
   getBarOrderVisibilityFilter,
   canAppendToBarOrder,
+  canAppendToBarOrderByUser,
   canCancelBarOrder,
   canHardDeleteBarOrder,
 } = require('../utils/barOrderAccess');
@@ -277,10 +278,13 @@ async function getActiveBarOrderByTable(tableId) {
   )) || null;
 }
 
-async function appendItemsToActiveBarOrder(tableId, items, actorRole = null) {
+async function appendItemsToActiveBarOrder(tableId, items, actorRole = null, actor = null) {
   const activeOrder = await getActiveBarOrderByTable(tableId);
   if (!activeOrder) {
     throw ApiError.conflict('Aucune commande active ne peut recevoir des articles sur cette table.');
+  }
+  if (!canAppendToBarOrderByUser(activeOrder, actor)) {
+    throw ApiError.forbidden('Cette table est occupée par un autre compte.');
   }
   return updateBarOrder(activeOrder.id, {
     clientName: activeOrder.client,

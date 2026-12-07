@@ -3,6 +3,7 @@ const assert = require('node:assert/strict');
 const {
   canViewBarOrder,
   canAppendToBarOrder,
+  canAppendToBarOrderByUser,
   canCancelBarOrder,
   canHardDeleteBarOrder,
 } = require('../utils/barOrderAccess');
@@ -29,6 +30,13 @@ test('only unpaid and non-cancelled Bar orders can receive appended items', () =
   for (const status of ['ENCAISSEE', 'CLOTUREE', 'ANNULEE']) {
     assert.equal(canAppendToBarOrder(status), false);
   }
+});
+
+test('only the author of an active table order can add articles to its ticket', () => {
+  const order = { created_by: 14 };
+  assert.equal(canAppendToBarOrderByUser(order, { role: 'serveur', id_admin: 14 }), true);
+  assert.equal(canAppendToBarOrderByUser(order, { role: 'serveur', id_admin: 15 }), false);
+  assert.equal(canAppendToBarOrderByUser({ created_by: null }, { role: 'admin', id_admin: 14 }), false);
 });
 
 test('only the owner can cancel their waiting order; managers can cancel unpaid orders', () => {
