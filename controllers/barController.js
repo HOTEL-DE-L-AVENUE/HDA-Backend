@@ -5,7 +5,21 @@ const { BarSessions, sessionStats } = require('../models/barSession.model');
 const barProductModel = require('../models/barProduct.model');
 const { addTransaction } = require('../models/barTransaction.model');
 const { getBarReport, saveBarReport } = require('../models/barReport.model');
-const { listBarOrders, listBarHistory, createBarOrder, updateBarOrder, deleteBarOrder, updateBarOrderStatus, closeAllBarOrders } = require('../models/barOrder.model');
+const {
+  listBarOrders,
+  listBarHistory,
+  createBarOrder,
+  appendItemsToActiveBarOrder,
+  updateBarOrder,
+  deleteBarOrder,
+  updateBarOrderStatus,
+  closeAllBarOrders,
+} = require('../models/barOrder.model');
+const {
+  getBarOrderPaymentHistory,
+  recordBarOrderPayments,
+  correctBarOrderPayment,
+} = require('../models/barOrderPayment.model');
 const { getProductHistory } = require('../models/barProductHistory.model');
 const barEquipmentModel = require('../models/barEquipment.model');
 const { createCrudController } = require('./controllerFactory');
@@ -200,7 +214,7 @@ async function listTransactionsHandler(req, res) {
 }
 
 async function listBarOrdersHandler(req, res) {
-  const orders = await listBarOrders();
+  const orders = await listBarOrders({ user: req.user });
   return ok(res, orders);
 }
 
@@ -291,6 +305,16 @@ async function createBarOrderHandler(req, res) {
   return created(res, order);
 }
 
+async function appendActiveTableItemsHandler(req, res) {
+  const tableId = Number(req.params.tableId);
+  if (!Number.isSafeInteger(tableId) || tableId <= 0) {
+    throw ApiError.badRequest('Identifiant de table invalide.');
+  }
+  const normalized = normalizeBarOrderRequest({ table: tableId, items: req.body?.items });
+  const order = await appendItemsToActiveBarOrder(tableId, normalized.items, req.user?.role);
+  return ok(res, order);
+}
+
 async function updateBarOrderHandler(req, res) {
   const normalized = normalizeBarOrderRequest(req.body || {}, { allowMissingTable: true });
   const order = await updateBarOrder(req.params.id, {
@@ -331,6 +355,43 @@ async function updateBarOrderStatusHandler(req, res) {
   return ok(res, order);
 }
 
+async function getBarOrderPaymentsHandler(req, res) {
+  const orderId = Number(req.params.id);
+  if (!Number.isSafeInteger(orderId) || orderId <= 0) {
+    throw ApiError.badRequest('Identifiant de commande invalide.');
+  }
+  return ok(res, await getBarOrderPaymentHistory(orderId));
+}
+
+async function recordBarOrderPaymentsHandler(req, res) {
+  const orderId = Number(req.params.id);
+  if (!Number.isSafeInteger(orderId) || orderId <= 0) {
+    throw ApiError.badRequest('Identifiant de commande invalide.');
+  }
+  const result = await recordBarOrderPayments({
+    orderId,
+    payments: req.body?.payments,
+    user: req.user,
+  });
+  return created(res, result);
+}
+
+async function correctBarOrderPaymentHandler(req, res) {
+  const orderId = Number(req.params.id);
+  const paymentId = Number(req.params.paymentId);
+  if (!Number.isSafeInteger(orderId) || orderId <= 0 || !Number.isSafeInteger(paymentId) || paymentId <= 0) {
+    throw ApiError.badRequest('Identifiant de commande ou de paiement invalide.');
+  }
+  const result = await correctBarOrderPayment({
+    orderId,
+    paymentId,
+    method: req.body?.moyen_paiement,
+    reason: req.body?.motif,
+    user: req.user,
+  });
+  return created(res, result);
+}
+
 async function closeAllBarOrdersHandler(req, res) {
   const { order_ids } = req.body || {};
   if (order_ids !== undefined && !Array.isArray(order_ids)) {
@@ -349,6 +410,7 @@ module.exports = {
   addTransactionHandler, latestTransactionsByProductHandler, listTransactionsHandler,
   listBarOrdersHandler, listBarHistoryHandler, getBarReportHandler, saveBarReportHandler,
   getProductHistoryHandler,
-  createBarOrderHandler, updateBarOrderHandler, deleteBarOrderHandler, updateBarOrderStatusHandler, closeAllBarOrdersHandler,
+  createBarOrderHandler, appendActiveTableItemsHandler, updateBarOrderHandler, deleteBarOrderHandler, updateBarOrderStatusHandler,
+  getBarOrderPaymentsHandler, recordBarOrderPaymentsHandler, correctBarOrderPaymentHandler, closeAllBarOrdersHandler,
   normalizeBarOrderRequest,
 };
