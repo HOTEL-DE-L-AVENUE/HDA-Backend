@@ -63,4 +63,43 @@ async function getProductHistory({ dateFrom, dateTo, productName } = {}) {
   }));
 }
 
-module.exports = { getProductHistory };
+async function getMonthlyProductSales(year) {
+  const startDate = `${year}-01-01 00:00:00`;
+  const endDate = `${year + 1}-01-01 00:00:00`;
+  const [rows] = await pool.query(
+    `SELECT
+       COALESCE(oi.source_module, 'RESTAURANT') AS source_module,
+       COALESCE(oi.source_product_id, oi.product_id) AS product_id,
+       COALESCE(oi.product_nom, p.nom, bp.nom, CONCAT('Produit #', oi.product_id)) AS produit,
+       COALESCE(c.nom, bp.categorie, 'Autre') AS categorie,
+       MONTH(o.created_at) AS mois,
+       SUM(oi.quantite) AS quantite_totale
+     FROM order_items oi
+     INNER JOIN orders o ON o.id = oi.order_id
+     LEFT JOIN products p ON p.id = oi.product_id
+     LEFT JOIN categories c ON c.id = p.category_id
+     LEFT JOIN bar_products bp ON bp.id = oi.source_product_id AND oi.source_module = 'BAR'
+     WHERE o.source_module = 'RESTAURANT'
+       AND o.statut IN ('PAYEE', 'PAYE')
+       AND o.created_at >= ? AND o.created_at < ?
+     GROUP BY
+       COALESCE(oi.source_module, 'RESTAURANT'),
+       COALESCE(oi.source_product_id, oi.product_id),
+       COALESCE(oi.product_nom, p.nom, bp.nom, CONCAT('Produit #', oi.product_id)),
+       COALESCE(c.nom, bp.categorie, 'Autre'),
+       MONTH(o.created_at)
+     ORDER BY produit, mois`,
+    [startDate, endDate]
+  );
+
+  return rows.map((row) => ({
+    source_module: row.source_module || 'RESTAURANT',
+    product_id: Number(row.product_id),
+    produit: row.produit,
+    categorie: row.categorie,
+    mois: Number(row.mois),
+    quantite_totale: Number(row.quantite_totale || 0),
+  }));
+}
+
+module.exports = { getProductHistory, getMonthlyProductSales };

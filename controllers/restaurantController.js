@@ -8,7 +8,7 @@ const { pool, withTransaction } = require('../config/db');
 const stock = require('../models/stockModel');
 const PDFDocument = require('pdfkit');
 const { getRestaurantReport, saveRestaurantReport } = require('../models/restaurantReport.model');
-const { getProductHistory } = require('../models/restaurantProductHistory.model');
+const { getProductHistory, getMonthlyProductSales } = require('../models/restaurantProductHistory.model');
 const { nextRestaurantProductCode: formatNextRestaurantProductCode } = require('../utils/restaurantProductCode');
 const {
   getRestaurantHistoryDateRange,
@@ -126,6 +126,15 @@ async function getProductHistoryHandler(req, res) {
   await resto.ensureRestaurantSchema();
   const history = await getProductHistory({ dateFrom, dateTo, productName });
   return ok(res, history);
+}
+
+async function getMonthlySalesReportHandler(req, res) {
+  const year = Number(req.params.year);
+  if (!/^\d{4}$/.test(req.params.year) || !Number.isInteger(year) || year < 2000 || year > 9998) {
+    throw ApiError.badRequest('Année de rapport invalide.');
+  }
+  await resto.ensureRestaurantSchema();
+  return ok(res, await getMonthlyProductSales(year));
 }
 
 const orderItemsCrud = createCrudController(resto.OrderItems, { filterable: ['order_id', 'product_id'] });
@@ -1653,7 +1662,7 @@ const restaurantPurchaseDetailHandler = getRestaurantPurchaseByIdHandler;
 
 module.exports = {
   getRestaurantReportHandler, saveRestaurantReportHandler,
-  getProductHistoryHandler,
+  getProductHistoryHandler, getMonthlySalesReportHandler,
   tablesCrud, ordersCrud, orderItemsCrud, cashiersCrud, sessionsCrud, productsCrud,
   createOrderHandler, updateOrderHandler, orderDetailHandler, orderByIdHandler, activeOrderByTableHandler, orderInvoiceHandler, ordersInProgressHandler,
   orderInvoicePdfHandler, closeAllRestaurantOrdersHandler,

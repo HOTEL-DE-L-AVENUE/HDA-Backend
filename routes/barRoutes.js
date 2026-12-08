@@ -49,6 +49,7 @@ router.use(requireAuth, (req, res, next) => {
 		if (method === 'GET' && /^\/orders\/active-by-table\/\d+$/.test(path)) return next();
 		if (method === 'GET' && /^\/orders\/\d+\/payments$/.test(path)) return next();
 		if (method === 'GET' && /^\/reports\/\d{4}-\d{2}-\d{2}$/.test(path)) return next();
+		if (method === 'GET' && /^\/sales-report\/\d{4}$/.test(path)) return next();
 		if (method === 'POST' && path === '/orders') return next();
 		if (method === 'POST' && /^\/orders\/active-table\/\d+\/items$/.test(path)) return next();
 		if (method === 'POST' && path === '/reports') return next();
@@ -106,6 +107,7 @@ router.get('/sessions/:id', ctrl.currentSessionHandler);
 router.use('/sessions', managementRoles, createCrudRouter(ctrl.sessionsCrud));
 
 // Commandes bar
+router.get('/sales-report/:year', cashierRoles, ctrl.getMonthlySalesReportHandler);
 router.get('/history', adminOnly, ctrl.listBarHistoryHandler);
 router.get('/reports/:date', cashierRoles, ctrl.getBarReportHandler);
 router.post('/reports', cashierRoles, ctrl.saveBarReportHandler);
