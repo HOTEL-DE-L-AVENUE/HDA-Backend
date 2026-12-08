@@ -11,6 +11,10 @@ const {
   getBarOrderVisibilityFilter,
   canAppendToBarOrder,
   canAppendToBarOrderByUser,
+  canModifyBarOrderMetadata,
+  canUserStartBarOrder,
+  canUserMarkBarOrderReady,
+  canUserServeBarOrder,
   canCancelBarOrder,
   canHardDeleteBarOrder,
 } = require('../utils/barOrderAccess');
@@ -298,6 +302,7 @@ async function appendItemsToActiveBarOrder(tableId, items, actorRole = null, act
     roomAccountPaid: activeOrder.room_account_paid,
     items: [...activeOrder.items, ...(items || [])],
     actorRole,
+    actorUserId: actor?.id_admin ?? actor?.id,
     appendOnly: true,
   });
 }
@@ -437,7 +442,7 @@ async function createBarOrder({ clientName, tableId, nombrePersonnes = 1, moyenP
   });
 }
 
-async function updateBarOrder(id, { clientName, tableId, nombrePersonnes = 1, moyenPaiement = 'ESPECES', observation = '', items, createdBy, actorRole = null, appendOnly = false, hotelReservationId = null, roomId = null, roomGuestName = null, roomAccountPaid = false }) {
+async function updateBarOrder(id, { clientName, tableId, nombrePersonnes = 1, moyenPaiement = 'ESPECES', observation = '', items, createdBy, actorRole = null, actorUserId = null, appendOnly = false, hotelReservationId = null, roomId = null, roomGuestName = null, roomAccountPaid = false }) {
   await ensureBarOrderTables();
   await ensureBarTransactionsSchema();
 
@@ -446,6 +451,19 @@ async function updateBarOrder(id, { clientName, tableId, nombrePersonnes = 1, mo
     if (!orders.length) return null;
     if (!canAppendToBarOrder(orders[0].statut)) {
       throw ApiError.conflict('Une commande encaissée ou annulée ne peut plus être modifiée.');
+    }
+    if (!canModifyBarOrderMetadata(orders[0], actorRole, actorUserId, {
+      clientName,
+      tableId,
+      nombrePersonnes,
+      moyenPaiement,
+      observation,
+      hotelReservationId,
+      roomId,
+      roomGuestName,
+      roomAccountPaid,
+    })) {
+      throw ApiError.forbidden('Vous pouvez ajouter des articles, mais pas modifier les informations de cette commande.');
     }
     const previousTableId = orders[0].table_id ? Number(orders[0].table_id) : null;
     const nextTableId = tableId !== undefined ? (tableId ? Number(tableId) : null) : previousTableId;
@@ -470,7 +488,7 @@ async function updateBarOrder(id, { clientName, tableId, nombrePersonnes = 1, mo
       [id]
     );
 
-    const addOnlyRoles = ['caisse', 'caissier', 'hotesse', 'serveur'];
+    const addOnlyRoles = ['caisse', 'caissier', 'hotesse', 'serveur', 'barman', 'water'];
     const isAddOnlyRole = appendOnly || addOnlyRoles.includes(String(actorRole || '').toLowerCase());
     if (isAddOnlyRole && (items || []).some((item) => !Number.isFinite(Number(item.quantite ?? 1)) || Number(item.quantite ?? 1) <= 0)) {
       throw ApiError.forbidden('Vous pouvez ajouter des articles, mais pas retirer ou modifier ceux de la commande.');
@@ -786,9 +804,9 @@ async function updateBarOrderStatus(id, statut, moyenPaiement, actor = null) {
     throw ApiError.conflict('L’encaissement doit être enregistré avec ses montants et modes de paiement.');
   }
   const role = String(typeof actor === 'string' ? actor : actor?.role || '').toLowerCase();
-  const isCashier = ['caisse', 'caissier'].includes(role);
-  const isPreparationRole = ['admin', 'manager', 'barman', 'water', 'hotesse', 'serveur', 'caisse', 'caissier'].includes(role);
-  const isServingRole = ['admin', 'manager', 'hotesse', 'serveur', 'caisse', 'caissier'].includes(role);
+  const isPreparationRole = canUserStartBarOrder(typeof actor === 'string' ? { role: actor } : actor);
+  const canMarkReady = canUserMarkBarOrderReady(typeof actor === 'string' ? { role: actor } : actor);
+  const isServingRole = canUserServeBarOrder(typeof actor === 'string' ? { role: actor } : actor);
   const allowedTransitions = {
     EN_ATTENTE: 'EN_PREPARATION',
     EN_PREPARATION: 'PRETE',
@@ -803,13 +821,10 @@ async function updateBarOrderStatus(id, statut, moyenPaiement, actor = null) {
     if (!orders.length) return null;
 
     const currentStatus = orders[0].statut;
-    if (role && isCashier && !['EN_PREPARATION', 'SERVIE', 'ENCAISSEE', 'ANNULEE'].includes(statut)) {
-      throw ApiError.forbidden('Le rôle caisse peut démarrer, servir, encaisser ou annuler les commandes.');
-    }
     if (role && statut === 'EN_PREPARATION' && !isPreparationRole) {
       throw ApiError.forbidden('Votre rôle ne peut pas démarrer cette commande.');
     }
-    if (role && statut === 'PRETE' && !['admin', 'manager', 'barman', 'water'].includes(role)) {
+    if (role && statut === 'PRETE' && !canMarkReady) {
       throw ApiError.forbidden('Seule la préparation peut marquer une commande comme prête.');
     }
     if (role && statut === 'SERVIE' && !isServingRole) {
@@ -841,7 +856,7 @@ async function updateBarOrderStatus(id, statut, moyenPaiement, actor = null) {
         ...orders[0],
         has_payments: Number(paymentSummary.count) > 0,
       }, typeof actor === 'string' ? { role: actor } : actor)) {
-        throw ApiError.forbidden('Seule l’hôtesse ou le serveur propriétaire peut annuler une commande en attente ; le manager ou l’admin peut annuler une commande impayée.');
+        throw ApiError.forbidden('Seule l’hôtesse propriétaire peut annuler une commande en attente ; le manager ou l’admin peut annuler toute commande impayée.');
       }
 
       const [orderItems] = await conn.query(

@@ -1,4 +1,8 @@
 const SHARED_ACTIVE_STATUSES = new Set(['EN_PREPARATION', 'PRETE']);
+const ORDER_OWNER_ROLES = new Set(['hotesse', 'serveur']);
+const ORDER_START_ROLES = new Set(['admin', 'manager', 'caisse', 'caissier', 'barman', 'water', 'hotesse', 'serveur']);
+const ORDER_READY_ROLES = new Set(['admin', 'manager', 'barman', 'water']);
+const ORDER_SERVE_ROLES = new Set(['admin', 'manager', 'hotesse', 'serveur']);
 
 function getUserId(user) {
   const id = Number(user?.id_admin ?? user?.id);
@@ -28,22 +32,63 @@ function getBarOrderVisibilityFilter(user) {
 }
 
 function canAppendToBarOrder(orderStatus) {
-  return !['ENCAISSEE', 'CLOTUREE', 'ANNULEE'].includes(String(orderStatus || '').toUpperCase());
+  return ['EN_ATTENTE', 'EN_PREPARATION', 'PRETE', 'SERVIE'].includes(String(orderStatus || '').toUpperCase());
 }
 
 function canAppendToBarOrderByUser(order, user) {
+  const role = String(user?.role || '').toLowerCase();
+  if (!ORDER_OWNER_ROLES.has(role)) {
+    return ['admin', 'manager', 'caisse', 'caissier', 'barman', 'water'].includes(role);
+  }
   const userId = getUserId(user);
   return userId !== null && Number(order?.created_by) === userId;
+}
+
+function canModifyBarOrderMetadata(order, actorRole, actorUserId, updates) {
+  const role = String(actorRole || '').toLowerCase();
+  if (!ORDER_OWNER_ROLES.has(role)) return true;
+
+  const userId = Number(actorUserId);
+  if (Number.isSafeInteger(userId) && userId > 0 && Number(order?.created_by) === userId) return true;
+
+  const currentClient = String(order?.client_name || '').trim() || 'Client anonyme';
+  const requestedClient = String(updates.clientName || '').trim() || 'Client anonyme';
+  const requestedTable = updates.tableId === undefined
+    ? Number(order?.table_id) || null
+    : Number(updates.tableId) || null;
+  const currentValue = (value) => value == null ? '' : String(value);
+
+  return currentClient === requestedClient
+    && (Number(order?.table_id) || null) === requestedTable
+    && Number(order?.nombre_personnes || 1) === Number(updates.nombrePersonnes || 1)
+    && String(order?.moyen_paiement || 'ESPECES') === String(updates.moyenPaiement || 'ESPECES')
+    && currentValue(order?.observation) === currentValue(updates.observation)
+    && (Number(order?.hotel_reservation_id) || null) === (Number(updates.hotelReservationId) || null)
+    && (Number(order?.room_id) || null) === (Number(updates.roomId) || null)
+    && currentValue(order?.room_guest_name) === currentValue(updates.roomGuestName)
+    && Boolean(order?.room_account_paid) === Boolean(updates.roomAccountPaid);
+}
+
+function canUserStartBarOrder(user) {
+  return ORDER_START_ROLES.has(String(user?.role || '').toLowerCase());
+}
+
+function canUserMarkBarOrderReady(user) {
+  return ORDER_READY_ROLES.has(String(user?.role || '').toLowerCase());
+}
+
+function canUserServeBarOrder(user) {
+  return ORDER_SERVE_ROLES.has(String(user?.role || '').toLowerCase());
 }
 
 function canCancelBarOrder(order, user) {
   const role = String(user?.role || '').toLowerCase();
   const status = String(order?.statut || '').toUpperCase();
   const hasPayments = Boolean(order?.has_payments) || Number(order?.montant_paye || 0) > 0;
-  if (hasPayments || ['ENCAISSEE', 'CLOTUREE', 'ANNULEE'].includes(status)) return false;
+  if (hasPayments || !['EN_ATTENTE', 'EN_PREPARATION', 'PRETE', 'SERVIE'].includes(status)) return false;
   if (['admin', 'manager'].includes(role)) return true;
 
-  if (!['hotesse', 'serveur'].includes(role) || status !== 'EN_ATTENTE') return false;
+  if (role !== 'hotesse' || status !== 'EN_ATTENTE') return false;
   const userId = getUserId(user);
   return userId !== null && Number(order?.created_by) === userId;
 }
@@ -58,6 +103,10 @@ module.exports = {
   getBarOrderVisibilityFilter,
   canAppendToBarOrder,
   canAppendToBarOrderByUser,
+  canModifyBarOrderMetadata,
+  canUserStartBarOrder,
+  canUserMarkBarOrderReady,
+  canUserServeBarOrder,
   canCancelBarOrder,
   canHardDeleteBarOrder,
 };

@@ -18,8 +18,8 @@ const orderStatusRoles = (req, res, next) => {
 		ENCAISSEE: ['admin', 'manager', 'caisse', 'caissier'],
 		EN_PREPARATION: ['admin', 'manager', 'barman', 'water', 'hotesse', 'serveur', 'caisse', 'caissier'],
 		PRETE: ['admin', 'manager', 'barman', 'water'],
-		SERVIE: ['admin', 'manager', 'hotesse', 'serveur', 'caisse', 'caissier'],
-		ANNULEE: ['admin', 'manager', 'hotesse', 'serveur'],
+		SERVIE: ['admin', 'manager', 'hotesse', 'serveur'],
+		ANNULEE: ['admin', 'manager', 'hotesse'],
 	};
 	const middleware = requireRole(...(rolesByStatus[statut] || ['admin', 'manager']));
 	return middleware(req, res, next);
