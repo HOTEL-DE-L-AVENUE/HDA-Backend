@@ -371,6 +371,20 @@ reservationsCrud.update = async function(req, res) {
     body.services_extras = extras.json;
     body.services_extras_total = extras.total;
   }
+  // Un déplacement depuis le planning peut modifier la chambre et/ou les dates.
+  // Il doit respecter la même règle d'absence de chevauchement que la création.
+  if (body.room_id !== undefined || body.date_arrivee !== undefined || body.date_depart !== undefined) {
+    const existing = await heb.Reservations.findById(id);
+    if (!existing) throw ApiError.notFound('Réservation introuvable');
+    const roomId = Number(body.room_id ?? existing.room_id);
+    const arrival = String(body.date_arrivee ?? existing.date_arrivee).slice(0, 10);
+    const departure = String(body.date_depart ?? existing.date_depart).slice(0, 10);
+    if (!roomId || !arrival || !departure || new Date(departure) <= new Date(arrival)) {
+      throw ApiError.badRequest('Chambre ou période de réservation invalide');
+    }
+    const available = await heb.isRoomAvailable(roomId, arrival, departure, Number(id));
+    if (!available) throw ApiError.conflict('Chambre non disponible sur cette période');
+  }
   const row = await heb.Reservations.update(id, body, modifiedBy);
   return ok(res, row);
 };
