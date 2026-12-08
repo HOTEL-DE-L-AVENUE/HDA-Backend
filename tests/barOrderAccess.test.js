@@ -4,6 +4,10 @@ const {
   canViewBarOrder,
   canAppendToBarOrder,
   canAppendToBarOrderByUser,
+  canModifyBarOrderMetadata,
+  canUserStartBarOrder,
+  canUserMarkBarOrderReady,
+  canUserServeBarOrder,
   canCancelBarOrder,
   canHardDeleteBarOrder,
 } = require('../utils/barOrderAccess');
@@ -23,31 +27,77 @@ test('Bar cashier, preparation, manager, and admin roles keep the global order v
   }
 });
 
-test('only unpaid and non-cancelled Bar orders can receive appended items', () => {
+test('only active Bar orders can receive appended items', () => {
   for (const status of ['EN_ATTENTE', 'EN_PREPARATION', 'PRETE', 'SERVIE']) {
     assert.equal(canAppendToBarOrder(status), true);
   }
   for (const status of ['ENCAISSEE', 'CLOTUREE', 'ANNULEE']) {
     assert.equal(canAppendToBarOrder(status), false);
   }
+  assert.equal(canAppendToBarOrder('UNKNOWN'), false);
 });
 
-test('only the author of an active table order can add articles to its ticket', () => {
+test('the order author and admins can add articles to an active table order', () => {
   const order = { created_by: 14 };
   assert.equal(canAppendToBarOrderByUser(order, { role: 'serveur', id_admin: 14 }), true);
   assert.equal(canAppendToBarOrderByUser(order, { role: 'serveur', id_admin: 15 }), false);
-  assert.equal(canAppendToBarOrderByUser({ created_by: null }, { role: 'admin', id_admin: 14 }), false);
+  for (const role of ['admin', 'manager', 'caisse', 'caissier', 'barman', 'water']) {
+    assert.equal(canAppendToBarOrderByUser(order, { role, id_admin: 15 }), true);
+  }
+  assert.equal(canAppendToBarOrderByUser({ created_by: null }, { role: 'admin', id_admin: 14 }), true);
+  assert.equal(canAppendToBarOrderByUser(order, { role: 'hotesse', id_admin: 15 }), false);
 });
 
-test('only the owner can cancel their waiting order; managers can cancel unpaid orders', () => {
+test('only the owner hostess can cancel their waiting order; managers can cancel unpaid orders', () => {
   const waitingOrder = { created_by: 14, statut: 'EN_ATTENTE' };
   assert.equal(canCancelBarOrder(waitingOrder, { role: 'hotesse', id_admin: 14 }), true);
   assert.equal(canCancelBarOrder(waitingOrder, { role: 'serveur', id_admin: 15 }), false);
+  assert.equal(canCancelBarOrder(waitingOrder, { role: 'serveur', id_admin: 14 }), false);
   assert.equal(canCancelBarOrder({ ...waitingOrder, statut: 'EN_PREPARATION' }, { role: 'hotesse', id_admin: 14 }), false);
   assert.equal(canCancelBarOrder({ ...waitingOrder, statut: 'SERVIE' }, { role: 'manager' }), true);
   assert.equal(canCancelBarOrder({ ...waitingOrder, statut: 'EN_ATTENTE' }, { role: 'barman' }), false);
   assert.equal(canCancelBarOrder({ ...waitingOrder, statut: 'SERVIE', montant_paye: 100 }, { role: 'manager' }), false);
   assert.equal(canCancelBarOrder({ ...waitingOrder, statut: 'ENCAISSEE' }, { role: 'admin' }), false);
+});
+
+test('Bar order status actions follow the Restaurant role split', () => {
+  for (const role of ['admin', 'manager', 'caisse', 'caissier', 'barman', 'water', 'hotesse', 'serveur']) {
+    assert.equal(canUserStartBarOrder({ role }), true);
+  }
+  for (const role of ['admin', 'manager', 'barman', 'water']) {
+    assert.equal(canUserMarkBarOrderReady({ role }), true);
+  }
+  for (const role of ['caisse', 'caissier', 'hotesse', 'serveur']) {
+    assert.equal(canUserMarkBarOrderReady({ role }), false);
+  }
+  for (const role of ['admin', 'manager', 'hotesse', 'serveur']) {
+    assert.equal(canUserServeBarOrder({ role }), true);
+  }
+  for (const role of ['caisse', 'caissier', 'barman', 'water']) {
+    assert.equal(canUserServeBarOrder({ role }), false);
+  }
+});
+
+test('a different server or hostess can add items without changing Bar order metadata', () => {
+  const order = {
+    created_by: 14,
+    client_name: 'Client',
+    table_id: 3,
+    nombre_personnes: 2,
+    moyen_paiement: 'ESPECES',
+    observation: 'VIP',
+  };
+  const unchanged = {
+    clientName: 'Client',
+    tableId: 3,
+    nombrePersonnes: 2,
+    moyenPaiement: 'ESPECES',
+    observation: 'VIP',
+  };
+  assert.equal(canModifyBarOrderMetadata(order, 'serveur', 15, unchanged), true);
+  assert.equal(canModifyBarOrderMetadata(order, 'hotesse', 15, { ...unchanged, tableId: 4 }), false);
+  assert.equal(canModifyBarOrderMetadata(order, 'serveur', 14, { ...unchanged, tableId: 4 }), true);
+  assert.equal(canModifyBarOrderMetadata(order, 'admin', 15, { ...unchanged, tableId: 4 }), true);
 });
 
 test('hard deletion is blocked for paid or payment-bearing Bar orders', () => {

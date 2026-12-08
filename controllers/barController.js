@@ -328,6 +328,7 @@ async function activeOrderByTableHandler(req, res) {
   const order = await getActiveBarOrderByTable(tableId);
   if (!order || Number(order.table) !== tableId) return ok(res, null);
   const detailsAvailable = canViewBarOrder(order, req.user);
+  const canAdd = canAppendToBarOrderByUser(order, req.user);
   return ok(res, {
     id: Number(order.id),
     table_id: Number(order.table),
@@ -335,9 +336,31 @@ async function activeOrderByTableHandler(req, res) {
     created_by: order.created_by ?? null,
     creator_nom: order.creator_nom ?? null,
     creator_prenom: order.creator_prenom ?? null,
-    can_add: canAppendToBarOrderByUser(order, req.user),
+    can_add: canAdd,
     details_available: detailsAvailable,
-    ...(detailsAvailable ? {
+    ...(canAdd ? {
+      client: order.client || 'Client anonyme',
+      nombre_personnes: Number(order.nombre_personnes) || 1,
+      moyen_paiement: order.moyen_paiement || 'ESPECES',
+      observation: order.observation || '',
+      created_at: order.created_at,
+      montant_total: Number(order.total) || 0,
+      montant_paye: Number(order.montant_paye) || 0,
+      solde_restant: Number(order.solde_restant ?? order.total) || 0,
+      payments: order.payments || [],
+      hotel_reservation_id: order.hotel_reservation_id ?? null,
+      room_id: order.room_id ?? null,
+      room_guest_name: order.room_guest_name ?? null,
+      room_account_paid: Boolean(order.room_account_paid),
+      items: (order.items || []).map((item) => ({
+        product_id: item.product_id,
+        source_module: item.source_module || 'BAR',
+        nom: item.nom || `Article #${item.product_id}`,
+        product_nom: item.nom || `Article #${item.product_id}`,
+        quantite: Number(item.quantite) || 0,
+        prix: Number(item.prix) || 0,
+      })),
+    } : detailsAvailable ? {
       created_at: order.created_at,
       montant_total: Number(order.total) || 0,
       items: (order.items || []).map((item) => ({
@@ -358,6 +381,7 @@ async function updateBarOrderHandler(req, res) {
     observation: normalized.observation,
     items: normalized.items,
     actorRole: req.user?.role,
+    actorUserId: req.user?.id_admin,
     hotelReservationId: normalized.hotel_reservation_id,
     roomId: normalized.room_id,
     roomGuestName: normalized.room_guest_name,
