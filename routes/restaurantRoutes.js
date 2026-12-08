@@ -30,6 +30,7 @@ router.use(requireAuth, (req, res, next) => {
     if (!hasRestaurant) return next(ApiError.forbidden('Le module Restaurant n’est pas attribué à cet utilisateur'));
     if (method === 'GET' && ['/orders', '/orders/history-total', '/stats', '/menu', '/products', '/categories', '/tables'].includes(path)) return next();
     if (method === 'GET' && /^\/reports\/\d{4}-\d{2}-\d{2}$/.test(path)) return next();
+    if (method === 'GET' && /^\/sales-report\/\d{4}$/.test(path)) return next();
     if (method === 'POST' && path === '/orders') return next();
     if (method === 'GET' && (/^\/orders\/[^/]+\/(?:detail|invoice(?:\.pdf)?)$/.test(path) || /^\/orders\/active-by-table\/\d+$/.test(path))) return next();
     if (method === 'PUT' && (/^\/orders\/[^/]+$/.test(path) || /^\/orders\/[^/]+\/status$/.test(path))) return next();
@@ -54,6 +55,7 @@ router.use(requireAuth, (req, res, next) => {
   }
   return next();
 });
+router.get('/sales-report/:year', requireAuth, requireRole('admin', 'manager', 'caisse', 'caissier'), ctrl.getMonthlySalesReportHandler);
 router.get('/reports/:date', requireAuth, ctrl.getRestaurantReportHandler);
 router.post('/reports', requireAuth, requireRole('admin', 'manager', 'caisse', 'caissier'), ctrl.saveRestaurantReportHandler);
 router.get('/product-history', requireAuth, requireRole('admin'), ctrl.getProductHistoryHandler);
