@@ -53,4 +53,33 @@ async function getProductHistory({ dateFrom, dateTo, productName } = {}) {
   }));
 }
 
-module.exports = { getProductHistory };
+async function getMonthlyProductSales(year) {
+  const startDate = `${year}-01-01 00:00:00`;
+  const endDate = `${year + 1}-01-01 00:00:00`;
+  const [rows] = await pool.query(
+    `SELECT
+       bt.product_id,
+       bp.nom AS produit,
+       COALESCE(bp.categorie, 'Autre') AS categorie,
+       MONTH(bt.created_at) AS mois,
+       SUM(bt.quantite) AS quantite_totale
+     FROM bar_transactions bt
+     INNER JOIN bar_products bp ON bp.id = bt.product_id
+     WHERE bt.statut = 'PAYEE'
+       AND bt.created_at >= ? AND bt.created_at < ?
+     GROUP BY bt.product_id, bp.nom, COALESCE(bp.categorie, 'Autre'), MONTH(bt.created_at)
+     ORDER BY bp.nom, mois`,
+    [startDate, endDate]
+  );
+
+  return rows.map((row) => ({
+    source_module: 'BAR',
+    product_id: Number(row.product_id),
+    produit: row.produit,
+    categorie: row.categorie || 'Autre',
+    mois: Number(row.mois),
+    quantite_totale: Number(row.quantite_totale || 0),
+  }));
+}
+
+module.exports = { getProductHistory, getMonthlyProductSales };

@@ -21,7 +21,7 @@ const {
   recordBarOrderPayments,
   correctBarOrderPayment,
 } = require('../models/barOrderPayment.model');
-const { getProductHistory } = require('../models/barProductHistory.model');
+const { getProductHistory, getMonthlyProductSales } = require('../models/barProductHistory.model');
 const barEquipmentModel = require('../models/barEquipment.model');
 const { createCrudController } = require('./controllerFactory');
 const ApiError = require('../utils/ApiError');
@@ -249,6 +249,14 @@ async function getProductHistoryHandler(req, res) {
   return ok(res, history);
 }
 
+async function getMonthlySalesReportHandler(req, res) {
+  const year = Number(req.params.year);
+  if (!/^\d{4}$/.test(req.params.year) || !Number.isInteger(year) || year < 2000 || year > 9998) {
+    throw ApiError.badRequest('Année de rapport invalide.');
+  }
+  return ok(res, await getMonthlyProductSales(year));
+}
+
 function normalizeBarOrderRequest(body = {}, { allowMissingTable = false } = {}) {
   const { client, table, nombre_personnes, moyen_paiement, observation, items, hotel_reservation_id, room_id, room_guest_name, room_account_paid } = body;
   const safeTableValue = Number(table);
@@ -466,7 +474,7 @@ module.exports = {
   addBarStockHandler, updateBarStockHandler, deleteBarStockHandler,
   addTransactionHandler, latestTransactionsByProductHandler, listTransactionsHandler,
   listBarOrdersHandler, listBarHistoryHandler, getBarReportHandler, saveBarReportHandler,
-  getProductHistoryHandler,
+  getProductHistoryHandler, getMonthlySalesReportHandler,
   createBarOrderHandler, activeOrderByTableHandler, appendActiveTableItemsHandler, updateBarOrderHandler, deleteBarOrderHandler, updateBarOrderStatusHandler,
   getBarOrderPaymentsHandler, recordBarOrderPaymentsHandler, correctBarOrderPaymentHandler, closeAllBarOrdersHandler,
   normalizeBarOrderRequest,
