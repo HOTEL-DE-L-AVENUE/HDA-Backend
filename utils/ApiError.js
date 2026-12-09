@@ -14,8 +14,8 @@ class ApiError extends Error {
   static notFound(message = 'Ressource introuvable') {
     return new ApiError(404, message);
   }
-  static conflict(message) {
-    return new ApiError(409, message);
+  static conflict(message, details) {
+    return new ApiError(409, message, details);
   }
   static unauthorized(message = 'Non authentifié') {
     return new ApiError(401, message);

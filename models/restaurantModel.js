@@ -399,7 +399,11 @@ async function insertRestaurantOrderItems(conn, orderId, items, previousItems = 
 }
 
 // Calcule le stock des produits et, pour les commandes historiques, des ingrédients de recette.
-async function ingredientNeeds(conn, items, { includeProductStock = true, includeRecipeIngredients = true } = {}) {
+async function ingredientNeeds(conn, items, {
+  includeProductStock = true,
+  includeRecipeIngredients = true,
+  ingredientDetails,
+} = {}) {
   const needs = new Map();
   const addProduct = (productId, qty) => {
     const key = `product:${productId}`;
@@ -428,10 +432,12 @@ async function ingredientNeeds(conn, items, { includeProductStock = true, includ
 
     if (!includeRecipeIngredients) continue;
     const [recipeItems] = await conn.query(
-      `SELECT ri.ingredient_id, ri.quantite, ri.unite AS recipe_unite, i.unite AS stock_unite
+      `SELECT ri.ingredient_id, ri.quantite, ri.unite AS recipe_unite,
+              i.nom AS ingredient_nom, i.unite AS stock_unite, p.nom AS product_nom
          FROM recipes r
          JOIN recipe_items ri ON ri.recipe_id = r.id
          JOIN restaurant_ingredients i ON i.id = ri.ingredient_id
+         JOIN products p ON p.id = r.product_id
         WHERE r.product_id = ?`,
       [productId]
     );
@@ -441,7 +447,30 @@ async function ingredientNeeds(conn, items, { includeProductStock = true, includ
         const stockQuantity = convertQuantity(recipeQuantity, ri.recipe_unite || ri.stock_unite, ri.stock_unite);
         const ingredientId = Number(ri.ingredient_id);
         const key = `ingredient:${ingredientId}`;
-        needs.set(key, (needs.get(key) || 0) + (stockQuantity ?? recipeQuantity) * quantity);
+        const quantityInStockUnit = (stockQuantity ?? recipeQuantity) * quantity;
+        needs.set(key, (needs.get(key) || 0) + quantityInStockUnit);
+        if (ingredientDetails) {
+          const detail = ingredientDetails.get(ingredientId) || {
+            ingredient_id: ingredientId,
+            nom: ri.ingredient_nom || `Ingrédient #${ingredientId}`,
+            unite: ri.stock_unite,
+            requis: 0,
+            articles: [],
+          };
+          detail.requis += quantityInStockUnit;
+          const article = detail.articles.find((entry) => entry.product_id === productId);
+          if (article) {
+            article.quantite += quantityInStockUnit;
+          } else {
+            detail.articles.push({
+              product_id: productId,
+              nom: ri.product_nom || item.nom || `Article #${productId}`,
+              quantite: quantityInStockUnit,
+              unite: ri.stock_unite,
+            });
+          }
+          ingredientDetails.set(ingredientId, detail);
+        }
       });
     }
   }
@@ -555,10 +584,57 @@ async function syncOrderIngredients(conn, {
 }) {
   const needsOptions = { includeProductStock, includeRecipeIngredients };
   const before = await ingredientNeeds(conn, fromItems, needsOptions);
-  const after = await ingredientNeeds(conn, toItems, needsOptions);
-  for (const itemKey of new Set([...before.keys(), ...after.keys()])) {
-    const delta = Math.round(((after.get(itemKey) || 0) - (before.get(itemKey) || 0)) * 1000) / 1000;
-    if (delta === 0) continue;
+  const ingredientDetails = new Map();
+  const after = await ingredientNeeds(conn, toItems, { ...needsOptions, ingredientDetails });
+  const deltas = [...new Set([...before.keys(), ...after.keys()])]
+    .map((itemKey) => ({
+      itemKey,
+      delta: Math.round(((after.get(itemKey) || 0) - (before.get(itemKey) || 0)) * 1000) / 1000,
+    }))
+    .filter(({ delta }) => delta !== 0);
+
+  const deltasByKey = new Map(deltas.map(({ itemKey, delta }) => [itemKey, delta]));
+  const stockStatuses = [];
+  for (const detail of [...ingredientDetails.values()].sort((first, second) => first.ingredient_id - second.ingredient_id)) {
+    const delta = deltasByKey.get(`ingredient:${detail.ingredient_id}`) || 0;
+    const [[ingredientStock]] = await conn.query(
+      `SELECT i.nom AS ingredient_nom, i.unite, s.quantite
+         FROM restaurant_ingredients i
+         LEFT JOIN restaurant_ingredient_stocks s
+           ON s.ingredient_id = i.id AND s.location_id = ?
+        WHERE i.id = ?
+        FOR UPDATE`,
+      [RESTAURANT_LOCATION_ID, detail.ingredient_id]
+    );
+    const available = Number(ingredientStock?.quantite || 0);
+    stockStatuses.push({
+      ingredient_id: detail.ingredient_id,
+      nom: ingredientStock?.ingredient_nom || detail.nom,
+      unite: ingredientStock?.unite || detail.unite,
+      disponible: available,
+      requis: Number(detail.requis.toFixed(3)),
+      suffisant: available + 1e-9 >= detail.requis,
+      articles: detail.articles.map((article) => ({
+        ...article,
+        quantite: Number(article.quantite.toFixed(3)),
+      })),
+      delta,
+    });
+  }
+
+  const shortages = stockStatuses.filter((status) => status.delta > 0 && !status.suffisant);
+  if (shortages.length) {
+    const formatQuantity = (quantity) => Number(quantity.toFixed(3));
+    const message = shortages.map((shortage) => (
+      `« ${shortage.nom} » : ${formatQuantity(shortage.disponible)} ${shortage.unite || ''} disponible(s), ${formatQuantity(shortage.requis)} ${shortage.unite || ''} requis`
+    )).join(' ; ');
+    throw ApiError.conflict(
+      `Stock cuisine insuffisant. La commande n’a pas été créée. ${message}.`,
+      stockStatuses.map(({ delta, ...status }) => status)
+    );
+  }
+
+  for (const { itemKey, delta } of deltas) {
     const isIngredient = itemKey.startsWith('ingredient:');
     const id = Number(itemKey.slice(itemKey.indexOf(':') + 1));
     const movement = {
@@ -683,7 +759,7 @@ async function createOrderWithItems({ clientId, tableId, items, notes, locationT
 
     const [result] = await conn.query(
       `INSERT INTO orders (client_id, table_id, source_module, montant_total, moyen_paiement_prevu, created_by, statut, created_at, notes, location_type, special_person_name, order_ingredients_deducted)
-      VALUES (?, ?, 'RESTAURANT', ?, ?, ?, 'EN_ATTENTE', NOW(), ?, ?, ?, 0)`,
+      VALUES (?, ?, 'RESTAURANT', ?, ?, ?, 'EN_ATTENTE', NOW(), ?, ?, ?, 1)`,
       [clientId, tableId, montantTotal, moyenPaiementPrevu, createdBy, notes || null, locationType || null, specialPersonName || null]
     );
     const orderId = result.insertId;
@@ -695,7 +771,6 @@ async function createOrderWithItems({ clientId, tableId, items, notes, locationT
       fromItems: [],
       toItems: items,
       motif: `Commande restaurant #${orderId}`,
-      includeRecipeIngredients: false,
     });
     await conn.query('UPDATE orders SET stock_deducted_at = NOW() WHERE id = ?', [orderId]);
     if (tableId) {
@@ -808,15 +883,35 @@ async function updateOrderWithItems({ orderId, clientId, tableId, items, notes, 
         motif: `Commande restaurant #${orderId} modifiée`,
         includeRecipeIngredients: false,
       });
-      await conn.query('UPDATE orders SET stock_deducted_at = NOW() WHERE id = ?', [orderId]);
+      await syncOrderIngredients(conn, {
+        orderId,
+        fromItems: [],
+        toItems: items,
+        motif: `Commande restaurant #${orderId} modifiée`,
+        includeProductStock: false,
+      });
+      await conn.query(
+        'UPDATE orders SET stock_deducted_at = NOW(), order_ingredients_deducted = 1 WHERE id = ?',
+        [orderId]
+      );
     }
 
     await conn.query(
       `UPDATE orders
        SET client_id = ?, table_id = ?, montant_total = ?, moyen_paiement_prevu = ?, notes = ?, location_type = ?, special_person_name = ?,
-           order_ingredients_deducted = 0
+           order_ingredients_deducted = ?
        WHERE id = ?`,
-      [clientId || null, tableId || null, montantTotal, moyenPaiementPrevu, notes || null, locationType || null, specialPersonName || null, orderId]
+      [
+        clientId || null,
+        tableId || null,
+        montantTotal,
+        moyenPaiementPrevu,
+        notes || null,
+        locationType || null,
+        specialPersonName || null,
+        deducted || existingRows[0].statut !== 'ANNULEE' ? 1 : 0,
+        orderId,
+      ]
     );
     await conn.query('DELETE FROM order_items WHERE order_id = ?', [orderId]);
     const pendingKitchenItems = await insertRestaurantOrderItems(conn, orderId, items, previousItems);
