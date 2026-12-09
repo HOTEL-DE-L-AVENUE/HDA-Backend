@@ -347,10 +347,7 @@ const productsCrud = {
         );
       }
       if (Array.isArray(req.body?.ingredients)) {
-        await saveRestaurantProductRecipe(conn, productId, productName, req.body.ingredients, {
-          consumeIngredients: true,
-          userId: req.user?.id_admin ?? null,
-        });
+        await saveRestaurantProductRecipe(conn, productId, productName, req.body.ingredients);
       }
       const [[createdProduct]] = await conn.query('SELECT * FROM products WHERE id = ?', [productId]);
       return createdProduct;
@@ -606,7 +603,7 @@ async function saveRestaurantProductRecipeHandler(req, res) {
     req.body.ingredients
   ));
 
-  return ok(res, { message: 'Recette enregistrée et ingrédients disponibles dans le stock Restaurant' });
+  return ok(res, { message: 'Recette enregistrée avec succès' });
 }
 
 async function createOrderHandler(req, res) {

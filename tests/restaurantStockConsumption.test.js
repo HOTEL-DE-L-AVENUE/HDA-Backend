@@ -3,6 +3,7 @@ const assert = require('node:assert/strict');
 const {
   ingredientNeeds,
   consumeRestaurantRecipeIngredients,
+  syncOrderIngredients,
 } = require('../models/restaurantModel');
 
 function createConnection({
@@ -162,4 +163,147 @@ test('la création de recette est refusée si le stock cuisine est insuffisant',
     { status: 409, message: /Stock insuffisant pour Farine/ }
   );
   assert.equal(movementCreated, false);
+});
+
+function createOrderStockConnection({ recipeItems, quantities }) {
+  const movements = [];
+  return {
+    movements,
+    quantities,
+    query: async (sql, params) => {
+      if (sql.includes('SELECT ri.ingredient_id')) {
+        return [recipeItems, []];
+      }
+      if (sql.includes('SELECT i.nom AS ingredient_nom')) {
+        const ingredientId = Number(params[1]);
+        const ingredient = recipeItems.find((item) => Number(item.ingredient_id) === ingredientId);
+        return [[{
+          ingredient_nom: ingredient.ingredient_nom,
+          unite: ingredient.stock_unite,
+          quantite: quantities[ingredientId] ?? null,
+        }], []];
+      }
+      if (sql.includes('SELECT id, quantite') && sql.includes('restaurant_ingredient_stocks')) {
+        const ingredientId = Number(params[0]);
+        return [[{
+          id: ingredientId,
+          quantite: quantities[ingredientId] ?? 0,
+        }], []];
+      }
+      if (sql.includes('UPDATE restaurant_ingredient_stocks SET quantite')) {
+        const ingredientId = Number(params[1]);
+        quantities[ingredientId] = Number(params[0]);
+        return [{ affectedRows: 1 }, []];
+      }
+      if (sql.includes('INSERT INTO restaurant_ingredient_stock_movements')) {
+        movements.push(params);
+        return [{ insertId: movements.length }, []];
+      }
+      throw new Error(`Unexpected query in order stock test: ${sql}`);
+    },
+  };
+}
+
+test('la création d’une commande déduit les ingrédients selon la quantité commandée', async () => {
+  const connection = createOrderStockConnection({
+    recipeItems: [{
+      ingredient_id: 200,
+      quantite: 0.25,
+      recipe_unite: 'KG',
+      stock_unite: 'KG',
+      ingredient_nom: 'Farine',
+    }],
+    quantities: { 200: 0.5 },
+  });
+
+  await syncOrderIngredients(connection, {
+    orderId: 10,
+    fromItems: [],
+    toItems: [{ product_id: 100, quantite: 2 }],
+    motif: 'Commande restaurant #10',
+    includeProductStock: false,
+  });
+
+  assert.equal(connection.movements.length, 1);
+  assert.equal(connection.movements[0][2], 'SORTIE');
+  assert.equal(connection.movements[0][3], 0.5);
+  assert.equal(connection.quantities[200], 0);
+});
+
+test('une commande est refusée avec le nom et le stock disponible si un ingrédient manque', async () => {
+  const connection = createOrderStockConnection({
+    recipeItems: [{
+      ingredient_id: 200,
+      quantite: 0.25,
+      recipe_unite: 'KG',
+      stock_unite: 'KG',
+      ingredient_nom: 'Farine',
+    }],
+    quantities: { 200: 0.4 },
+  });
+
+  await assert.rejects(
+    syncOrderIngredients(connection, {
+      orderId: 10,
+      fromItems: [],
+      toItems: [{ product_id: 100, quantite: 2 }],
+      motif: 'Commande restaurant #10',
+      includeProductStock: false,
+    }),
+    { status: 409, message: /Farine.*0\.4 KG disponible\(s\), 0\.5 KG requis/ }
+  );
+  assert.equal(connection.movements.length, 0);
+});
+
+test('la commande ne déduit rien si un seul de plusieurs ingrédients est insuffisant', async () => {
+  const connection = createOrderStockConnection({
+    recipeItems: [
+      {
+        ingredient_id: 200,
+        quantite: 1,
+        recipe_unite: 'PIECE',
+        stock_unite: 'PIECE',
+        ingredient_nom: 'Œuf',
+        product_nom: 'Omelette',
+      },
+      {
+        ingredient_id: 201,
+        quantite: 0.5,
+        recipe_unite: 'KG',
+        stock_unite: 'KG',
+        ingredient_nom: 'Farine',
+        product_nom: 'Omelette',
+      },
+    ],
+    quantities: { 200: 10, 201: 0.2 },
+  });
+
+  await assert.rejects(
+    syncOrderIngredients(connection, {
+      orderId: 10,
+      fromItems: [],
+      toItems: [{ product_id: 100, quantite: 1 }],
+      motif: 'Commande restaurant #10',
+      includeProductStock: false,
+    }),
+    (error) => {
+      assert.equal(error.status, 409);
+      assert.match(error.message, /Farine/);
+      assert.deepEqual(
+        error.details.map(({ nom, disponible, requis, suffisant, articles }) => ({
+          nom,
+          disponible,
+          requis,
+          suffisant,
+          articles: articles.map(({ nom: productName }) => productName),
+        })),
+        [
+          { nom: 'Œuf', disponible: 10, requis: 1, suffisant: true, articles: ['Omelette'] },
+          { nom: 'Farine', disponible: 0.2, requis: 0.5, suffisant: false, articles: ['Omelette'] },
+        ]
+      );
+      return true;
+    }
+  );
+  assert.equal(connection.movements.length, 0);
 });
