@@ -20,6 +20,26 @@ async function ensurePurchaseCreatedAtSchema(database = pool) {
   await database.query('ALTER TABLE purchases MODIFY COLUMN created_at DATETIME NULL DEFAULT CURRENT_TIMESTAMP');
 }
 
+async function normalizeHistoricalBarLabels(database = pool) {
+  const [financialTables] = await database.query("SHOW TABLES LIKE 'financial_transactions'");
+  if (financialTables.length) {
+    const malformedDescription = 'Sortie de stock â€” commande bar #';
+    const correctedDescription = 'Sortie de stock — commande bar #';
+    await database.query(
+      'UPDATE financial_transactions SET description = REPLACE(description, ?, ?) WHERE description LIKE ?',
+      [malformedDescription, correctedDescription, `${malformedDescription}%`]
+    );
+  }
+
+  const [barTables] = await database.query("SHOW TABLES LIKE 'bar_products'");
+  if (barTables.length) {
+    await database.query(
+      'UPDATE bar_products SET nom = ? WHERE BINARY TRIM(nom) = BINARY ?',
+      ['Gin Harpoon', 'Gin HarpooN']
+    );
+  }
+}
+
 // Add only reviewed, additive migrations here. Historical SQL scripts are not
 // replayed automatically because some contain data rewrites or destructive SQL.
 const migrations = [
@@ -56,6 +76,10 @@ const migrations = [
     id: '20261210_restaurant_purchase_created_at',
     up: () => ensurePurchaseCreatedAtSchema(),
   },
+  {
+    id: '20261210_normalize_bar_history_labels',
+    up: () => normalizeHistoricalBarLabels(),
+  },
 ];
 
 async function runDatabaseMigrations() {
@@ -84,4 +108,4 @@ async function runDatabaseMigrations() {
   }
 }
 
-module.exports = { runDatabaseMigrations, ensurePurchaseCreatedAtSchema };
+module.exports = { runDatabaseMigrations, ensurePurchaseCreatedAtSchema, normalizeHistoricalBarLabels };

@@ -379,9 +379,9 @@ async function createBarOrder({ clientName, tableId, nombrePersonnes = 1, moyenP
       );
     }
 
-    // Sortie de stock datÃ©e : sans cette Ã©criture, la consommation de stock du
+    // Sortie de stock datée : sans cette écriture, la consommation de stock du
     // Bar n'a aucune trace temporelle (bar_stock n'a pas d'historique), ce qui
-    // la rend invisible du reporting mensuel par dÃ©partement.
+    // la rend invisible du reporting mensuel par département.
     const barStockTotal = (items || []).reduce((sum, item) => (
       isRestaurantItem(item) ? sum : sum + Number(item.quantite || 1) * Number(item.prix || 0)
     ), 0);
@@ -390,7 +390,7 @@ async function createBarOrder({ clientName, tableId, nombrePersonnes = 1, moyenP
         `INSERT INTO financial_transactions
            (module, type_flux, montant, reference_id, ref_flux_global, description, statut_sync, created_at)
          VALUES ('BAR', 'SORTIE', ?, ?, ?, ?, 'SYNCED', NOW())`,
-        [barStockTotal, orderId, `BAR-ORDER-${orderId}-STOCK`, `Sortie de stock â€” commande bar #${orderId}`]
+        [barStockTotal, orderId, `BAR-ORDER-${orderId}-STOCK`, `Sortie de stock — commande bar #${orderId}`]
       );
     }
 
