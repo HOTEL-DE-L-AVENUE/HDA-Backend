@@ -2,10 +2,12 @@
 const jwt = require('jsonwebtoken');
 const ApiError = require('../utils/ApiError');
 const presence = require('../utils/presence');
+const { ACCESS_COOKIE, REFRESH_COOKIE, readCookie } = require('../utils/authCookies');
+const allowedOrigins = require('../utils/allowedOrigins');
 
 function requireAuth(req, res, next) {
   const header = req.headers.authorization || '';
-  const token = header.startsWith('Bearer ') ? header.slice(7) : null;
+  const token = readCookie(req, ACCESS_COOKIE) || (header.startsWith('Bearer ') ? header.slice(7) : null);
   if (!token) throw ApiError.unauthorized('Token manquant');
 
   try {
@@ -16,6 +18,18 @@ function requireAuth(req, res, next) {
   } catch (err) {
     throw ApiError.unauthorized('Token invalide ou expiré');
   }
+}
+
+function requireTrustedOrigin(req, res, next) {
+  const isMutation = !['GET', 'HEAD', 'OPTIONS'].includes(req.method);
+  const hasAuthCookie = readCookie(req, ACCESS_COOKIE) || readCookie(req, REFRESH_COOKIE);
+  if (!isMutation || !hasAuthCookie) return next();
+
+  const origin = req.get('origin');
+  if (!origin || !allowedOrigins.includes(origin)) {
+    throw ApiError.forbidden('Origine non autorisée');
+  }
+  return next();
 }
 
 // Usage: requireRole('admin', 'manager')
@@ -29,4 +43,4 @@ function requireRole(...roles) {
   };
 }
 
-module.exports = { requireAuth, requireRole };
+module.exports = { requireAuth, requireRole, requireTrustedOrigin };

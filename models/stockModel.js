@@ -224,7 +224,7 @@ async function createPurchaseWithItems({ supplierId, locationId, items, sourceMo
   return withTransaction(async (conn) => {
     const montantTotal = items.reduce((sum, it) => sum + Number(it.quantite) * Number(it.prix_unitaire), 0);
     const [purchase] = await conn.query(
-      `INSERT INTO purchases (supplier_id, montant_total, statut) VALUES (?, ?, 'RECU')`,
+      `INSERT INTO purchases (supplier_id, montant_total, statut, created_at) VALUES (?, ?, 'RECU', NOW())`,
       [supplierId, montantTotal]
     );
     const purchaseId = purchase.insertId;

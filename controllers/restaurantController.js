@@ -1125,7 +1125,6 @@ async function consumeRestaurantPortionHandler(req, res) {
 }
 
 async function getRestaurantPurchasesHandler(req, res) {
-  const locationId = Number(req.query.location_id) || 2;
   const [rows] = await pool.query(
     `SELECT p.id, s.nom AS supplier_nom, p.montant_total, p.statut, p.created_at
        FROM purchases p

@@ -10,6 +10,7 @@ const { ok, created } = require('../utils/apiResponse');
 const { getPagination, getSort, buildWhere } = require('../utils/queryHelpers');
 const { pool, withTransaction } = require('../config/db');
 const presence = require('../utils/presence');
+const { REFRESH_COOKIE, readCookie, setAccessCookie, setAuthCookies, clearAuthCookies } = require('../utils/authCookies');
 
 const baseUsersCrud = createCrudController(Users, { filterable: ['role', 'statut'], view: renderUser });
 
@@ -91,7 +92,7 @@ async function register(req, res) {
 }
 
 async function login(req, res) {
-  const { email, mot_de_passe } = req.body;
+  const { email, mot_de_passe, rememberMe } = req.body;
   if (!email || !mot_de_passe) throw ApiError.badRequest('email et mot_de_passe sont requis');
 
   const user = await findUserByEmail(email);
@@ -115,7 +116,8 @@ async function login(req, res) {
 
   await logAction({ userId: user.id_admin, action: 'LOGIN', entite: 'users', entiteId: user.id_admin });
   presence.touch(user.id_admin);
-  return ok(res, { success: true, message: 'Connexion réussie', token, refreshToken, user: renderUser(user) });
+  setAuthCookies(res, token, refreshToken, rememberMe);
+  return ok(res, { success: true, message: 'Connexion réussie', user: renderUser(user) });
 }
 
 async function verifyAdminPassword(req, res) {
@@ -150,37 +152,48 @@ async function changePassword(req, res) {
 }
 
 async function refreshToken(req, res) {
-  const { refreshToken } = req.body;
-  if (!refreshToken) throw ApiError.badRequest('Refresh token requis');
+  const refreshToken = readCookie(req, REFRESH_COOKIE);
+  if (!refreshToken) throw ApiError.unauthorized('Refresh token requis');
 
+  let decoded;
   try {
-    const decoded = jwt.verify(refreshToken, process.env.JWT_SECRET);
-    const user = await Users.findById(decoded.id_admin);
-    if (!user || user.statut !== 'actif') throw ApiError.unauthorized('Token invalide');
-
-    const newToken = jwt.sign(
-      { id_admin: user.id_admin, role: user.role, email: user.email, module: user.module },
-      process.env.JWT_SECRET,
-      { expiresIn: process.env.JWT_EXPIRES_IN || '8h' }
-    );
-
-    return ok(res, { success: true, token: newToken });
+    decoded = jwt.verify(refreshToken, process.env.JWT_SECRET);
   } catch (error) {
+    clearAuthCookies(res);
     throw ApiError.unauthorized('Refresh token invalide ou expiré');
   }
+
+  const user = await Users.findById(decoded.id_admin);
+  if (!user || user.statut !== 'actif') {
+    clearAuthCookies(res);
+    throw ApiError.unauthorized('Refresh token invalide ou expiré');
+  }
+
+  const newToken = jwt.sign(
+    { id_admin: user.id_admin, role: user.role, email: user.email, module: user.module },
+    process.env.JWT_SECRET,
+    { expiresIn: process.env.JWT_EXPIRES_IN || '8h' }
+  );
+
+  setAccessCookie(res, newToken);
+  return ok(res, { success: true });
 }
 
 async function logout(req, res) {
-  const { refreshToken } = req.body;
+  const refreshToken = readCookie(req, REFRESH_COOKIE);
   if (refreshToken) {
+    let decoded;
     try {
-      const decoded = jwt.verify(refreshToken, process.env.JWT_SECRET);
+      decoded = jwt.verify(refreshToken, process.env.JWT_SECRET);
+    } catch (error) {
+      decoded = null;
+    }
+    if (decoded) {
       await logAction({ userId: decoded.id_admin, action: 'LOGOUT', entite: 'users', entiteId: decoded.id_admin });
       presence.forget(decoded.id_admin);
-    } catch (error) {
-      // Token invalid but still proceed with logout
     }
   }
+  clearAuthCookies(res);
   return ok(res, { success: true, message: 'Déconnexion réussie' });
 }
 
