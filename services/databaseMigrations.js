@@ -1,6 +1,25 @@
 const { pool } = require('../config/db');
 const stockModel = require('../models/stockModel');
 
+async function ensurePurchaseCreatedAtSchema(database = pool) {
+  const [columns] = await database.query('SHOW COLUMNS FROM purchases');
+  if (columns.some((column) => column.Field === 'created_at')) return;
+
+  await database.query('ALTER TABLE purchases ADD COLUMN created_at DATETIME NULL DEFAULT NULL AFTER statut');
+  await database.query(`
+    UPDATE purchases p
+    JOIN (
+      SELECT reference_id, MIN(created_at) AS created_at
+        FROM stock_movements
+       WHERE source_module = 'ACHAT' AND reference_id IS NOT NULL
+       GROUP BY reference_id
+    ) movements ON movements.reference_id = p.id
+       SET p.created_at = movements.created_at
+     WHERE p.created_at IS NULL
+  `);
+  await database.query('ALTER TABLE purchases MODIFY COLUMN created_at DATETIME NULL DEFAULT CURRENT_TIMESTAMP');
+}
+
 // Add only reviewed, additive migrations here. Historical SQL scripts are not
 // replayed automatically because some contain data rewrites or destructive SQL.
 const migrations = [
@@ -33,6 +52,10 @@ const migrations = [
       }
     },
   },
+  {
+    id: '20261210_restaurant_purchase_created_at',
+    up: () => ensurePurchaseCreatedAtSchema(),
+  },
 ];
 
 async function runDatabaseMigrations() {
@@ -61,4 +84,4 @@ async function runDatabaseMigrations() {
   }
 }
 
-module.exports = { runDatabaseMigrations };
+module.exports = { runDatabaseMigrations, ensurePurchaseCreatedAtSchema };

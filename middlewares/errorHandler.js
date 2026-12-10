@@ -6,6 +6,15 @@ function notFoundHandler(req, res) {
   return fail(res, 404, `Route ${req.method} ${req.originalUrl} introuvable`);
 }
 
+function logDatabaseError(err, req) {
+  console.error('[db] Échec de requête', {
+    method: req.method,
+    path: req.originalUrl,
+    code: err.code,
+    message: err.sqlMessage || err.message,
+  });
+}
+
 // eslint-disable-next-line no-unused-vars
 function errorHandler(err, req, res, next) {
   if (err instanceof ApiError) {
@@ -14,29 +23,36 @@ function errorHandler(err, req, res, next) {
 
   // Erreurs MySQL connues
   if (err && err.code === 'ER_DUP_ENTRY') {
-    return fail(res, 409, 'Cette ressource existe déjà (contrainte d\'unicité).', err.sqlMessage);
+    logDatabaseError(err, req);
+    return fail(res, 409, 'Cette ressource existe déjà.');
   }
   if (err && err.code === 'ER_NO_REFERENCED_ROW_2') {
-    return fail(res, 400, 'Référence invalide : la ressource liée n\'existe pas.', err.sqlMessage);
+    logDatabaseError(err, req);
+    return fail(res, 400, 'Référence invalide : la ressource liée n\'existe pas.');
   }
   if (err && err.code === 'ER_ROW_IS_REFERENCED_2') {
-    return fail(res, 409, 'Suppression impossible : la ressource est référencée ailleurs.', err.sqlMessage);
+    logDatabaseError(err, req);
+    return fail(res, 409, 'Suppression impossible : la ressource est référencée ailleurs.');
   }
   if (err && err.code === 'ER_BAD_FIELD_ERROR') {
-    return fail(res, 500, 'Schéma de base de données incomplet : une colonne requise est absente.', err.sqlMessage);
+    logDatabaseError(err, req);
+    return fail(res, 500, 'Erreur interne du serveur.');
   }
   if (err && err.code === 'ER_NO_SUCH_TABLE') {
-    console.error('[db] Table manquante pendant', req.method, req.originalUrl, err.sqlMessage);
-    return fail(res, 500, 'Schéma de base de données incomplet : une table requise est absente.', err.sqlMessage);
+    logDatabaseError(err, req);
+    return fail(res, 500, 'Erreur interne du serveur.');
   }
   if (err && err.code === 'ER_NO_DEFAULT_FOR_FIELD') {
-    return fail(res, 400, 'Champ obligatoire manquant dans la base casino. Vérifiez la migration du schéma.', err.sqlMessage);
+    logDatabaseError(err, req);
+    return fail(res, 400, 'Un champ obligatoire est manquant.');
   }
   if (err && err.code === 'ER_DATA_TOO_LONG') {
-    return fail(res, 400, 'Une valeur est trop longue pour un champ de la table casino.', err.sqlMessage);
+    logDatabaseError(err, req);
+    return fail(res, 400, 'Une valeur dépasse la longueur autorisée.');
   }
   if (err && err.code === 'ER_TRUNCATED_WRONG_VALUE_FOR_FIELD') {
-    return fail(res, 400, 'Une valeur envoyée n’est pas compatible avec le schéma casino.', err.sqlMessage);
+    logDatabaseError(err, req);
+    return fail(res, 400, 'Une valeur fournie est invalide.');
   }
 
   console.error('[error]', err);

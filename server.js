@@ -15,20 +15,10 @@ const { notFoundHandler, errorHandler } = require('./middlewares/errorHandler');
 const { startHotelReportDispatcher } = require('./services/hotelReportDispatcher');
 const { startRoomReservationStatusSync } = require('./services/roomReservationStatusSync');
 const { moduleFromPath, publishChange } = require('./services/realtimeEvents');
+const allowedOrigins = require('./utils/allowedOrigins');
+const { requireTrustedOrigin } = require('./middlewares/auth');
 
 const app = express();
-
-const allowedOrigins = [
-  'http://localhost:3000',
-  'http://localhost:3001',
-  'http://127.0.0.1:3000',
-  'http://127.0.0.1:3001',
-  'https://hda-frontend-ecru.vercel.app',
-  ...(process.env.CORS_ORIGIN || '')
-    .split(',')
-    .map((origin) => origin.trim())
-    .filter(Boolean),
-];
 
 app.use(helmet());
 app.use(cors({
@@ -45,6 +35,7 @@ app.use(cors({
 app.use(morgan('dev'));
 app.use(express.json({ limit: '5mb' }));
 app.use(express.urlencoded({ extended: true }));
+app.use('/api', requireTrustedOrigin);
 
 // Fichiers téléversés (photos, contrats, devis...) : servis en dehors de /api,
 // avec Cross-Origin-Resource-Policy assoupli pour rester chargeables depuis le
