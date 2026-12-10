@@ -24,6 +24,13 @@ router.delete('/overview/:cle', managementRoles, ctrl.deleteStockItemHandler);
 router.post('/overview/:cle/movements', managementRoles, ctrl.createItemMovementHandler); // entrée / sortie manuelle
 router.post('/overview/:cle/inventories', managementRoles, ctrl.createInventoryHandler);  // inventaire physique
 router.get('/inventories', managementRoles, ctrl.listInventoriesHandler);        // GET /api/stock/inventories
+router.get('/central-depots/items', ctrl.listCentralDepotItemsHandler);
+router.put('/central-depots/items/:itemType/:itemId', managementRoles, ctrl.updateCentralDepotItemHandler);
+router.delete('/central-depots/items/:itemType/:itemId', managementRoles, ctrl.deleteCentralDepotItemHandler);
+router.post('/central-depots/receipts', managementRoles, ctrl.receiveCentralStockHandler);
+router.get('/transfers', ctrl.listStockTransferRequestsHandler);
+router.post('/transfers', ctrl.createStockTransferHandler);
+router.put('/transfers/:id/review', managementRoles, ctrl.reviewStockTransferRequestHandler);
 router.get('/history', managementRoles, ctrl.listHistoryHandler);                // GET /api/stock/history
 router.get('/alerts/low-stock', ctrl.lowStockHandler);           // GET /api/stock/alerts/low-stock?threshold=
 router.get('/products/:id/stock', ctrl.stockByProductHandler);    // GET /api/stock/products/:id/stock

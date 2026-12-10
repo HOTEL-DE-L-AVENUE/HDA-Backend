@@ -327,6 +327,58 @@ async function listInventoriesHandler(req, res) {
   return ok(res, rows);
 }
 
+async function listStockTransfersHandler(req, res) {
+  return ok(res, await stock.listStockTransfers({ limit: req.query.limit, offset: req.query.offset }));
+}
+
+async function createStockTransferHandler(req, res) {
+  await restaurant.ensureRestaurantSchema();
+  const userId = req.user?.id_admin || req.user?.id || null;
+  return created(res, await stock.createStockTransferRequest(req.body || {}, userId));
+}
+
+async function listCentralDepotItemsHandler(req, res) {
+  await restaurant.ensureRestaurantSchema();
+  return ok(res, await stock.listCentralDepotItems());
+}
+
+async function receiveCentralStockHandler(req, res) {
+  await restaurant.ensureRestaurantSchema();
+  const userId = req.user?.id_admin || req.user?.id || null;
+  return created(res, await stock.receiveCentralStock(req.body || {}, userId));
+}
+
+async function updateCentralDepotItemHandler(req, res) {
+  await restaurant.ensureRestaurantSchema();
+  await stock.ensureBarStockMovementsSchema();
+  const userId = req.user?.id_admin || req.user?.id || null;
+  return ok(res, await stock.updateCentralDepotItem(
+    req.params.itemType, req.params.itemId, req.body?.depot_location_id, req.body?.quantite, userId
+  ));
+}
+
+async function deleteCentralDepotItemHandler(req, res) {
+  await restaurant.ensureRestaurantSchema();
+  await stock.ensureBarStockMovementsSchema();
+  const userId = req.user?.id_admin || req.user?.id || null;
+  return ok(res, await stock.deleteCentralDepotItem(
+    req.params.itemType, req.params.itemId, req.query.depot_location_id, userId
+  ));
+}
+
+async function listStockTransferRequestsHandler(req, res) {
+  await restaurant.ensureRestaurantSchema();
+  return ok(res, await stock.listStockTransferRequests({ limit: req.query.limit }));
+}
+
+async function reviewStockTransferRequestHandler(req, res) {
+  await restaurant.ensureRestaurantSchema();
+  const reviewerId = req.user?.id_admin || req.user?.id || null;
+  const approve = req.body?.decision === 'APPROUVE';
+  if (!approve && req.body?.decision !== 'REFUSE') throw ApiError.badRequest('La décision doit être APPROUVE ou REFUSE');
+  return ok(res, await stock.reviewStockTransferRequest(req.params.id, approve, reviewerId, req.body?.commentaire));
+}
+
 async function listHistoryHandler(req, res) {
   const rows = await stock.listStockHistory({
     month: req.query.month || null,
@@ -619,6 +671,14 @@ module.exports = {
   createItemMovementHandler,
   createInventoryHandler,
   listInventoriesHandler,
+  listStockTransfersHandler,
+  createStockTransferHandler,
+  listCentralDepotItemsHandler,
+  updateCentralDepotItemHandler,
+  deleteCentralDepotItemHandler,
+  receiveCentralStockHandler,
+  listStockTransferRequestsHandler,
+  reviewStockTransferRequestHandler,
   listHistoryHandler,
   createArticleHandler,
   stockByProductHandler,
