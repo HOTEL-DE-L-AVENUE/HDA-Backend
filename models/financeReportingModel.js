@@ -26,6 +26,9 @@
 
 const { pool } = require('../config/db');
 const { ensureHotelHiddenSales } = require('./hotelSalesHistory.model');
+const { ensureRestaurantSaleHides } = require('./restaurantProductHistory.model');
+const { ensureProductHistoryExclusions: ensureBarProductHistoryExclusions } = require('./barProductHistory.model');
+const stockModel = require('./stockModel');
 const { DEPARTMENTS, normaliseModule } = require('./financeModel');
 
 function monthKey(department, year, month) {
@@ -100,6 +103,9 @@ async function casinoFinalResults(selectSql, whereSql, params) {
 // Agrège toutes les sources de données datées en un Map<"dept|annee|mois", {ca, charges}>
 async function buildMonthlyBuckets({ year } = {}) {
   await ensureHotelHiddenSales();
+  await ensureRestaurantSaleHides();
+  await ensureBarProductHistoryExclusions();
+  await stockModel.ensureBarStockMovementsSchema();
   const buckets = new Map();
   const getBucket = (department, y, m) => {
     const key = monthKey(department, y, m);
@@ -116,15 +122,11 @@ async function buildMonthlyBuckets({ year } = {}) {
     `SELECT source_module AS module, YEAR(created_at) AS annee, MONTH(created_at) AS mois,
             COALESCE(SUM(montant_total), 0) AS montant
      FROM orders
+     LEFT JOIN restaurant_sale_hidden_orders hidden ON hidden.order_id = orders.id
      WHERE UPPER(COALESCE(statut, '')) IN ('PAYEE', 'PAYE')
        AND UPPER(COALESCE(source_module, '')) <> 'BAR'
        AND created_at IS NOT NULL
-       AND NOT EXISTS (
-         SELECT 1 FROM hotel_hidden_sales hs
-          WHERE hs.entity_id = financial_transactions.reference_id
-            AND ((hs.entity_type = 'RESERVATION' AND financial_transactions.ref_flux_global LIKE 'HOTEL-RESERVATION-%')
-              OR (hs.entity_type = 'MINIBAR' AND financial_transactions.ref_flux_global LIKE 'HOTEL-MINIBAR-%'))
-       )
+       AND (UPPER(COALESCE(source_module, '')) <> 'RESTAURANT' OR hidden.order_id IS NULL)
        ${yearFilter}
      GROUP BY source_module, YEAR(created_at), MONTH(created_at)`,
     yearParams
@@ -149,6 +151,60 @@ async function buildMonthlyBuckets({ year } = {}) {
      FROM financial_transactions
      WHERE UPPER(module) IN ('HEBERGEMENT', 'HOTEL', 'CASINO', 'BAR')
        AND (UPPER(module) NOT IN ('HEBERGEMENT', 'HOTEL') OR UPPER(COALESCE(moyen_paiement, '')) NOT IN ('CREDIT', 'GRATUIT'))
+       AND NOT EXISTS (
+         SELECT 1 FROM hotel_hidden_sales hidden
+          WHERE (hidden.entity_type = 'RESERVATION'
+                 AND hidden.entity_id = financial_transactions.reference_id
+                 AND COALESCE(financial_transactions.ref_flux_global, '') LIKE 'HOTEL-RESERVATION-%')
+             OR (hidden.entity_type = 'MINIBAR'
+                 AND hidden.entity_id = financial_transactions.reference_id
+                 AND COALESCE(financial_transactions.ref_flux_global, '') LIKE 'HOTEL-MINIBAR-%')
+       )
+       AND (
+         UPPER(module) <> 'BAR'
+         OR UPPER(COALESCE(type_flux, '')) NOT LIKE 'ENTREE%'
+         OR (
+           (ref_flux_global LIKE 'BAR-ORDER-%-PAYMENT-%' AND EXISTS (
+             SELECT 1 FROM bar_transactions bt
+              WHERE bt.order_id = financial_transactions.reference_id
+                AND UPPER(COALESCE(bt.statut, '')) = 'PAYEE'
+                AND NOT EXISTS (
+                  SELECT 1 FROM bar_history_exclusions hidden_bar
+                   WHERE hidden_bar.entry_type = 'cash_order'
+                     AND hidden_bar.entry_key = CAST(bt.order_id AS CHAR)
+                )
+                AND NOT EXISTS (
+                  SELECT 1 FROM bar_product_history_exclusions hidden_product
+                   WHERE hidden_product.product_id = bt.product_id
+                     AND hidden_product.sale_date = DATE(bt.created_at)
+                )
+           ))
+           OR (ref_flux_global LIKE 'BAR-TRANSACTION-%' AND EXISTS (
+             SELECT 1 FROM bar_transactions bt
+              WHERE bt.id = financial_transactions.reference_id
+                AND UPPER(COALESCE(bt.statut, '')) = 'PAYEE'
+                AND NOT EXISTS (
+                  SELECT 1 FROM bar_history_exclusions hidden_bar
+                   WHERE hidden_bar.entry_type = 'cash_order'
+                     AND hidden_bar.entry_key = CAST(bt.order_id AS CHAR)
+                )
+                AND NOT EXISTS (
+                  SELECT 1 FROM bar_product_history_exclusions hidden_product
+                   WHERE hidden_product.product_id = bt.product_id
+                     AND hidden_product.sale_date = DATE(bt.created_at)
+                )
+           ))
+         )
+       )
+       AND NOT (
+         UPPER(module) = 'BAR'
+         AND COALESCE(ref_flux_global, '') LIKE 'BAR-ORDER-%-STOCK'
+         AND EXISTS (
+           SELECT 1 FROM bar_history_exclusions hidden_stock_order
+            WHERE hidden_stock_order.entry_type = 'cash_order'
+              AND hidden_stock_order.entry_key = CAST(financial_transactions.reference_id AS CHAR)
+         )
+       )
        AND created_at IS NOT NULL
        ${yearFilter}
      GROUP BY UPPER(module), type_flux, YEAR(created_at), MONTH(created_at)`,
@@ -162,10 +218,38 @@ async function buildMonthlyBuckets({ year } = {}) {
     const bucket = getBucket(department, row.annee, row.mois);
     if (flux.startsWith('ENTREE')) {
       bucket.ca += Number(row.montant) || 0;
-    } else if (department !== 'hotel' && flux.startsWith('SORTIE')) {
+    } else if (department !== 'hotel' && department !== 'bar' && flux.startsWith('SORTIE')) {
       // Les sorties Hôtel ne sont pas tenues dans le grand livre (voir financialSummary()).
       bucket.charges += Number(row.montant) || 0;
     }
+  });
+
+  // Charges du Bar : valoriser les produits vendus au prix d'achat, jamais au
+  // prix de vente inscrit dans BAR-ORDER-*-STOCK.
+  const [barStockCosts] = await pool.query(
+    `SELECT YEAR(bm.created_at) AS annee, MONTH(bm.created_at) AS mois,
+            COALESCE(SUM(bm.quantite * COALESCE(bp.prix_achat, 0)), 0) AS montant
+       FROM bar_stock_movements bm
+       JOIN bar_products bp ON bp.id = bm.product_id
+      WHERE UPPER(COALESCE(bm.source_module, '')) = 'VENTE_BAR'
+        AND UPPER(COALESCE(bm.type_mouvement, '')) = 'SORTIE'
+        AND bm.created_at IS NOT NULL
+        AND NOT EXISTS (
+          SELECT 1 FROM bar_history_exclusions hidden_bar
+           WHERE hidden_bar.entry_type = 'cash_order'
+             AND hidden_bar.entry_key = CAST(bm.reference_id AS CHAR)
+        )
+        AND NOT EXISTS (
+          SELECT 1 FROM bar_product_history_exclusions hidden_product
+           WHERE hidden_product.product_id = bm.product_id
+             AND hidden_product.sale_date = DATE(bm.created_at)
+        )
+        ${yearFilter.replace('created_at', 'bm.created_at')}
+      GROUP BY YEAR(bm.created_at), MONTH(bm.created_at)`,
+    yearParams
+  );
+  barStockCosts.forEach((row) => {
+    getBucket('bar', row.annee, row.mois).charges += Number(row.montant) || 0;
   });
 
   // 3) Charges issues de la consommation de stock (toutes localisations),
@@ -177,6 +261,8 @@ async function buildMonthlyBuckets({ year } = {}) {
      JOIN products p ON p.id = sm.product_id
      JOIN stock_locations sl ON sl.id = sm.location_id
      WHERE UPPER(sm.type_mouvement) = 'SORTIE'
+       AND COALESCE(sm.motif, '') <> 'Suppression depuis la page Stock'
+       AND UPPER(COALESCE(sm.source_module, '')) NOT IN ('TRANSFERT', 'TRANSFERT_APPROUVE')
        AND sm.created_at IS NOT NULL
        ${yearFilter.replace('created_at', 'sm.created_at')}
      GROUP BY sl.id, sl.nom, YEAR(sm.created_at), MONTH(sm.created_at)`,
@@ -255,6 +341,9 @@ async function departmentMonthSummary({ department, year, month }) {
 
 async function periodDepartmentBreakdown({ period, department, startDate, endDate }) {
   await ensureHotelHiddenSales();
+  await ensureRestaurantSaleHides();
+  await ensureBarProductHistoryExclusions();
+  await stockModel.ensureBarStockMovementsSchema();
   const normalisedDepartment = department ? normaliseModule(department) : undefined;
   if (department && !normalisedDepartment) {
     throw new Error(`Département inconnu: "${department}" (attendus: ${DEPARTMENTS.join(', ')})`);
@@ -280,15 +369,11 @@ async function periodDepartmentBreakdown({ period, department, startDate, endDat
     `SELECT source_module AS module, DATE_FORMAT(${periodStart('created_at')}, '%Y-%m-%d') AS period_start,
             DATE_FORMAT(${periodEnd('created_at')}, '%Y-%m-%d') AS period_end, COALESCE(SUM(montant_total), 0) AS montant
      FROM orders
+     LEFT JOIN restaurant_sale_hidden_orders hidden ON hidden.order_id = orders.id
      WHERE UPPER(COALESCE(statut, '')) IN ('PAYEE', 'PAYE')
        AND UPPER(COALESCE(source_module, '')) <> 'BAR'
+       AND (UPPER(COALESCE(source_module, '')) <> 'RESTAURANT' OR hidden.order_id IS NULL)
        AND created_at IS NOT NULL AND ${dateFilter('created_at')}
-       AND NOT EXISTS (
-         SELECT 1 FROM hotel_hidden_sales hs
-          WHERE hs.entity_id = financial_transactions.reference_id
-            AND ((hs.entity_type = 'RESERVATION' AND financial_transactions.ref_flux_global LIKE 'HOTEL-RESERVATION-%')
-              OR (hs.entity_type = 'MINIBAR' AND financial_transactions.ref_flux_global LIKE 'HOTEL-MINIBAR-%'))
-       )
      GROUP BY source_module, ${periodStart('created_at')}, ${periodEnd('created_at')}`,
     [startDate, endDate]
   );
@@ -303,6 +388,60 @@ async function periodDepartmentBreakdown({ period, department, startDate, endDat
      FROM financial_transactions
      WHERE UPPER(module) IN ('HEBERGEMENT', 'HOTEL', 'CASINO', 'BAR')
        AND (UPPER(module) NOT IN ('HEBERGEMENT', 'HOTEL') OR UPPER(COALESCE(moyen_paiement, '')) NOT IN ('CREDIT', 'GRATUIT'))
+       AND NOT EXISTS (
+         SELECT 1 FROM hotel_hidden_sales hidden
+          WHERE (hidden.entity_type = 'RESERVATION'
+                 AND hidden.entity_id = financial_transactions.reference_id
+                 AND COALESCE(financial_transactions.ref_flux_global, '') LIKE 'HOTEL-RESERVATION-%')
+             OR (hidden.entity_type = 'MINIBAR'
+                 AND hidden.entity_id = financial_transactions.reference_id
+                 AND COALESCE(financial_transactions.ref_flux_global, '') LIKE 'HOTEL-MINIBAR-%')
+       )
+       AND (
+         UPPER(module) <> 'BAR'
+         OR UPPER(COALESCE(type_flux, '')) NOT LIKE 'ENTREE%'
+         OR (
+           (ref_flux_global LIKE 'BAR-ORDER-%-PAYMENT-%' AND EXISTS (
+             SELECT 1 FROM bar_transactions bt
+              WHERE bt.order_id = financial_transactions.reference_id
+                AND UPPER(COALESCE(bt.statut, '')) = 'PAYEE'
+                AND NOT EXISTS (
+                  SELECT 1 FROM bar_history_exclusions hidden_bar
+                   WHERE hidden_bar.entry_type = 'cash_order'
+                     AND hidden_bar.entry_key = CAST(bt.order_id AS CHAR)
+                )
+                AND NOT EXISTS (
+                  SELECT 1 FROM bar_product_history_exclusions hidden_product
+                   WHERE hidden_product.product_id = bt.product_id
+                     AND hidden_product.sale_date = DATE(bt.created_at)
+                )
+           ))
+           OR (ref_flux_global LIKE 'BAR-TRANSACTION-%' AND EXISTS (
+             SELECT 1 FROM bar_transactions bt
+              WHERE bt.id = financial_transactions.reference_id
+                AND UPPER(COALESCE(bt.statut, '')) = 'PAYEE'
+                AND NOT EXISTS (
+                  SELECT 1 FROM bar_history_exclusions hidden_bar
+                   WHERE hidden_bar.entry_type = 'cash_order'
+                     AND hidden_bar.entry_key = CAST(bt.order_id AS CHAR)
+                )
+                AND NOT EXISTS (
+                  SELECT 1 FROM bar_product_history_exclusions hidden_product
+                   WHERE hidden_product.product_id = bt.product_id
+                     AND hidden_product.sale_date = DATE(bt.created_at)
+                )
+           ))
+         )
+       )
+       AND NOT (
+         UPPER(module) = 'BAR'
+         AND COALESCE(ref_flux_global, '') LIKE 'BAR-ORDER-%-STOCK'
+         AND EXISTS (
+           SELECT 1 FROM bar_history_exclusions hidden_stock_order
+            WHERE hidden_stock_order.entry_type = 'cash_order'
+              AND hidden_stock_order.entry_key = CAST(financial_transactions.reference_id AS CHAR)
+         )
+       )
        AND created_at IS NOT NULL AND ${dateFilter('created_at')}
      GROUP BY UPPER(module), type_flux, ${periodStart('created_at')}, ${periodEnd('created_at')}`,
     [startDate, endDate]
@@ -314,7 +453,34 @@ async function periodDepartmentBreakdown({ period, department, startDate, endDat
     const bucket = getBucket(module, row.period_start, row.period_end);
     const flux = String(row.type_flux || '').toUpperCase();
     if (flux.startsWith('ENTREE')) bucket.ca += Number(row.montant) || 0;
-    else if (module !== 'hotel' && flux.startsWith('SORTIE')) bucket.charges += Number(row.montant) || 0;
+    else if (module !== 'hotel' && module !== 'bar' && flux.startsWith('SORTIE')) bucket.charges += Number(row.montant) || 0;
+  });
+
+  const [barStockCosts] = await pool.query(
+    `SELECT DATE_FORMAT(${periodStart('bm.created_at')}, '%Y-%m-%d') AS period_start,
+            DATE_FORMAT(${periodEnd('bm.created_at')}, '%Y-%m-%d') AS period_end,
+            COALESCE(SUM(bm.quantite * COALESCE(bp.prix_achat, 0)), 0) AS montant
+       FROM bar_stock_movements bm
+       JOIN bar_products bp ON bp.id = bm.product_id
+      WHERE UPPER(COALESCE(bm.source_module, '')) = 'VENTE_BAR'
+        AND UPPER(COALESCE(bm.type_mouvement, '')) = 'SORTIE'
+        AND bm.created_at IS NOT NULL
+        AND ${dateFilter('bm.created_at')}
+        AND NOT EXISTS (
+          SELECT 1 FROM bar_history_exclusions hidden_bar
+           WHERE hidden_bar.entry_type = 'cash_order'
+             AND hidden_bar.entry_key = CAST(bm.reference_id AS CHAR)
+        )
+        AND NOT EXISTS (
+          SELECT 1 FROM bar_product_history_exclusions hidden_product
+           WHERE hidden_product.product_id = bm.product_id
+             AND hidden_product.sale_date = DATE(bm.created_at)
+        )
+      GROUP BY ${periodStart('bm.created_at')}, ${periodEnd('bm.created_at')}`,
+    [startDate, endDate]
+  );
+  barStockCosts.forEach((row) => {
+    getBucket('bar', row.period_start, row.period_end).charges += Number(row.montant) || 0;
   });
 
   const [stockMovements] = await pool.query(
@@ -325,6 +491,8 @@ async function periodDepartmentBreakdown({ period, department, startDate, endDat
      JOIN products p ON p.id = sm.product_id
      JOIN stock_locations sl ON sl.id = sm.location_id
      WHERE UPPER(sm.type_mouvement) = 'SORTIE'
+       AND COALESCE(sm.motif, '') <> 'Suppression depuis la page Stock'
+       AND UPPER(COALESCE(sm.source_module, '')) NOT IN ('TRANSFERT', 'TRANSFERT_APPROUVE')
        AND sm.created_at IS NOT NULL AND ${dateFilter('sm.created_at')}
      GROUP BY sl.id, sl.nom, ${periodStart('sm.created_at')}, ${periodEnd('sm.created_at')}`,
     [startDate, endDate]
