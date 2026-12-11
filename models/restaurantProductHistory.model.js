@@ -1,11 +1,22 @@
 // models/restaurantProductHistory.model.js
 const { pool } = require('../config/db');
+const ApiError = require('../utils/ApiError');
+
+async function ensureRestaurantSaleHides() {
+  await pool.query(`CREATE TABLE IF NOT EXISTS restaurant_sale_hidden_orders (
+    order_id BIGINT UNSIGNED NOT NULL,
+    deleted_by BIGINT UNSIGNED NULL,
+    deleted_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    PRIMARY KEY (order_id)
+  ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`);
+}
 
 /**
  * Récupère l'historique des produits vendus (commandes payées) entre deux dates.
  * Se base sur orders + order_items (statut = 'PAYEE') pour ne compter que le vendu réel.
  */
 async function getProductHistory({ dateFrom, dateTo, productName } = {}) {
+  await ensureRestaurantSaleHides();
   const params = [];
   const conditions = [
     "o.source_module = 'RESTAURANT'",
@@ -36,10 +47,11 @@ async function getProductHistory({ dateFrom, dateTo, productName } = {}) {
       COUNT(DISTINCT o.id) AS nb_commandes
     FROM order_items oi
     INNER JOIN orders o ON o.id = oi.order_id
+    LEFT JOIN restaurant_sale_hidden_orders hidden ON hidden.order_id = o.id
     LEFT JOIN products p ON p.id = oi.product_id
     LEFT JOIN categories c ON c.id = p.category_id
     LEFT JOIN bar_products bp ON bp.id = oi.source_product_id AND oi.source_module = 'BAR'
-    WHERE ${conditions.join(' AND ')}
+    WHERE ${conditions.join(' AND ')} AND hidden.order_id IS NULL
     GROUP BY
       DATE(o.created_at),
       COALESCE(oi.source_product_id, oi.product_id),
@@ -63,7 +75,56 @@ async function getProductHistory({ dateFrom, dateTo, productName } = {}) {
   }));
 }
 
+async function hideRestaurantOrder({ orderId, userId } = {}) {
+  const id = Number(orderId);
+  if (!Number.isInteger(id) || id <= 0) throw ApiError.badRequest('Commande invalide.');
+  await ensureRestaurantSaleHides();
+  await pool.query(
+    `INSERT IGNORE INTO restaurant_sale_hidden_orders (order_id, deleted_by)
+     SELECT id, ? FROM orders WHERE id = ? AND source_module = 'RESTAURANT' AND statut IN ('PAYEE', 'PAYE')`,
+    [userId || null, id]
+  );
+  const [[hidden]] = await pool.query('SELECT order_id FROM restaurant_sale_hidden_orders WHERE order_id = ?', [id]);
+  if (!hidden) throw ApiError.notFound('Commande Restaurant payée introuvable.');
+  return { order_id: id, hidden: true };
+}
+
+async function hideProductHistoryEntry({ productId, saleDate, userId } = {}) {
+  const id = Number(productId);
+  const date = String(saleDate || '');
+  if (!Number.isInteger(id) || id <= 0 || !/^\d{4}-\d{2}-\d{2}$/.test(date)) {
+    throw ApiError.badRequest('Produit ou date invalide.');
+  }
+  await ensureRestaurantSaleHides();
+  const [result] = await pool.query(
+    `INSERT IGNORE INTO restaurant_sale_hidden_orders (order_id, deleted_by)
+     SELECT DISTINCT o.id, ?
+       FROM orders o JOIN order_items oi ON oi.order_id = o.id
+      WHERE o.source_module = 'RESTAURANT' AND o.statut IN ('PAYEE', 'PAYE')
+        AND DATE(o.created_at) = ? AND COALESCE(oi.source_product_id, oi.product_id) = ?`,
+    [userId || null, date, id]
+  );
+  if (!result.affectedRows) {
+    const [[existing]] = await pool.query(
+      `SELECT h.order_id FROM restaurant_sale_hidden_orders h
+       JOIN orders o ON o.id = h.order_id JOIN order_items oi ON oi.order_id = o.id
+       WHERE o.source_module = 'RESTAURANT' AND DATE(o.created_at) = ?
+         AND COALESCE(oi.source_product_id, oi.product_id) = ? LIMIT 1`,
+      [date, id]
+    );
+    if (!existing) throw ApiError.notFound('Aucune vente correspondante.');
+  }
+  return { product_id: id, date_vente: date, hidden: true };
+}
+
+async function getHiddenRestaurantOrderIds() {
+  await ensureRestaurantSaleHides();
+  const [rows] = await pool.query('SELECT order_id FROM restaurant_sale_hidden_orders');
+  return rows.map((row) => Number(row.order_id));
+}
+
 async function getMonthlyProductSales(year) {
+  await ensureRestaurantSaleHides();
   const startDate = `${year}-01-01 00:00:00`;
   const endDate = `${year + 1}-01-01 00:00:00`;
   const [rows] = await pool.query(
@@ -76,11 +137,13 @@ async function getMonthlyProductSales(year) {
        SUM(oi.quantite) AS quantite_totale
      FROM order_items oi
      INNER JOIN orders o ON o.id = oi.order_id
+     LEFT JOIN restaurant_sale_hidden_orders hidden ON hidden.order_id = o.id
      LEFT JOIN products p ON p.id = oi.product_id
      LEFT JOIN categories c ON c.id = p.category_id
      LEFT JOIN bar_products bp ON bp.id = oi.source_product_id AND oi.source_module = 'BAR'
      WHERE o.source_module = 'RESTAURANT'
        AND o.statut IN ('PAYEE', 'PAYE')
+       AND hidden.order_id IS NULL
        AND o.created_at >= ? AND o.created_at < ?
      GROUP BY
        COALESCE(oi.source_module, 'RESTAURANT'),
@@ -102,4 +165,4 @@ async function getMonthlyProductSales(year) {
   }));
 }
 
-module.exports = { getProductHistory, getMonthlyProductSales };
+module.exports = { ensureRestaurantSaleHides, getProductHistory, getMonthlyProductSales, hideRestaurantOrder, hideProductHistoryEntry, getHiddenRestaurantOrderIds };

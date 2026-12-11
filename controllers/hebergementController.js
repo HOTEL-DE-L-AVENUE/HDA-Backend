@@ -6,6 +6,7 @@ const whatsappModel = require('../models/hotelReportWhatsapp.model');
 const dispatcher = require('../services/hotelReportDispatcher');
 const transport = require('../utils/whatsappTransport');
 const { getHotelProductHistory } = require('../models/hotelProductHistory.model');
+const { ensureHotelHiddenSales, hideHotelSale, getHiddenHotelSales } = require('../models/hotelSalesHistory.model');
 const stock = require('../models/stockModel');
 const { withTransaction, pool } = require('../config/db');
 const { createCrudController } = require('./controllerFactory');
@@ -774,6 +775,7 @@ async function getLowStockMinibarHandler(req, res) {
 
 // Hotel history with user filtering
 async function getHotelHistoryHandler(req, res) {
+  await ensureHotelHiddenSales();
   const { user_id, start_date, end_date, statut, limit = 50, offset = 0 } = req.query;
 
   const options = {
@@ -787,6 +789,21 @@ async function getHotelHistoryHandler(req, res) {
 
   const reservations = await heb.findReservationsWithUserDetails(options);
   return ok(res, reservations);
+}
+
+async function hideHotelSaleHandler(req, res) {
+  if (!['admin', 'manager'].includes(String(req.user?.role || '').toLowerCase())) {
+    throw ApiError.forbidden('Seuls l’administrateur et le manager peuvent supprimer une vente Hôtel.');
+  }
+  return ok(res, await hideHotelSale({
+    type: req.params.type,
+    id: req.params.id,
+    userId: req.user?.id_admin || req.user?.id || null,
+  }));
+}
+
+async function getHiddenHotelSalesHandler(req, res) {
+  return ok(res, await getHiddenHotelSales());
 }
 
 // Get users for hotel history filtering
@@ -975,6 +992,7 @@ async function deleteHotelDailyReportHandler(req, res) {
 
 async function getHotelProductHistoryHandler(req, res) {
   const { dateFrom, dateTo, productName, locationId } = req.query;
+  await ensureHotelHiddenSales();
   const history = await getHotelProductHistory({ dateFrom, dateTo, productName, locationId });
   return ok(res, history);
 }
@@ -1069,7 +1087,7 @@ module.exports = {
   getHotelProductHistoryHandler,
   transferStockToMinibarHandler, handleMinibarConsumptionHandler, getMinibarWithAlertsHandler, restockMinibarHandler, getLowStockMinibarHandler,
   getHebergementStockHandler, addHebergementStockHandler, updateHebergementStockHandler, deleteHebergementStockHandler,
-  getHotelHistoryHandler, getUsersHandler,
+  getHotelHistoryHandler, getUsersHandler, hideHotelSaleHandler, getHiddenHotelSalesHandler,
   getHotelDailyReportHandler, listHotelDailyReportsHandler, saveHotelDailyReportHandler, deleteHotelDailyReportHandler,
   hotelReportWhatsappStatusHandler, hotelReportWhatsappHistoryHandler, addHotelReportWhatsappRecipientHandler,
   updateHotelReportWhatsappRecipientHandler, deleteHotelReportWhatsappRecipientHandler, sendHotelReportWhatsappHandler,

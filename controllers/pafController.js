@@ -56,6 +56,12 @@ async function clearHistoryHandler(req, res) {
   return ok(res, await paf.clearHistory());
 }
 
+async function deleteClosureHandler(req, res) {
+  const deleted = await paf.deleteClosure(req.params.id);
+  if (!deleted) throw ApiError.notFound('Clôture PAF introuvable');
+  return noContent(res);
+}
+
 async function closureHandler(req, res) {
   const closure = await paf.getClosure(req.params.id);
   if (!closure) throw ApiError.notFound('Clôture PAF introuvable');
@@ -73,6 +79,7 @@ module.exports = {
   deleteHandler,
   closuresHandler,
   clearHistoryHandler,
+  deleteClosureHandler,
   closureHandler,
   closeHandler,
 };

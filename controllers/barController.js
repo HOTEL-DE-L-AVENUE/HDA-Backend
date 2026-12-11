@@ -8,6 +8,8 @@ const { getBarReport, saveBarReport } = require('../models/barReport.model');
 const {
   listBarOrders,
   listBarHistory,
+  listBarHistoryExclusions,
+  hideBarHistoryEntry,
   createBarOrder,
   getActiveBarOrderByTable,
   appendItemsToActiveBarOrder,
@@ -21,7 +23,7 @@ const {
   recordBarOrderPayments,
   correctBarOrderPayment,
 } = require('../models/barOrderPayment.model');
-const { getProductHistory, getMonthlyProductSales } = require('../models/barProductHistory.model');
+const { getProductHistory, getMonthlyProductSales, hideProductHistoryEntry, ensureProductHistoryExclusions } = require('../models/barProductHistory.model');
 const barEquipmentModel = require('../models/barEquipment.model');
 const { createCrudController } = require('./controllerFactory');
 const ApiError = require('../utils/ApiError');
@@ -203,6 +205,7 @@ async function latestTransactionsByProductHandler(req, res) {
 
 async function listTransactionsHandler(req, res) {
   const { pool } = require('../config/db');
+  await ensureProductHistoryExclusions();
   const [rows] = await pool.query(
     `SELECT t.*, bp.nom, bp.prix, bp.categorie,
             bo.client_name, bo.moyen_paiement, bt.numero AS table_numero,
@@ -213,6 +216,11 @@ async function listTransactionsHandler(req, res) {
      LEFT JOIN bar_tables bt ON bt.id = bo.table_id
      LEFT JOIN users u ON u.id_admin = bo.created_by
      WHERE t.statut = 'PAYEE'
+       AND NOT EXISTS (
+         SELECT 1 FROM bar_history_exclusions hidden
+          WHERE hidden.entry_type = 'cash_order'
+            AND hidden.entry_key = CAST(t.order_id AS CHAR)
+       )
      ORDER BY t.created_at DESC LIMIT 50`
   );
   return ok(res, rows);
@@ -225,6 +233,18 @@ async function listBarOrdersHandler(req, res) {
 
 async function listBarHistoryHandler(req, res) {
   return ok(res, await listBarHistory());
+}
+
+async function listBarHistoryExclusionsHandler(req, res) {
+  return ok(res, await listBarHistoryExclusions());
+}
+
+async function hideBarHistoryEntryHandler(req, res) {
+  return ok(res, await hideBarHistoryEntry({
+    entryType: req.body?.entry_type,
+    entryKey: req.body?.entry_key,
+    userId: req.user?.id_admin || req.user?.id || null,
+  }));
 }
 
 async function getBarReportHandler(req, res) {
@@ -247,6 +267,14 @@ async function getProductHistoryHandler(req, res) {
   const { dateFrom, dateTo, productName } = req.query;
   const history = await getProductHistory({ dateFrom, dateTo, productName });
   return ok(res, history);
+}
+
+async function deleteProductHistoryEntryHandler(req, res) {
+  return ok(res, await hideProductHistoryEntry({
+    productId: req.body?.product_id,
+    saleDate: req.body?.date_vente,
+    userId: req.user?.id_admin || req.user?.id || null,
+  }));
 }
 
 async function getMonthlySalesReportHandler(req, res) {
@@ -473,8 +501,8 @@ module.exports = {
   currentSessionHandler, getBarStockHandler,
   addBarStockHandler, updateBarStockHandler, deleteBarStockHandler,
   addTransactionHandler, latestTransactionsByProductHandler, listTransactionsHandler,
-  listBarOrdersHandler, listBarHistoryHandler, getBarReportHandler, saveBarReportHandler,
-  getProductHistoryHandler, getMonthlySalesReportHandler,
+  listBarOrdersHandler, listBarHistoryHandler, listBarHistoryExclusionsHandler, hideBarHistoryEntryHandler, getBarReportHandler, saveBarReportHandler,
+  getProductHistoryHandler, deleteProductHistoryEntryHandler, getMonthlySalesReportHandler,
   createBarOrderHandler, activeOrderByTableHandler, appendActiveTableItemsHandler, updateBarOrderHandler, deleteBarOrderHandler, updateBarOrderStatusHandler,
   getBarOrderPaymentsHandler, recordBarOrderPaymentsHandler, correctBarOrderPaymentHandler, closeAllBarOrdersHandler,
   normalizeBarOrderRequest,

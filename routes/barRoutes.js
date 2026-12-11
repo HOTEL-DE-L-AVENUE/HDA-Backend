@@ -108,12 +108,15 @@ router.use('/sessions', managementRoles, createCrudRouter(ctrl.sessionsCrud));
 
 // Commandes bar
 router.get('/sales-report/:year', cashierRoles, ctrl.getMonthlySalesReportHandler);
-router.get('/history', adminOnly, ctrl.listBarHistoryHandler);
+router.get('/history', managementRoles, ctrl.listBarHistoryHandler);
+router.get('/history/exclusions', managementRoles, ctrl.listBarHistoryExclusionsHandler);
+router.delete('/history/exclusions', managementRoles, ctrl.hideBarHistoryEntryHandler);
 router.get('/reports/:date', cashierRoles, ctrl.getBarReportHandler);
 router.post('/reports', cashierRoles, ctrl.saveBarReportHandler);
 
-// Historique produits (admin uniquement)
-router.get('/product-history', adminOnly, ctrl.getProductHistoryHandler);
+// Historique produits (admin et manager)
+router.get('/product-history', managementRoles, ctrl.getProductHistoryHandler);
+router.delete('/product-history', managementRoles, ctrl.deleteProductHistoryEntryHandler);
 
 router.get('/orders', ctrl.listBarOrdersHandler);
 router.get('/orders/active-by-table/:tableId', ctrl.activeOrderByTableHandler);

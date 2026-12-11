@@ -190,6 +190,16 @@ async function clearHistory() {
   });
 }
 
+async function deleteClosure(id) {
+  return withTransaction(async (connection) => {
+    const [[closure]] = await connection.query('SELECT id FROM paf_clotures WHERE id = ? FOR UPDATE', [id]);
+    if (!closure) return false;
+    await connection.query('DELETE FROM paf_operations WHERE cloture_id = ?', [id]);
+    await connection.query('DELETE FROM paf_clotures WHERE id = ?', [id]);
+    return true;
+  });
+}
+
 async function getClosure(id) {
   const [[closure]] = await pool.query('SELECT * FROM paf_clotures WHERE id = ?', [id]);
   if (!closure) return null;
@@ -264,6 +274,7 @@ module.exports = {
   updateOperation,
   deleteOperation,
   listClosures,
+  deleteClosure,
   clearHistory,
   getClosure,
   closeCurrentSession,

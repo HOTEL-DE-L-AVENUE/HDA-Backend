@@ -1,5 +1,6 @@
 // controllers/financeController.js
 const finance = require('../models/financeModel');
+const { ensureHotelHiddenSales } = require('../models/hotelSalesHistory.model');
 const { createCrudController } = require('./controllerFactory');
 const ApiError = require('../utils/ApiError');
 const { ok, created } = require('../utils/apiResponse');
@@ -18,6 +19,17 @@ async function listFinancialTransactionsHandler(req, res) {
 
   const includeClosed = req.query.include_closed === 'true' || req.query.include_closed === '1';
   let finalWhereSql = whereSql;
+  if (String(req.query.module || '').toUpperCase() === 'HOTEL') {
+    await ensureHotelHiddenSales();
+    const hiddenHotelSales = `NOT EXISTS (
+      SELECT 1 FROM hotel_hidden_sales hs
+       WHERE hs.entity_id = reference_id
+         AND ((hs.entity_type = 'RESERVATION' AND ref_flux_global LIKE 'HOTEL-RESERVATION-%')
+           OR (hs.entity_type = 'MINIBAR' AND ref_flux_global LIKE 'HOTEL-MINIBAR-%'))
+    ) AND NOT (UPPER(COALESCE(type_flux, '')) LIKE 'SORTIE%'
+               AND COALESCE(ref_flux_global, '') LIKE 'HOTEL-STOCK-ENTREE-%')`;
+    finalWhereSql = finalWhereSql ? `${finalWhereSql} AND ${hiddenHotelSales}` : `WHERE ${hiddenHotelSales}`;
+  }
   if (!includeClosed) {
     if (finalWhereSql) {
       finalWhereSql += ' AND (cloturee = 0 OR cloturee IS NULL)';

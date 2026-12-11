@@ -28,7 +28,7 @@ router.use(requireAuth, (req, res, next) => {
   }
   if (role === 'caisse' || role === 'caissier') {
     if (!hasRestaurant) return next(ApiError.forbidden('Le module Restaurant n’est pas attribué à cet utilisateur'));
-    if (method === 'GET' && ['/orders', '/orders/history-total', '/stats', '/menu', '/products', '/categories', '/tables'].includes(path)) return next();
+    if (method === 'GET' && ['/orders', '/orders/history-total', '/history/exclusions', '/stats', '/menu', '/products', '/categories', '/tables'].includes(path)) return next();
     if (method === 'GET' && /^\/reports\/\d{4}-\d{2}-\d{2}$/.test(path)) return next();
     if (method === 'GET' && /^\/sales-report\/\d{4}$/.test(path)) return next();
     if (method === 'POST' && path === '/orders') return next();
@@ -59,6 +59,9 @@ router.get('/sales-report/:year', requireAuth, requireRole('admin', 'manager', '
 router.get('/reports/:date', requireAuth, ctrl.getRestaurantReportHandler);
 router.post('/reports', requireAuth, requireRole('admin', 'manager', 'caisse', 'caissier'), ctrl.saveRestaurantReportHandler);
 router.get('/product-history', requireAuth, requireRole('admin'), ctrl.getProductHistoryHandler);
+router.delete('/product-history', requireAuth, requireRole('admin', 'manager'), ctrl.hideProductHistoryEntryHandler);
+router.get('/history/exclusions', requireAuth, ctrl.getHiddenRestaurantOrderIdsHandler);
+router.delete('/history/orders/:orderId', requireAuth, requireRole('admin', 'manager'), ctrl.hideRestaurantOrderHandler);
 // Stock restaurant - same data as stock module, with labels needed for the interface.
 router.get('/stock', ctrl.restaurantStockHandler);
 router.get('/stock/movements', ctrl.restaurantStockMovementsHandler);
