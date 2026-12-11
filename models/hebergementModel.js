@@ -23,8 +23,8 @@ Rooms.findAll = async function (options) {
 
 const Equipments = createCrudModel({
   table: 'equipments', pk: 'id',
-  fields: ['code', 'nom', 'categorie', 'description', 'zone', 'quantite', 'is_consumable'],
-  sortable: ['id', 'nom', 'categorie', 'zone'],
+  fields: ['code', 'nom', 'categorie', 'description', 'zone', 'quantite', 'prix_achat', 'is_consumable'],
+  sortable: ['id', 'nom', 'categorie', 'zone', 'prix_achat'],
 });
 
 const RoomEquipments = createCrudModel({

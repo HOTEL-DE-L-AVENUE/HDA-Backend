@@ -2,7 +2,7 @@
 const express = require('express');
 const ctrl = require('../controllers/hebergementController');
 const { createCrudRouter } = require('./routeFactory');
-const { requireAuth } = require('../middlewares/auth');
+const { requireAuth, requireRole } = require('../middlewares/auth');
 
 const router = express.Router();
 router.use(requireAuth);
@@ -40,7 +40,8 @@ router.get('/reservations/:id/payments', ctrl.reservationPaymentsHandler);   // 
 router.get('/reservations/stats', ctrl.reservationStatsHandler);         // GET /api/hebergement/reservations/stats
 router.get('/reservations/history', ctrl.getHotelHistoryHandler);          // GET /api/hebergement/reservations/history?user_id=&start_date=&end_date=&statut=
 router.get('/history/exclusions', ctrl.getHiddenHotelSalesHandler);
-router.delete('/history/:type/:id', ctrl.hideHotelSaleHandler);
+router.delete('/history/:type/:id', requireRole('admin'), ctrl.hideHotelSaleHandler);
+router.delete('/history/stock-movements', requireRole('admin'), ctrl.hideHotelStockHistoryHandler);
 router.get('/reservations/reports/collections', ctrl.reservationCollectionReportHandler);
 router.post('/reservations/reports/collections', ctrl.saveReservationCollectionReportHandler);
 router.get('/users', ctrl.getUsersHandler);                              // GET /api/hebergement/users
@@ -86,7 +87,7 @@ router.delete('/daily-reports/:date', ctrl.deleteHotelDailyReportHandler);      
 router.get('/stock', ctrl.getHebergementStockHandler);                           // GET /api/hebergement/stock
 router.post('/stock', ctrl.addHebergementStockHandler);                          // POST /api/hebergement/stock
 router.put('/stock/:id', ctrl.updateHebergementStockHandler);                    // PUT /api/hebergement/stock/:id
-router.delete('/stock/:id', ctrl.deleteHebergementStockHandler);                 // DELETE /api/hebergement/stock/:id
+router.delete('/stock/:id', requireRole('admin'), ctrl.deleteHebergementStockHandler); // DELETE /api/hebergement/stock/:id
 
 // Hotel product history route
 router.get('/product-history', ctrl.getHotelProductHistoryHandler);               // GET /api/hebergement/product-history?dateFrom=&dateTo=&productName=&locationId=

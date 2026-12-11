@@ -307,11 +307,21 @@ async function financialSummary() {
     if (normaliseModule(row.module) !== 'hotel') add(row.module, 'sorties', row.montant);
   });
 
-  // L'Hôtel valorise ses sorties à partir du stock actuellement disponible.
+  // La sortie Hôtel reprend la valeur affichée dans l'inventaire (quantité × prix unitaire).
+  // Si le prix de vente n'est pas renseigné, on retombe sur le prix d'achat de la fiche équipement.
   const [[hotelStockValue]] = await pool.query(
-    `SELECT COALESCE(SUM(GREATEST(COALESCE(s.quantite, 0), 0) * COALESCE(p.prix_achat, 0)), 0) AS montant
+    `SELECT COALESCE(SUM(
+              GREATEST(COALESCE(s.quantite, 0), 0)
+              * COALESCE(NULLIF(p.prix_vente, 0), NULLIF(p.prix_achat, 0), equipment_prices.prix_achat, 0)
+            ), 0) AS montant
        FROM stocks s
        JOIN products p ON p.id = s.product_id
+       LEFT JOIN (
+         SELECT product_id, MAX(prix_achat) AS prix_achat
+           FROM equipments
+          WHERE product_id IS NOT NULL
+          GROUP BY product_id
+       ) equipment_prices ON equipment_prices.product_id = p.id
       WHERE s.location_id = 5`
   );
   add('hotel', 'sorties', hotelStockValue?.montant);
