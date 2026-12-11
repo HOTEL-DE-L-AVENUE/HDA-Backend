@@ -24,6 +24,9 @@ router.post('/equipments', ctrl.createEquipmentHandler);                  // POS
 router.put('/equipments/:id', ctrl.updateEquipmentHandler);              // PUT /api/hebergement/equipments/:id (custom handler for stock integration)
 router.use('/equipments', createCrudRouter(ctrl.equipmentsCrud));
 router.put('/room-equipments/:id/status', ctrl.updateRoomEquipmentStatusHandler); // PUT /api/hebergement/room-equipments/:id/status
+router.get('/room-equipment-assignment-history', ctrl.equipmentAssignmentHistoryHandler);
+router.delete('/room-equipment-assignment-history/:id', requireRole('admin', 'manager'), ctrl.deleteEquipmentAssignmentHistoryHandler);
+router.delete('/room-equipments/:id', requireRole('admin', 'manager'), ctrl.roomEquipmentsCrud.remove);
 router.use('/room-equipments', createCrudRouter(ctrl.roomEquipmentsCrud));
 router.get('/room-maintenance/stats', ctrl.maintenanceStatsHandler);            // GET /api/hebergement/room-maintenance/stats
 router.put('/room-maintenance/:id/status', ctrl.updateMaintenanceStatusHandler); // PUT /api/hebergement/room-maintenance/:id/status
