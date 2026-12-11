@@ -31,6 +31,7 @@ router.post('/central-depots/receipts', managementRoles, ctrl.receiveCentralStoc
 router.get('/transfers', ctrl.listStockTransferRequestsHandler);
 router.post('/transfers', ctrl.createStockTransferHandler);
 router.put('/transfers/:id/review', managementRoles, ctrl.reviewStockTransferRequestHandler);
+router.delete('/transfers/:id', requireRole('admin'), ctrl.deleteStockTransferRequestHandler);
 router.get('/history', managementRoles, ctrl.listHistoryHandler);                // GET /api/stock/history
 router.get('/alerts/low-stock', ctrl.lowStockHandler);           // GET /api/stock/alerts/low-stock?threshold=
 router.get('/products/:id/stock', ctrl.stockByProductHandler);    // GET /api/stock/products/:id/stock

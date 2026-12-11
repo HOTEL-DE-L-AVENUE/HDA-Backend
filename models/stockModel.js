@@ -1733,14 +1733,20 @@ async function receiveCentralStock(payload = {}, userId = null) {
   });
 }
 
-async function listStockTransferRequests({ limit = 100 } = {}) {
-  const safeLimit = Math.min(500, Math.max(1, Number.parseInt(limit, 10) || 100));
+async function listStockTransferRequests({ limit } = {}) {
+  const hasLimit = limit !== undefined && limit !== null && limit !== '';
+  const parsedLimit = Number.parseInt(limit, 10);
+  const safeLimit = hasLimit ? Math.min(500, Math.max(1, Number.isFinite(parsedLimit) ? parsedLimit : 100)) : null;
   const [rows] = await pool.query(
-    `SELECT r.*, CASE r.item_type WHEN 'BAR_PRODUCT' THEN bp.nom WHEN 'INGREDIENT' THEN ri.nom ELSE p.nom END AS article_nom,
+    `SELECT CAST(r.id AS SIGNED) AS id, r.item_type, r.item_id, r.source_location_id, r.destination_location_id,
+            r.quantite, r.motif, r.commentaire, r.statut, r.requested_by, r.reviewed_by,
+            r.reviewed_at, r.review_comment, r.created_at,
+            CASE r.item_type WHEN 'BAR_PRODUCT' THEN bp.nom WHEN 'INGREDIENT' THEN ri.nom ELSE p.nom END AS article_nom,
             CASE r.item_type WHEN 'BAR_PRODUCT' THEN COALESCE(bs.unite, 'unités') WHEN 'INGREDIENT' THEN ri.unite ELSE p.unite END AS unite,
             src.nom AS source_nom, dst.nom AS destination_nom,
             TRIM(CONCAT(COALESCE(ru.prenom,''), ' ', COALESCE(ru.nom,''))) AS demandeur_nom,
-            TRIM(CONCAT(COALESCE(vu.prenom,''), ' ', COALESCE(vu.nom,''))) AS responsable_nom
+            TRIM(CONCAT(COALESCE(vu.prenom,''), ' ', COALESCE(vu.nom,''))) AS responsable_nom,
+            NULL AS user_nom
        FROM stock_transfer_requests r
        LEFT JOIN products p ON r.item_type = 'PRODUCT' AND p.id = r.item_id
        LEFT JOIN bar_products bp ON r.item_type = 'BAR_PRODUCT' AND bp.id = r.item_id
@@ -1750,7 +1756,21 @@ async function listStockTransferRequests({ limit = 100 } = {}) {
        JOIN stock_locations dst ON dst.id = r.destination_location_id
        LEFT JOIN users ru ON ru.id_admin = r.requested_by
        LEFT JOIN users vu ON vu.id_admin = r.reviewed_by
-      ORDER BY (r.statut = 'EN_ATTENTE') DESC, r.created_at DESC LIMIT ?`, [safeLimit]
+      UNION ALL
+     SELECT -CAST(t.id AS SIGNED) AS id, 'PRODUCT' AS item_type, t.product_id AS item_id,
+            t.source_location_id, t.destination_location_id, t.quantite, t.motif,
+            t.commentaire, 'APPROUVE' AS statut, NULL AS requested_by, NULL AS reviewed_by,
+            NULL AS reviewed_at, NULL AS review_comment, t.created_at,
+            p.nom AS article_nom, p.unite, src.nom AS source_nom, dst.nom AS destination_nom,
+            NULL AS demandeur_nom, NULL AS responsable_nom,
+            TRIM(CONCAT(COALESCE(u.prenom, ''), ' ', COALESCE(u.nom, ''))) AS user_nom
+       FROM stock_transfers t
+       JOIN products p ON p.id = t.product_id
+       JOIN stock_locations src ON src.id = t.source_location_id
+       JOIN stock_locations dst ON dst.id = t.destination_location_id
+       LEFT JOIN users u ON u.id_admin = t.user_id
+      ORDER BY created_at DESC${safeLimit === null ? '' : ' LIMIT ?'}`,
+    safeLimit === null ? [] : [safeLimit]
   );
   return rows;
 }
@@ -1885,6 +1905,22 @@ async function reviewStockTransferRequest(requestId, approve, reviewerId, commen
     await conn.query(`UPDATE stock_transfer_requests SET statut = ?, reviewed_by = ?, reviewed_at = NOW(), review_comment = ? WHERE id = ?`,
       [status, reviewerId, comment ? String(comment).trim().slice(0, 500) : null, requestId]);
     return { id: Number(requestId), statut: status };
+  });
+}
+
+async function deleteStockTransferRequest(requestId) {
+  const id = Number(requestId);
+  if (!Number.isInteger(id) || id === 0) throw ApiError.badRequest('Demande de transfert invalide');
+  return withTransaction(async (conn) => {
+    if (id < 0) {
+      const [result] = await conn.query('DELETE FROM stock_transfers WHERE id = ?', [Math.abs(id)]);
+      if (!result.affectedRows) throw ApiError.notFound('Suivi de transfert introuvable');
+      return { id, deleted: true };
+    }
+    const [[request]] = await conn.query('SELECT id, statut FROM stock_transfer_requests WHERE id = ? FOR UPDATE', [id]);
+    if (!request) throw ApiError.notFound('Demande de transfert introuvable');
+    await conn.query('DELETE FROM stock_transfer_requests WHERE id = ?', [id]);
+    return { id, deleted: true };
   });
 }
 
@@ -2029,7 +2065,7 @@ module.exports = {
   recordMovement, createPurchaseWithItems, lowStock, stockByProduct, stockOverview, stockItemDetails,
   updateStockItem, deleteStockItem, getProductsWithStock, consumePortion, getStockQuantity,
   recordBarMovement, recordIngredientMovement, recordItemMovement,
-  listCentralDepotItems, receiveCentralStock, listStockTransferRequests, createStockTransferRequest, reviewStockTransferRequest,
+  listCentralDepotItems, receiveCentralStock, listStockTransferRequests, createStockTransferRequest, reviewStockTransferRequest, deleteStockTransferRequest,
   updateCentralDepotItem, deleteCentralDepotItem,
   appendBarSaleMovements, removeBarSaleMovements, ensureBarStockMovementsSchema, ensureStockMovementsSchema,
   createInventory, listInventories, createArticle, listStockHistory,

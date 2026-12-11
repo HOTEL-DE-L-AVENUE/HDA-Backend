@@ -379,6 +379,11 @@ async function reviewStockTransferRequestHandler(req, res) {
   return ok(res, await stock.reviewStockTransferRequest(req.params.id, approve, reviewerId, req.body?.commentaire));
 }
 
+async function deleteStockTransferRequestHandler(req, res) {
+  await restaurant.ensureRestaurantSchema();
+  return ok(res, await stock.deleteStockTransferRequest(req.params.id));
+}
+
 async function listHistoryHandler(req, res) {
   const rows = await stock.listStockHistory({
     month: req.query.month || null,
@@ -679,6 +684,7 @@ module.exports = {
   receiveCentralStockHandler,
   listStockTransferRequestsHandler,
   reviewStockTransferRequestHandler,
+  deleteStockTransferRequestHandler,
   listHistoryHandler,
   createArticleHandler,
   stockByProductHandler,
