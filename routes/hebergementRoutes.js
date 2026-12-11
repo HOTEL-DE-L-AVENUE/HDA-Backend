@@ -2,7 +2,7 @@
 const express = require('express');
 const ctrl = require('../controllers/hebergementController');
 const { createCrudRouter } = require('./routeFactory');
-const { requireAuth } = require('../middlewares/auth');
+const { requireAuth, requireRole } = require('../middlewares/auth');
 
 const router = express.Router();
 router.use(requireAuth);
@@ -24,6 +24,9 @@ router.post('/equipments', ctrl.createEquipmentHandler);                  // POS
 router.put('/equipments/:id', ctrl.updateEquipmentHandler);              // PUT /api/hebergement/equipments/:id (custom handler for stock integration)
 router.use('/equipments', createCrudRouter(ctrl.equipmentsCrud));
 router.put('/room-equipments/:id/status', ctrl.updateRoomEquipmentStatusHandler); // PUT /api/hebergement/room-equipments/:id/status
+router.get('/room-equipment-assignment-history', ctrl.equipmentAssignmentHistoryHandler);
+router.delete('/room-equipment-assignment-history/:id', requireRole('admin', 'manager'), ctrl.deleteEquipmentAssignmentHistoryHandler);
+router.delete('/room-equipments/:id', requireRole('admin', 'manager'), ctrl.roomEquipmentsCrud.remove);
 router.use('/room-equipments', createCrudRouter(ctrl.roomEquipmentsCrud));
 router.get('/room-maintenance/stats', ctrl.maintenanceStatsHandler);            // GET /api/hebergement/room-maintenance/stats
 router.put('/room-maintenance/:id/status', ctrl.updateMaintenanceStatusHandler); // PUT /api/hebergement/room-maintenance/:id/status
@@ -39,6 +42,9 @@ router.post('/reservations/:id/payments', ctrl.createReservationPaymentHandler);
 router.get('/reservations/:id/payments', ctrl.reservationPaymentsHandler);   // GET /api/hebergement/reservations/:id/payments
 router.get('/reservations/stats', ctrl.reservationStatsHandler);         // GET /api/hebergement/reservations/stats
 router.get('/reservations/history', ctrl.getHotelHistoryHandler);          // GET /api/hebergement/reservations/history?user_id=&start_date=&end_date=&statut=
+router.get('/history/exclusions', ctrl.getHiddenHotelSalesHandler);
+router.delete('/history/:type/:id', requireRole('admin'), ctrl.hideHotelSaleHandler);
+router.delete('/history/stock-movements', requireRole('admin'), ctrl.hideHotelStockHistoryHandler);
 router.get('/reservations/reports/collections', ctrl.reservationCollectionReportHandler);
 router.post('/reservations/reports/collections', ctrl.saveReservationCollectionReportHandler);
 router.get('/users', ctrl.getUsersHandler);                              // GET /api/hebergement/users
@@ -84,7 +90,7 @@ router.delete('/daily-reports/:date', ctrl.deleteHotelDailyReportHandler);      
 router.get('/stock', ctrl.getHebergementStockHandler);                           // GET /api/hebergement/stock
 router.post('/stock', ctrl.addHebergementStockHandler);                          // POST /api/hebergement/stock
 router.put('/stock/:id', ctrl.updateHebergementStockHandler);                    // PUT /api/hebergement/stock/:id
-router.delete('/stock/:id', ctrl.deleteHebergementStockHandler);                 // DELETE /api/hebergement/stock/:id
+router.delete('/stock/:id', requireRole('admin'), ctrl.deleteHebergementStockHandler); // DELETE /api/hebergement/stock/:id
 
 // Hotel product history route
 router.get('/product-history', ctrl.getHotelProductHistoryHandler);               // GET /api/hebergement/product-history?dateFrom=&dateTo=&productName=&locationId=

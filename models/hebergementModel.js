@@ -4,6 +4,7 @@ const { createCrudModel } = require('./crudFactory');
 const stockModel = require('./stockModel');
 const crypto = require('crypto');
 const { validateHotelPayment, getHotelPaymentStatus, roundMoney, isIdempotentReplay } = require('../utils/hotelPaymentRules');
+const { ensureHotelHiddenSales } = require('./hotelSalesHistory.model');
 
 const RoomTypes = createCrudModel({
   table: 'room_types', pk: 'id', fields: ['nom', 'description', 'prix_base'], sortable: ['id', 'nom', 'prix_base'],
@@ -22,8 +23,8 @@ Rooms.findAll = async function (options) {
 
 const Equipments = createCrudModel({
   table: 'equipments', pk: 'id',
-  fields: ['code', 'nom', 'categorie', 'description', 'zone', 'quantite', 'is_consumable'],
-  sortable: ['id', 'nom', 'categorie', 'zone'],
+  fields: ['code', 'nom', 'categorie', 'description', 'zone', 'quantite', 'prix_achat', 'is_consumable'],
+  sortable: ['id', 'nom', 'categorie', 'zone', 'prix_achat'],
 });
 
 const RoomEquipments = createCrudModel({
@@ -124,12 +125,16 @@ async function findReservationWithDetails(id) {
 }
 
 Reservations.findAll = async function (options) {
+  await ensureHotelHiddenSales();
   const rows = await reservationsFindAll.call(this, options);
-  return Promise.all(rows.map((row) => findReservationWithDetails(row.id)));
+  const [hidden] = await pool.query("SELECT entity_id FROM hotel_hidden_sales WHERE entity_type = 'RESERVATION'");
+  const hiddenIds = new Set(hidden.map((row) => Number(row.entity_id)));
+  return Promise.all(rows.filter((row) => !hiddenIds.has(Number(row.id))).map((row) => findReservationWithDetails(row.id)));
 };
 
 // New function to get reservations with user info for history filtering
 async function findReservationsWithUserDetails(options = {}) {
+  await ensureHotelHiddenSales();
   // Check if tracking columns exist
   const [trackingColumns] = await pool.query(
     "SELECT COLUMN_NAME FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'reservations' AND COLUMN_NAME IN ('created_by', 'modified_by', 'created_at')"
@@ -144,6 +149,7 @@ async function findReservationsWithUserDetails(options = {}) {
              creator.nom AS created_by_nom, creator.prenom AS created_by_prenom,
              modifier.nom AS modified_by_nom, modifier.prenom AS modified_by_prenom
       FROM reservations r
+      LEFT JOIN hotel_hidden_sales hidden ON hidden.entity_type = 'RESERVATION' AND hidden.entity_id = r.id
       LEFT JOIN clients c ON c.id = r.client_id
       LEFT JOIN rooms room ON room.id = r.room_id
       LEFT JOIN users creator ON creator.id_admin = r.created_by
@@ -153,12 +159,13 @@ async function findReservationsWithUserDetails(options = {}) {
     query = `
       SELECT r.*, c.nom AS client_nom, c.prenom AS client_prenom, room.numero AS room_numero
       FROM reservations r
+      LEFT JOIN hotel_hidden_sales hidden ON hidden.entity_type = 'RESERVATION' AND hidden.entity_id = r.id
       LEFT JOIN clients c ON c.id = r.client_id
       LEFT JOIN rooms room ON room.id = r.room_id
     `;
   }
   
-  const conditions = [];
+  const conditions = ['hidden.entity_id IS NULL'];
   params = [];
   
   if (hasTracking && options.userId) {

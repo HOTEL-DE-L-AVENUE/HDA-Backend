@@ -353,7 +353,7 @@ async function updateCentralDepotItemHandler(req, res) {
   await stock.ensureBarStockMovementsSchema();
   const userId = req.user?.id_admin || req.user?.id || null;
   return ok(res, await stock.updateCentralDepotItem(
-    req.params.itemType, req.params.itemId, req.body?.depot_location_id, req.body?.quantite, userId
+    req.params.itemType, req.params.itemId, req.body?.depot_location_id, req.body?.quantite, userId, req.body || {}
   ));
 }
 
@@ -377,6 +377,11 @@ async function reviewStockTransferRequestHandler(req, res) {
   const approve = req.body?.decision === 'APPROUVE';
   if (!approve && req.body?.decision !== 'REFUSE') throw ApiError.badRequest('La décision doit être APPROUVE ou REFUSE');
   return ok(res, await stock.reviewStockTransferRequest(req.params.id, approve, reviewerId, req.body?.commentaire));
+}
+
+async function deleteStockTransferRequestHandler(req, res) {
+  await restaurant.ensureRestaurantSchema();
+  return ok(res, await stock.deleteStockTransferRequest(req.params.id));
 }
 
 async function listHistoryHandler(req, res) {
@@ -679,6 +684,7 @@ module.exports = {
   receiveCentralStockHandler,
   listStockTransferRequestsHandler,
   reviewStockTransferRequestHandler,
+  deleteStockTransferRequestHandler,
   listHistoryHandler,
   createArticleHandler,
   stockByProductHandler,

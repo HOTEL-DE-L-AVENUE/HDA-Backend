@@ -8,7 +8,14 @@ const { pool, withTransaction } = require('../config/db');
 const stock = require('../models/stockModel');
 const PDFDocument = require('pdfkit');
 const { getRestaurantReport, saveRestaurantReport } = require('../models/restaurantReport.model');
-const { getProductHistory, getMonthlyProductSales } = require('../models/restaurantProductHistory.model');
+const {
+  ensureRestaurantSaleHides,
+  getProductHistory,
+  getMonthlyProductSales,
+  hideRestaurantOrder,
+  hideProductHistoryEntry,
+  getHiddenRestaurantOrderIds,
+} = require('../models/restaurantProductHistory.model');
 const { nextRestaurantProductCode: formatNextRestaurantProductCode } = require('../utils/restaurantProductCode');
 const {
   getRestaurantHistoryDateRange,
@@ -126,6 +133,25 @@ async function getProductHistoryHandler(req, res) {
   await resto.ensureRestaurantSchema();
   const history = await getProductHistory({ dateFrom, dateTo, productName });
   return ok(res, history);
+}
+
+async function hideProductHistoryEntryHandler(req, res) {
+  return ok(res, await hideProductHistoryEntry({
+    productId: req.body?.product_id,
+    saleDate: req.body?.date_vente,
+    userId: req.user?.id_admin || req.user?.id || null,
+  }));
+}
+
+async function hideRestaurantOrderHandler(req, res) {
+  return ok(res, await hideRestaurantOrder({
+    orderId: req.params.orderId,
+    userId: req.user?.id_admin || req.user?.id || null,
+  }));
+}
+
+async function getHiddenRestaurantOrderIdsHandler(req, res) {
+  return ok(res, await getHiddenRestaurantOrderIds());
 }
 
 async function getMonthlySalesReportHandler(req, res) {
@@ -1301,8 +1327,12 @@ async function removeOrderHandler(req, res) {
 
 async function historyTotalHandler(req, res) {
   await resto.ensureRestaurantSchema();
+  await ensureRestaurantSaleHides();
   const { dateFrom, dateTo } = getRestaurantHistoryDateRange(req.query);
-  const conditions = ["o.source_module = 'RESTAURANT'"];
+  const conditions = [
+    "o.source_module = 'RESTAURANT'",
+    'NOT EXISTS (SELECT 1 FROM restaurant_sale_hidden_orders hidden WHERE hidden.order_id = o.id)',
+  ];
   const params = [];
   if (dateFrom) {
     conditions.push('COALESCE(p.date_paiement, o.created_at) >= ?');
@@ -1658,7 +1688,7 @@ const restaurantPurchaseDetailHandler = getRestaurantPurchaseByIdHandler;
 
 module.exports = {
   getRestaurantReportHandler, saveRestaurantReportHandler,
-  getProductHistoryHandler, getMonthlySalesReportHandler,
+  getProductHistoryHandler, hideProductHistoryEntryHandler, hideRestaurantOrderHandler, getHiddenRestaurantOrderIdsHandler, getMonthlySalesReportHandler,
   tablesCrud, ordersCrud, orderItemsCrud, cashiersCrud, sessionsCrud, productsCrud,
   createOrderHandler, updateOrderHandler, orderDetailHandler, orderByIdHandler, activeOrderByTableHandler, orderInvoiceHandler, ordersInProgressHandler,
   orderInvoicePdfHandler, closeAllRestaurantOrdersHandler,

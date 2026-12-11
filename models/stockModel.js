@@ -419,13 +419,13 @@ async function stockOverview(month = null) {
             p.id AS product_id, NULL AS ingredient_id, 'PRODUCT' AS item_type, NULL AS location_id,
             p.nom, NULL AS code, p.categorie, p.prix_achat,
             COALESCE(s.quantite, 0) AS quantite, COALESCE(s.seuil_minimum, 0) AS seuil_minimum,
-            s.seuil_maximum, s.stock_initial, COALESCE(s.unite, 'unités') AS unite, s.updated_at
+            s.seuil_maximum, s.stock_initial, COALESCE(s.unite, 'unités') AS unite, s.updated_at, p.prix AS prix_vente, p.description
        FROM bar_products p
        LEFT JOIN bar_stock s ON s.product_id = p.id
      UNION ALL
      SELECT CONCAT('STK-', s.id), CASE WHEN s.location_id = 6 THEN 'STOCK' WHEN s.location_id = 7 THEN 'RESTAURANT' ELSE UPPER(COALESCE(p.source_module, sl.nom)) END, sl.nom,
             p.id, NULL, 'PRODUCT', s.location_id, p.nom, p.code, c.nom, p.prix_achat,
-            s.quantite, s.seuil_minimum, s.seuil_maximum, s.stock_initial, p.unite, NULL
+            s.quantite, s.seuil_minimum, s.seuil_maximum, s.stock_initial, p.unite, NULL, p.prix_vente, p.description
        FROM stocks s
        JOIN products p ON p.id = s.product_id
        JOIN stock_locations sl ON sl.id = s.location_id
@@ -436,7 +436,7 @@ async function stockOverview(month = null) {
      UNION ALL
      SELECT CONCAT('ING-', i.id, '-', s.location_id), 'RESTAURANT', sl.nom,
             NULL, i.id, 'INGREDIENT', s.location_id, i.nom, NULL, 'Ingrédients de cuisine', i.prix_achat,
-            s.quantite, COALESCE(s.seuil_minimum, 0), s.seuil_maximum, s.stock_initial, i.unite, s.updated_at
+            s.quantite, COALESCE(s.seuil_minimum, 0), s.seuil_maximum, s.stock_initial, i.unite, s.updated_at, NULL AS prix_vente, i.description
        FROM restaurant_ingredient_stocks s
        JOIN restaurant_ingredients i ON i.id = s.ingredient_id
        JOIN stock_locations sl ON sl.id = s.location_id
@@ -472,7 +472,7 @@ async function stockItemDetails(cle, month = null) {
               s.location_id, i.nom, NULL AS code, 'Ingrédients de cuisine' AS categorie,
               NULL AS prix_vente, i.prix_achat, NULL AS type_produit,
               s.quantite, COALESCE(s.seuil_minimum, 0) AS seuil_minimum, s.seuil_maximum,
-              s.stock_initial, i.unite, s.updated_at
+              s.stock_initial, i.unite, s.updated_at, NULL AS prix_vente, i.description
          FROM restaurant_ingredient_stocks s
          JOIN restaurant_ingredients i ON i.id = s.ingredient_id
          JOIN stock_locations sl ON sl.id = s.location_id
@@ -500,7 +500,7 @@ async function stockItemDetails(cle, month = null) {
               p.nom, NULL AS code, p.categorie, p.prix AS prix_vente, p.prix_achat,
               IF(p.alcool, 'Avec alcool', 'Sans alcool') AS type_produit,
               COALESCE(s.quantite, 0) AS quantite, COALESCE(s.seuil_minimum, 0) AS seuil_minimum,
-              s.seuil_maximum, s.stock_initial, COALESCE(s.unite, 'unités') AS unite, s.updated_at
+              s.seuil_maximum, s.stock_initial, COALESCE(s.unite, 'unités') AS unite, s.updated_at, p.prix AS prix_vente, p.description
          FROM bar_products p LEFT JOIN bar_stock s ON s.product_id = p.id
         WHERE p.id = ?`,
       [id]
@@ -1567,11 +1567,15 @@ async function listCentralDepotItems() {
   return products;
 }
 
-async function updateCentralDepotItem(itemType, itemId, depotLocationId, quantity, userId = null) {
+async function updateCentralDepotItem(itemType, itemId, depotLocationId, quantity, userId = null, movement = {}) {
   const type = String(itemType || '').toUpperCase();
   const id = Number(itemId);
   const locationId = Number(depotLocationId);
   const nextQuantity = Number(quantity);
+  const movementDate = movement.date_operation || null;
+  const movementMotif = movement.motif ? String(movement.motif).trim().slice(0, 200) : 'Modification du dépôt principal';
+  const movementReference = movement.reference_externe ? String(movement.reference_externe).trim().slice(0, 120) : null;
+  const movementComment = movement.commentaire ? String(movement.commentaire).trim().slice(0, 500) : null;
   const expectedLocation = type === 'BAR_PRODUCT' ? 6 : type === 'INGREDIENT' ? 7 : locationId;
   if (!['PRODUCT', 'BAR_PRODUCT', 'INGREDIENT'].includes(type) || !Number.isInteger(id) || id <= 0
     || ![6, 7].includes(locationId) || locationId !== expectedLocation) {
@@ -1596,7 +1600,8 @@ async function updateCentralDepotItem(itemType, itemId, depotLocationId, quantit
       if (nextQuantity !== current) await recordMovement({
         productId: id, locationId, type: nextQuantity > current ? 'ENTREE' : 'SORTIE',
         quantite: Math.abs(nextQuantity - current), sourceModule: 'STOCK_MANUEL',
-        motif: 'Modification du dépôt principal', userId, allowNegative: false, conn,
+        motif: movementMotif, userId, allowNegative: false, dateOperation: movementDate,
+        referenceExterne: movementReference, commentaire: movementComment, conn,
       });
     } else if (type === 'BAR_PRODUCT') {
       const [[product]] = await conn.query('SELECT id FROM bar_products WHERE id = ? FOR UPDATE', [id]);
@@ -1608,9 +1613,9 @@ async function updateCentralDepotItem(itemType, itemId, depotLocationId, quantit
       if (nextQuantity !== current) {
         await conn.query('UPDATE bar_central_stock SET quantite = ? WHERE product_id = ?', [nextQuantity, id]);
         await conn.query(`INSERT INTO bar_stock_movements
-          (product_id, location_id, type_mouvement, quantite, source_module, created_at, stock_after, motif, user_id)
-          VALUES (?, 6, ?, ?, 'STOCK_MANUEL', NOW(), ?, 'Modification du dépôt principal', ?)`,
-        [id, nextQuantity > current ? 'ENTREE' : 'SORTIE', Math.abs(nextQuantity - current), nextQuantity, userId]);
+          (product_id, location_id, type_mouvement, quantite, source_module, created_at, date_operation, stock_after, motif, user_id, reference_externe, commentaire)
+          VALUES (?, 6, ?, ?, 'STOCK_MANUEL', NOW(), COALESCE(?, CURDATE()), ?, ?, ?, ?, ?)`,
+        [id, nextQuantity > current ? 'ENTREE' : 'SORTIE', Math.abs(nextQuantity - current), movementDate, nextQuantity, movementMotif, userId, movementReference, movementComment]);
       }
     } else {
       const [[ingredient]] = await conn.query('SELECT id FROM restaurant_ingredients WHERE id = ? AND actif = 1 FOR UPDATE', [id]);
@@ -1621,7 +1626,8 @@ async function updateCentralDepotItem(itemType, itemId, depotLocationId, quantit
       if (nextQuantity !== current) await recordIngredientMovement({
         ingredientId: id, locationId: 7, type: nextQuantity > current ? 'ENTREE' : 'SORTIE',
         quantite: Math.abs(nextQuantity - current), sourceModule: 'STOCK_MANUEL',
-        motif: 'Modification du dépôt principal', userId, allowNegative: false, conn,
+        motif: movementMotif, userId, allowNegative: false, dateOperation: movementDate,
+        referenceExterne: movementReference, commentaire: movementComment, conn,
       });
     }
     return { item_type: type, item_id: id, depot_location_id: locationId, quantite: nextQuantity };
@@ -1727,14 +1733,20 @@ async function receiveCentralStock(payload = {}, userId = null) {
   });
 }
 
-async function listStockTransferRequests({ limit = 100 } = {}) {
-  const safeLimit = Math.min(500, Math.max(1, Number.parseInt(limit, 10) || 100));
+async function listStockTransferRequests({ limit } = {}) {
+  const hasLimit = limit !== undefined && limit !== null && limit !== '';
+  const parsedLimit = Number.parseInt(limit, 10);
+  const safeLimit = hasLimit ? Math.min(500, Math.max(1, Number.isFinite(parsedLimit) ? parsedLimit : 100)) : null;
   const [rows] = await pool.query(
-    `SELECT r.*, CASE r.item_type WHEN 'BAR_PRODUCT' THEN bp.nom WHEN 'INGREDIENT' THEN ri.nom ELSE p.nom END AS article_nom,
+    `SELECT CAST(r.id AS SIGNED) AS id, r.item_type, r.item_id, r.source_location_id, r.destination_location_id,
+            r.quantite, r.motif, r.commentaire, r.statut, r.requested_by, r.reviewed_by,
+            r.reviewed_at, r.review_comment, r.created_at,
+            CASE r.item_type WHEN 'BAR_PRODUCT' THEN bp.nom WHEN 'INGREDIENT' THEN ri.nom ELSE p.nom END AS article_nom,
             CASE r.item_type WHEN 'BAR_PRODUCT' THEN COALESCE(bs.unite, 'unités') WHEN 'INGREDIENT' THEN ri.unite ELSE p.unite END AS unite,
             src.nom AS source_nom, dst.nom AS destination_nom,
             TRIM(CONCAT(COALESCE(ru.prenom,''), ' ', COALESCE(ru.nom,''))) AS demandeur_nom,
-            TRIM(CONCAT(COALESCE(vu.prenom,''), ' ', COALESCE(vu.nom,''))) AS responsable_nom
+            TRIM(CONCAT(COALESCE(vu.prenom,''), ' ', COALESCE(vu.nom,''))) AS responsable_nom,
+            NULL AS user_nom
        FROM stock_transfer_requests r
        LEFT JOIN products p ON r.item_type = 'PRODUCT' AND p.id = r.item_id
        LEFT JOIN bar_products bp ON r.item_type = 'BAR_PRODUCT' AND bp.id = r.item_id
@@ -1744,7 +1756,21 @@ async function listStockTransferRequests({ limit = 100 } = {}) {
        JOIN stock_locations dst ON dst.id = r.destination_location_id
        LEFT JOIN users ru ON ru.id_admin = r.requested_by
        LEFT JOIN users vu ON vu.id_admin = r.reviewed_by
-      ORDER BY (r.statut = 'EN_ATTENTE') DESC, r.created_at DESC LIMIT ?`, [safeLimit]
+      UNION ALL
+     SELECT -CAST(t.id AS SIGNED) AS id, 'PRODUCT' AS item_type, t.product_id AS item_id,
+            t.source_location_id, t.destination_location_id, t.quantite, t.motif,
+            t.commentaire, 'APPROUVE' AS statut, NULL AS requested_by, NULL AS reviewed_by,
+            NULL AS reviewed_at, NULL AS review_comment, t.created_at,
+            p.nom AS article_nom, p.unite, src.nom AS source_nom, dst.nom AS destination_nom,
+            NULL AS demandeur_nom, NULL AS responsable_nom,
+            TRIM(CONCAT(COALESCE(u.prenom, ''), ' ', COALESCE(u.nom, ''))) AS user_nom
+       FROM stock_transfers t
+       JOIN products p ON p.id = t.product_id
+       JOIN stock_locations src ON src.id = t.source_location_id
+       JOIN stock_locations dst ON dst.id = t.destination_location_id
+       LEFT JOIN users u ON u.id_admin = t.user_id
+      ORDER BY created_at DESC${safeLimit === null ? '' : ' LIMIT ?'}`,
+    safeLimit === null ? [] : [safeLimit]
   );
   return rows;
 }
@@ -1879,6 +1905,22 @@ async function reviewStockTransferRequest(requestId, approve, reviewerId, commen
     await conn.query(`UPDATE stock_transfer_requests SET statut = ?, reviewed_by = ?, reviewed_at = NOW(), review_comment = ? WHERE id = ?`,
       [status, reviewerId, comment ? String(comment).trim().slice(0, 500) : null, requestId]);
     return { id: Number(requestId), statut: status };
+  });
+}
+
+async function deleteStockTransferRequest(requestId) {
+  const id = Number(requestId);
+  if (!Number.isInteger(id) || id === 0) throw ApiError.badRequest('Demande de transfert invalide');
+  return withTransaction(async (conn) => {
+    if (id < 0) {
+      const [result] = await conn.query('DELETE FROM stock_transfers WHERE id = ?', [Math.abs(id)]);
+      if (!result.affectedRows) throw ApiError.notFound('Suivi de transfert introuvable');
+      return { id, deleted: true };
+    }
+    const [[request]] = await conn.query('SELECT id, statut FROM stock_transfer_requests WHERE id = ? FOR UPDATE', [id]);
+    if (!request) throw ApiError.notFound('Demande de transfert introuvable');
+    await conn.query('DELETE FROM stock_transfer_requests WHERE id = ?', [id]);
+    return { id, deleted: true };
   });
 }
 
@@ -2023,7 +2065,7 @@ module.exports = {
   recordMovement, createPurchaseWithItems, lowStock, stockByProduct, stockOverview, stockItemDetails,
   updateStockItem, deleteStockItem, getProductsWithStock, consumePortion, getStockQuantity,
   recordBarMovement, recordIngredientMovement, recordItemMovement,
-  listCentralDepotItems, receiveCentralStock, listStockTransferRequests, createStockTransferRequest, reviewStockTransferRequest,
+  listCentralDepotItems, receiveCentralStock, listStockTransferRequests, createStockTransferRequest, reviewStockTransferRequest, deleteStockTransferRequest,
   updateCentralDepotItem, deleteCentralDepotItem,
   appendBarSaleMovements, removeBarSaleMovements, ensureBarStockMovementsSchema, ensureStockMovementsSchema,
   createInventory, listInventories, createArticle, listStockHistory,

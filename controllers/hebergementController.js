@@ -5,7 +5,8 @@ const hotelReservationReport = require('../models/hotelReservationReport.model')
 const whatsappModel = require('../models/hotelReportWhatsapp.model');
 const dispatcher = require('../services/hotelReportDispatcher');
 const transport = require('../utils/whatsappTransport');
-const { getHotelProductHistory } = require('../models/hotelProductHistory.model');
+const { getHotelProductHistory, hideHotelStockMovements } = require('../models/hotelProductHistory.model');
+const { ensureHotelHiddenSales, hideHotelSale, getHiddenHotelSales } = require('../models/hotelSalesHistory.model');
 const stock = require('../models/stockModel');
 const { withTransaction, pool } = require('../config/db');
 const { createCrudController } = require('./controllerFactory');
@@ -90,11 +91,16 @@ equipmentsCrud.remove = async function(req, res, next) {
 async function createEquipmentHandler(req, res) {
   const data = { ...req.body };
   const quantity = Number(data.quantite ?? 1);
+  const purchasePrice = Number(data.prix_achat ?? 0);
   if (!String(data.nom || '').trim() || !Number.isInteger(quantity) || quantity <= 0) {
     throw ApiError.badRequest('Le nom et une quantité entière positive sont requis');
   }
+  if (!Number.isFinite(purchasePrice) || purchasePrice < 0) {
+    throw ApiError.badRequest('Le prix doit être positif ou nul');
+  }
   const equipment = await withTransaction(async (conn) => {
-    const equipmentFields = ['code', 'nom', 'categorie', 'description', 'zone', 'quantite', 'is_consumable'];
+    data.prix_achat = purchasePrice;
+    const equipmentFields = ['code', 'nom', 'categorie', 'description', 'zone', 'quantite', 'prix_achat', 'is_consumable'];
     const values = equipmentFields.filter((field) => data[field] !== undefined).map((field) => data[field]);
     const columns = equipmentFields.filter((field) => data[field] !== undefined);
     const [createdEquipment] = await conn.query(
@@ -112,13 +118,14 @@ async function createEquipmentHandler(req, res) {
       productId = matchingProducts[0]?.id;
       if (!productId) {
         const [product] = await conn.query(
-          `INSERT INTO products (nom, code, unite, type_produit, prix_vente, actif, source_module)
-           VALUES (?, ?, 'unités', ?, 0, 1, 'HOTEL')`,
-          [data.nom, equipmentCode, data.is_consumable ? 'CONSOMMABLE' : 'PRODUIT_FINI']
+          `INSERT INTO products (nom, code, unite, type_produit, prix_achat, prix_vente, actif, source_module)
+           VALUES (?, ?, 'unités', ?, ?, 0, 1, 'HOTEL')`,
+          [data.nom, equipmentCode, data.is_consumable ? 'CONSOMMABLE' : 'PRODUIT_FINI', purchasePrice]
         );
         productId = product.insertId;
       }
     }
+    await conn.query('UPDATE products SET prix_achat = ? WHERE id = ?', [purchasePrice, productId]);
     await conn.query('UPDATE equipments SET product_id = ? WHERE id = ?', [productId, equipmentId]);
     await stock.recordMovement({
       productId,
@@ -143,6 +150,9 @@ async function updateEquipmentHandler(req, res) {
   if (data.quantite !== undefined && (!Number.isInteger(Number(data.quantite)) || Number(data.quantite) < 0)) {
     throw ApiError.badRequest('La quantité doit être un nombre entier positif ou nul');
   }
+  if (data.prix_achat !== undefined && (!Number.isFinite(Number(data.prix_achat)) || Number(data.prix_achat) < 0)) {
+    throw ApiError.badRequest('Le prix doit être positif ou nul');
+  }
   const updatedEquipment = await withTransaction(async (conn) => {
     const [rows] = await conn.query('SELECT * FROM equipments WHERE id = ? FOR UPDATE', [id]);
     const existing = rows[0];
@@ -156,13 +166,16 @@ async function updateEquipmentHandler(req, res) {
         throw ApiError.conflict(`Quantité minimale requise : ${assigned.total} déjà assigné(s) à des chambres`);
       }
     }
-    const fields = ['code', 'nom', 'categorie', 'description', 'zone', 'quantite', 'is_consumable'];
+    const fields = ['code', 'nom', 'categorie', 'description', 'zone', 'quantite', 'prix_achat', 'is_consumable'];
     const columns = fields.filter((field) => data[field] !== undefined);
     if (columns.length) {
       await conn.query(
         `UPDATE equipments SET ${columns.map((field) => `\`${field}\` = ?`).join(', ')} WHERE id = ?`,
         [...columns.map((field) => data[field]), id]
       );
+    }
+    if (data.prix_achat !== undefined && existing.product_id) {
+      await conn.query('UPDATE products SET prix_achat = ? WHERE id = ?', [Number(data.prix_achat), existing.product_id]);
     }
     const quantityDiff = data.quantite === undefined ? 0 : Number(data.quantite) - Number(existing.quantite || 0);
     if (quantityDiff !== 0 && existing.product_id) {
@@ -186,6 +199,118 @@ async function updateEquipmentHandler(req, res) {
 }
 
 const roomEquipmentsCrud = createCrudController(heb.RoomEquipments, { filterable: ['room_id', 'statut'] });
+async function recordEquipmentAssignmentHistory(conn, { assignmentId, roomId, equipmentId, zone, action, quantity, status, userId }) {
+  const [[room]] = await conn.query('SELECT numero FROM rooms WHERE id = ? LIMIT 1', [roomId]);
+  const [[equipment]] = await conn.query('SELECT nom FROM equipments WHERE id = ? LIMIT 1', [equipmentId]);
+  await conn.query(
+    `INSERT INTO hotel_equipment_assignment_history
+      (room_equipment_id, room_id, equipment_id, room_number, equipment_name, zone, action, quantite, statut, user_id)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    [assignmentId || null, roomId, equipmentId, String(room?.numero ?? roomId), equipment?.nom || `Équipement #${equipmentId}`, zone || 'CHAMBRE', action, Math.max(1, Math.abs(Number(quantity) || 1)), status || null, userId || null]
+  );
+}
+
+async function equipmentAssignmentHistoryHandler(req, res) {
+  const [rows] = await pool.query(
+    `SELECT id, room_equipment_id, room_id, equipment_id, room_number, equipment_name,
+            zone, action, quantite, statut, user_id, created_at
+       FROM hotel_equipment_assignment_history
+      ORDER BY created_at DESC, id DESC`
+  );
+  return ok(res, rows);
+}
+
+async function deleteEquipmentAssignmentHistoryHandler(req, res) {
+  await withTransaction(async (conn) => {
+    const [historyRows] = await conn.query(
+      'SELECT * FROM hotel_equipment_assignment_history WHERE id = ? FOR UPDATE',
+      [req.params.id]
+    );
+    const history = historyRows[0];
+    if (!history) throw ApiError.notFound('Événement d’affectation introuvable');
+
+    const [equipmentRows] = await conn.query(
+      'SELECT id, product_id FROM equipments WHERE id = ? FOR UPDATE',
+      [history.equipment_id]
+    );
+    const equipment = equipmentRows[0];
+    if (!equipment?.product_id) {
+      throw ApiError.conflict('Impossible d’annuler ce mouvement : l’équipement n’est plus lié au stock hôtel.');
+    }
+
+    const [assignmentRows] = await conn.query(
+      `SELECT * FROM room_equipments
+        WHERE room_id = ? AND equipment_id = ? AND COALESCE(zone, 'CHAMBRE') = ?
+        ORDER BY id LIMIT 1 FOR UPDATE`,
+      [history.room_id, history.equipment_id, history.zone || 'CHAMBRE']
+    );
+    const assignment = assignmentRows[0];
+    const quantity = Math.max(0, Number(history.quantite) || 0);
+    const userId = req.user?.id_admin || req.user?.id;
+
+    if (history.action === 'RETOUR') {
+      if (!assignment) {
+        const [inserted] = await conn.query(
+          `INSERT INTO room_equipments (room_id, equipment_id, quantite, statut, zone)
+           VALUES (?, ?, ?, ?, ?)`,
+          [history.room_id, history.equipment_id, quantity, history.statut || 'BON', history.zone || 'CHAMBRE']
+        );
+        await stock.recordMovement({
+          productId: equipment.product_id,
+          locationId: 5,
+          type: 'SORTIE',
+          quantite: quantity,
+          sourceModule: 'EQUIPEMENT_CHAMBRE',
+          referenceId: inserted.insertId,
+          motif: 'Annulation du retour d’un équipement en chambre',
+          userId,
+          allowNegative: false,
+          conn,
+        });
+      } else {
+        await stock.recordMovement({
+          productId: equipment.product_id,
+          locationId: 5,
+          type: 'SORTIE',
+          quantite: quantity,
+          sourceModule: 'EQUIPEMENT_CHAMBRE',
+          referenceId: assignment.id,
+          motif: 'Annulation du retour d’un équipement en chambre',
+          userId,
+          allowNegative: false,
+          conn,
+        });
+        await conn.query('UPDATE room_equipments SET quantite = quantite + ? WHERE id = ?', [quantity, assignment.id]);
+      }
+    } else if (assignment && quantity > 0) {
+      // Une affectation n'est annulée que pour la quantité encore présente en chambre.
+      // Les retours déjà effectués restent dans le stock et ne sont pas comptés deux fois.
+      const quantityToReturn = Math.min(quantity, Number(assignment.quantite) || 0);
+      if (quantityToReturn > 0) {
+        await stock.recordMovement({
+          productId: equipment.product_id,
+          locationId: 5,
+          type: 'ENTREE',
+          quantite: quantityToReturn,
+          sourceModule: 'EQUIPEMENT_CHAMBRE',
+          referenceId: assignment.id,
+          motif: 'Annulation d’une affectation d’équipement',
+          userId,
+          conn,
+        });
+        if (quantityToReturn >= Number(assignment.quantite)) {
+          await conn.query('DELETE FROM room_equipments WHERE id = ?', [assignment.id]);
+        } else {
+          await conn.query('UPDATE room_equipments SET quantite = quantite - ? WHERE id = ?', [quantityToReturn, assignment.id]);
+        }
+      }
+    }
+
+    await conn.query('DELETE FROM hotel_equipment_assignment_history WHERE id = ?', [history.id]);
+  });
+  return ok(res, { message: 'Mouvement annulé et historique supprimé' });
+}
+
 async function persistRoomEquipment(data, id = null, userId = null) {
   return withTransaction(async (conn) => {
     let existing = null;
@@ -289,6 +414,20 @@ async function persistRoomEquipment(data, id = null, userId = null) {
       });
     }
     const [savedRows] = await conn.query('SELECT * FROM room_equipments WHERE id = ?', [assignmentId]);
+    if (!existing || movementQuantity !== 0) {
+      await recordEquipmentAssignmentHistory(conn, {
+        assignmentId,
+        roomId,
+        equipmentId,
+        zone,
+        action: !existing || Number(existing.equipment_id) !== equipmentId
+          ? 'AFFECTATION'
+          : movementQuantity < 0 ? 'RETOUR' : 'MODIFICATION',
+        quantity: movementQuantity || quantity,
+        status: savedRows[0]?.statut || data.statut || existing?.statut || 'BON',
+        userId,
+      });
+    }
     return savedRows[0];
   });
 }
@@ -317,6 +456,16 @@ roomEquipmentsCrud.remove = async function(req, res) {
         conn,
       });
     }
+    await recordEquipmentAssignmentHistory(conn, {
+      assignmentId: assignment.id,
+      roomId: assignment.room_id,
+      equipmentId: assignment.equipment_id,
+      zone: assignment.zone,
+      action: 'RETOUR',
+      quantity: assignment.quantite,
+      status: assignment.statut,
+      userId: req.user?.id_admin || req.user?.id,
+    });
     await conn.query('DELETE FROM room_equipments WHERE id = ?', [assignment.id]);
     return true;
   });
@@ -774,6 +923,7 @@ async function getLowStockMinibarHandler(req, res) {
 
 // Hotel history with user filtering
 async function getHotelHistoryHandler(req, res) {
+  await ensureHotelHiddenSales();
   const { user_id, start_date, end_date, statut, limit = 50, offset = 0 } = req.query;
 
   const options = {
@@ -787,6 +937,21 @@ async function getHotelHistoryHandler(req, res) {
 
   const reservations = await heb.findReservationsWithUserDetails(options);
   return ok(res, reservations);
+}
+
+async function hideHotelSaleHandler(req, res) {
+  if (String(req.user?.role || '').toLowerCase() !== 'admin') {
+    throw ApiError.forbidden('Seuls l’administrateur et le manager peuvent supprimer une vente Hôtel.');
+  }
+  return ok(res, await hideHotelSale({
+    type: req.params.type,
+    id: req.params.id,
+    userId: req.user?.id_admin || req.user?.id || null,
+  }));
+}
+
+async function getHiddenHotelSalesHandler(req, res) {
+  return ok(res, await getHiddenHotelSales());
 }
 
 // Get users for hotel history filtering
@@ -975,8 +1140,19 @@ async function deleteHotelDailyReportHandler(req, res) {
 
 async function getHotelProductHistoryHandler(req, res) {
   const { dateFrom, dateTo, productName, locationId } = req.query;
+  await ensureHotelHiddenSales();
   const history = await getHotelProductHistory({ dateFrom, dateTo, productName, locationId });
   return ok(res, history);
+}
+
+async function hideHotelStockHistoryHandler(req, res) {
+  if (String(req.user?.role || '').toLowerCase() !== 'admin') {
+    throw ApiError.forbidden('Seul l’administrateur peut supprimer l’historique du stock Hôtel.');
+  }
+  return ok(res, await hideHotelStockMovements({
+    movementIds: req.body?.movementIds,
+    userId: req.user?.id_admin || req.user?.id || null,
+  }));
 }
 
 // --- Envoi WhatsApp du rapport de nuitee ---
@@ -1064,12 +1240,12 @@ module.exports = {
   updateMaintenanceStatusHandler, maintenanceStatsHandler, reservationStatsHandler,
   reservationCollectionReportHandler, saveReservationCollectionReportHandler,
   updateRoomStatusHandler, equipmentByCodeHandler, equipmentCategoriesHandler, createEquipmentHandler, updateEquipmentHandler,
-  equipmentStatsHandler, updateRoomEquipmentStatusHandler,
+  equipmentStatsHandler, updateRoomEquipmentStatusHandler, equipmentAssignmentHistoryHandler, deleteEquipmentAssignmentHistoryHandler,
   roomStatsHandler, updateHousekeepingStatusHandler, housekeepingStatsHandler,
-  getHotelProductHistoryHandler,
+  getHotelProductHistoryHandler, hideHotelStockHistoryHandler,
   transferStockToMinibarHandler, handleMinibarConsumptionHandler, getMinibarWithAlertsHandler, restockMinibarHandler, getLowStockMinibarHandler,
   getHebergementStockHandler, addHebergementStockHandler, updateHebergementStockHandler, deleteHebergementStockHandler,
-  getHotelHistoryHandler, getUsersHandler,
+  getHotelHistoryHandler, getUsersHandler, hideHotelSaleHandler, getHiddenHotelSalesHandler,
   getHotelDailyReportHandler, listHotelDailyReportsHandler, saveHotelDailyReportHandler, deleteHotelDailyReportHandler,
   hotelReportWhatsappStatusHandler, hotelReportWhatsappHistoryHandler, addHotelReportWhatsappRecipientHandler,
   updateHotelReportWhatsappRecipientHandler, deleteHotelReportWhatsappRecipientHandler, sendHotelReportWhatsappHandler,

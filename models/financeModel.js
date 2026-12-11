@@ -1,6 +1,8 @@
 // models/financeModel.js
 const { pool, withTransaction } = require('../config/db');
 const { createCrudModel } = require('./crudFactory');
+const { ensureRestaurantSaleHides } = require('./restaurantProductHistory.model');
+const { ensureHotelHiddenSales } = require('./hotelSalesHistory.model');
 
 const Invoices = createCrudModel({
   table: 'invoices', pk: 'id',
@@ -131,11 +133,12 @@ async function clientFinancialStatement(clientId) {
   return rows;
 }
 
-// Indicateurs opérationnels : les commandes représentent les revenus et la
-// valeur du stock disponible représente les sorties du module. Les achats ne
-// sont volontairement pas additionnés ici, sinon la valeur du stock serait
-// comptée deux fois.
+// Les entrées correspondent aux encaissements de ventes et aux autres recettes
+// du grand livre. Pour l'Hôtel, les sorties représentent la valeur d'achat du
+// stock actuellement disponible ; les autres modules conservent leurs dépenses.
 async function financialSummary() {
+  await ensureRestaurantSaleHides();
+  await ensureHotelHiddenSales();
   const modules = new Map([
     ['hebergement', { module: 'hebergement', entrees: 0, sorties: 0 }],
     ['hotel', { module: 'hotel', entrees: 0, sorties: 0 }],
@@ -150,75 +153,47 @@ async function financialSummary() {
     summary[field] += Number(amount) || 0;
   };
 
-  const [orders] = await pool.query(
-    `SELECT source_module AS module, COALESCE(SUM(montant_total), 0) AS montant
-     FROM orders
-      WHERE UPPER(COALESCE(statut, '')) IN ('PAYEE', 'PAYE')
-        AND UPPER(COALESCE(source_module, '')) <> 'BAR'
-     GROUP BY source_module`
+  // Restaurant : seules les lignes de caisse réellement enregistrées comptent.
+  // Le statut PAYEE d'une ancienne commande ne constitue pas un encaissement.
+  const [restaurantPayments] = await pool.query(
+    `SELECT COALESCE(SUM(p.montant), 0) AS montant
+       FROM payments p
+       JOIN orders o ON o.id = p.order_id
+       LEFT JOIN restaurant_sale_hidden_orders hidden ON hidden.order_id = o.id
+      WHERE UPPER(COALESCE(o.source_module, '')) = 'RESTAURANT'
+        AND hidden.order_id IS NULL`
   );
-  orders.forEach((row) => add(row.module, 'entrees', row.montant));
-
+  add('restaurant', 'entrees', restaurantPayments[0]?.montant);
   // Les flux Hébergement et Hôtel sont enregistrés directement dans le
   // grand livre financier (réservations et consommations minibar).
   const [hotelTransactions] = await pool.query(
-    `SELECT UPPER(module) AS module, type_flux, COALESCE(SUM(montant), 0) AS montant
+    `SELECT UPPER(module) AS module, type_flux, ref_flux_global, COALESCE(SUM(montant), 0) AS montant
      FROM financial_transactions
      WHERE UPPER(module) IN ('HEBERGEMENT', 'HOTEL')
        AND (UPPER(module) NOT IN ('HEBERGEMENT', 'HOTEL') OR UPPER(COALESCE(moyen_paiement, '')) NOT IN ('CREDIT', 'GRATUIT'))
-       AND COALESCE(ref_flux_global, '') NOT LIKE 'HEBERGEMENT-STOCK-ADD-%'
-     GROUP BY UPPER(module), type_flux`
+       AND (
+         COALESCE(ref_flux_global, '') LIKE 'HOTEL-RESERVATION-%'
+         OR COALESCE(ref_flux_global, '') LIKE 'HEBERGEMENT-RESERVATION-%'
+         OR COALESCE(ref_flux_global, '') LIKE 'HOTEL-STOCK-ENTREE-%'
+         OR COALESCE(ref_flux_global, '') LIKE 'HOTEL-MINIBAR-%'
+       )
+       AND NOT EXISTS (
+         SELECT 1 FROM hotel_hidden_sales hidden
+          WHERE (hidden.entity_type = 'RESERVATION'
+                 AND hidden.entity_id = financial_transactions.reference_id
+                 AND COALESCE(financial_transactions.ref_flux_global, '') LIKE 'HOTEL-RESERVATION-%')
+             OR (hidden.entity_type = 'MINIBAR'
+                 AND hidden.entity_id = financial_transactions.reference_id
+                 AND COALESCE(financial_transactions.ref_flux_global, '') LIKE 'HOTEL-MINIBAR-%')
+       )
+     GROUP BY UPPER(module), type_flux, ref_flux_global`
   );
   hotelTransactions.forEach((row) => {
     const module = String(row.module).toLowerCase();
     if (String(row.type_flux || '').toUpperCase().startsWith('ENTREE')) {
       add(module, 'entrees', row.montant);
-    } else if (module !== 'hotel' && String(row.type_flux || '').toUpperCase().startsWith('SORTIE')) {
-      add(module, 'sorties', row.montant);
     }
   });
-
-  // Older minibar consumptions may have been recorded through the legacy CRUD
-  // endpoint, which did not create the matching HOTEL / ENTREE ledger row.
-  // Count only those missing ledger rows to restore the Finance total without
-  // double-counting the transactions created by the current minibar flow.
-  const [unlinkedMinibarConsumptions] = await pool.query(
-    `SELECT COALESCE(SUM(mc.montant), 0) AS montant
-       FROM minibar_consumptions mc
-      WHERE NOT EXISTS (
-        SELECT 1
-          FROM financial_transactions ft
-         WHERE UPPER(ft.module) = 'HOTEL'
-           AND (
-             ft.ref_flux_global = CONCAT('HOTEL-MINIBAR-', mc.id)
-             OR (
-               ft.reference_id = mc.id
-               AND ft.description LIKE 'Consommation minibar #%'
-             )
-           )
-      )`
-  );
-  add('hotel', 'entrees', unlinkedMinibarConsumptions[0]?.montant);
-
-  // Same recovery for reservations already marked completed before the
-  // reservation-to-finance synchronization existed.
-  const [unlinkedHotelReservations] = await pool.query(
-    `SELECT COALESCE(SUM(r.montant_total), 0) AS montant
-       FROM reservations r
-      WHERE UPPER(COALESCE(r.statut, '')) = 'TERMINEE'
-        AND NOT EXISTS (
-          SELECT 1 FROM reservation_payments rp WHERE rp.reservation_id = r.id
-        )
-        AND NOT EXISTS (
-          SELECT 1
-            FROM financial_transactions ft
-           WHERE ft.ref_flux_global IN (
-             CONCAT('HOTEL-RESERVATION-', r.id),
-             CONCAT('HEBERGEMENT-RESERVATION-', r.id)
-           )
-        )`
-  );
-  add('hotel', 'entrees', unlinkedHotelReservations[0]?.montant);
 
   // Les opérations Casino sont synchronisées directement dans le grand livre
   // financier avec des types ENTREE_CAISSE_CASINO ou SORTIE_CAISSE_CASINO.
@@ -236,64 +211,120 @@ async function financialSummary() {
     }
   });
 
-  // Le bar possède sa propre table de commandes dans certaines installations.
-  const [[barOrdersTable]] = await pool.query("SHOW TABLES LIKE 'bar_orders'");
-  const [[barStockTable]] = await pool.query("SHOW TABLES LIKE 'bar_stock'");
-  if (barOrdersTable) {
-    const [barOrders] = await pool.query(
-      `SELECT COALESCE(SUM(montant_total), 0) AS montant
-        FROM bar_orders bo
-        WHERE UPPER(COALESCE(bo.statut, '')) = 'ENCAISSEE'
-          AND NOT EXISTS (
-            SELECT 1 FROM financial_transactions ft
-            WHERE ft.module = 'BAR'
-              AND ft.ref_flux_global = CONCAT('BAR-ORDER-', bo.id)
-          )`
-    );
-    add('bar', 'entrees', barOrders[0]?.montant);
-  }
-
-  // Les ventes Bar présentes dans le grand livre sont la source de vérité
-  // commune entre la caisse Bar et le résumé Finance.
+  // Bar : un encaissement n'est retenu que s'il correspond à une vente dans
+  // l'historique d'inventaire. Une ancienne commande PAYEE seule ne suffit pas.
+  const [[barHistoryTable]] = await pool.query("SHOW TABLES LIKE 'bar_history_exclusions'");
+  const [[barProductHistoryTable]] = await pool.query("SHOW TABLES LIKE 'bar_product_history_exclusions'");
+  const barHistoryNotHidden = barHistoryTable
+    ? `AND NOT EXISTS (
+         SELECT 1 FROM bar_history_exclusions hidden
+          WHERE hidden.entry_type = 'cash_order'
+            AND hidden.entry_key = CAST(bt.order_id AS CHAR)
+       )`
+    : '';
+  const barProductHistoryNotHidden = barProductHistoryTable
+    ? `AND NOT EXISTS (
+         SELECT 1 FROM bar_product_history_exclusions hidden_product
+          WHERE hidden_product.product_id = bt.product_id
+            AND hidden_product.sale_date = DATE(bt.created_at)
+       )`
+    : '';
   const [barTransactions] = await pool.query(
-    `SELECT type_flux, COALESCE(SUM(montant), 0) AS montant
-     FROM financial_transactions
-     WHERE UPPER(module) = 'BAR'
-     GROUP BY type_flux`
+    `SELECT COALESCE(SUM(ft.montant), 0) AS montant
+       FROM financial_transactions ft
+      WHERE UPPER(ft.module) = 'BAR'
+        AND UPPER(ft.type_flux) LIKE 'ENTREE%'
+        AND (
+          (ft.ref_flux_global LIKE 'BAR-ORDER-%-PAYMENT-%' AND EXISTS (
+            SELECT 1 FROM bar_transactions bt
+             WHERE bt.order_id = ft.reference_id AND UPPER(COALESCE(bt.statut, '')) = 'PAYEE'
+               ${barHistoryNotHidden}
+               ${barProductHistoryNotHidden}
+          ))
+          OR (ft.ref_flux_global LIKE 'BAR-TRANSACTION-%' AND EXISTS (
+            SELECT 1 FROM bar_transactions bt
+             WHERE bt.id = ft.reference_id AND UPPER(COALESCE(bt.statut, '')) = 'PAYEE'
+               ${barHistoryNotHidden}
+               ${barProductHistoryNotHidden}
+          ))
+        )`
   );
-  barTransactions.forEach((row) => {
-    if (String(row.type_flux || '').toUpperCase().startsWith('ENTREE')) {
-      add('bar', 'entrees', row.montant);
-    }
+  add('bar', 'entrees', barTransactions[0]?.montant);
+
+  // Les sorties sont les montants d'achats fournisseur enregistrés, pas la
+  // valeur du stock disponible ni les transferts internes entre services.
+  const [supplierPurchases] = await pool.query(
+    `SELECT CASE
+              WHEN sl.id = 5 THEN 'HOTEL'
+              WHEN UPPER(COALESCE(prod.source_module, '')) IN ('BAR', 'RESTAURANT', 'HOTEL', 'HEBERGEMENT')
+                THEN UPPER(prod.source_module)
+              WHEN sl.id IN (3, 6) THEN 'BAR'
+              WHEN sl.id IN (2, 7) THEN 'RESTAURANT'
+              ELSE sl.nom
+            END AS module,
+            COALESCE(SUM(pi.quantite * pi.prix_unitaire), 0) AS montant
+       FROM purchases pur
+       JOIN purchase_items pi ON pi.purchase_id = pur.id
+       JOIN products prod ON prod.id = pi.product_id
+       LEFT JOIN (
+         SELECT reference_id, product_id, MAX(location_id) AS location_id
+           FROM stock_movements
+          WHERE source_module = 'ACHAT'
+          GROUP BY reference_id, product_id
+       ) sm ON sm.reference_id = pur.id AND sm.product_id = pi.product_id
+       LEFT JOIN stock_locations sl ON sl.id = sm.location_id
+      WHERE UPPER(COALESCE(pur.statut, '')) = 'RECU'
+        AND pur.supplier_id IS NOT NULL
+      GROUP BY module`
+  );
+  supplierPurchases.forEach((row) => {
+    if (normaliseModule(row.module) !== 'hotel') add(row.module, 'sorties', row.montant);
   });
 
-  const [stockValues] = await pool.query(
-    `SELECT sl.nom AS module, COALESCE(SUM(s.quantite * COALESCE(p.prix_achat, 0)), 0) AS montant
-     FROM stocks s
-     JOIN products p ON p.id = s.product_id
-     JOIN stock_locations sl ON sl.id = s.location_id
-     GROUP BY sl.id, sl.nom`
-  );
-  stockValues.forEach((row) => add(row.module, 'sorties', row.montant));
+  // Réceptions du dépôt central : valoriser avec le prix d'achat des articles,
+  // seulement lorsque le fournisseur est indiqué sur le mouvement inventaire.
+  const [[centralReceiptsTable]] = await pool.query("SHOW TABLES LIKE 'stock_central_receipts'");
+  const [centralReceipts] = centralReceiptsTable ? await pool.query(
+    `SELECT CASE r.item_type
+              WHEN 'BAR_PRODUCT' THEN 'BAR'
+              WHEN 'INGREDIENT' THEN 'RESTAURANT'
+              WHEN 'PRODUCT' THEN COALESCE(NULLIF(UPPER(prod.source_module), ''),
+                CASE WHEN r.depot_location_id = 5 THEN 'HOTEL' WHEN r.depot_location_id = 6 THEN 'BAR' ELSE 'RESTAURANT' END)
+            END AS module,
+            COALESCE(SUM(r.quantite * CASE r.item_type
+              WHEN 'BAR_PRODUCT' THEN COALESCE(bp.prix_achat, 0)
+              WHEN 'INGREDIENT' THEN COALESCE(ri.prix_achat, 0)
+              WHEN 'PRODUCT' THEN COALESCE(prod.prix_achat, 0)
+            END), 0) AS montant
+       FROM stock_central_receipts r
+       LEFT JOIN bar_products bp ON r.item_type = 'BAR_PRODUCT' AND bp.id = r.item_id
+       LEFT JOIN restaurant_ingredients ri ON r.item_type = 'INGREDIENT' AND ri.id = r.item_id
+       LEFT JOIN products prod ON r.item_type = 'PRODUCT' AND prod.id = r.item_id
+      WHERE r.supplier_id IS NOT NULL
+      GROUP BY module`
+  ) : [[]];
+  centralReceipts.forEach((row) => {
+    if (normaliseModule(row.module) !== 'hotel') add(row.module, 'sorties', row.montant);
+  });
 
-  // Le stock Hébergement utilise ses propres tables et doit être valorisé
-  // avec le prix défini sur chaque produit.
-  const [hebergementStockValues] = await pool.query(
-    `SELECT COALESCE(SUM(hs.quantite * COALESCE(hp.prix, 0)), 0) AS montant
-       FROM hebergement_stock hs
-       JOIN hebergement_products hp ON hp.id = hs.product_id`
+  // La sortie Hôtel reprend la valeur affichée dans l'inventaire (quantité × prix unitaire).
+  // Si le prix de vente n'est pas renseigné, on retombe sur le prix d'achat de la fiche équipement.
+  const [[hotelStockValue]] = await pool.query(
+    `SELECT COALESCE(SUM(
+              GREATEST(COALESCE(s.quantite, 0), 0)
+              * COALESCE(NULLIF(p.prix_vente, 0), NULLIF(p.prix_achat, 0), equipment_prices.prix_achat, 0)
+            ), 0) AS montant
+       FROM stocks s
+       JOIN products p ON p.id = s.product_id
+       LEFT JOIN (
+         SELECT product_id, MAX(prix_achat) AS prix_achat
+           FROM equipments
+          WHERE product_id IS NOT NULL
+          GROUP BY product_id
+       ) equipment_prices ON equipment_prices.product_id = p.id
+      WHERE s.location_id = 5`
   );
-  add('hebergement', 'sorties', hebergementStockValues[0]?.montant);
-
-  // Le bar utilise ses propres tables de produits et de stock.
-  if (barStockTable) {
-    const [barStockValues] = await pool.query(
-      `SELECT COALESCE(SUM(bs.quantite * COALESCE(bp.prix, 0)), 0) AS montant
-       FROM bar_stock bs
-       JOIN bar_products bp ON bp.id = bs.product_id`
-    );
-    add('bar', 'sorties', barStockValues[0]?.montant);
-  }
+  add('hotel', 'sorties', hotelStockValue?.montant);
 
   const moduleRows = [...modules.values()].map((row) => ({
     ...row,

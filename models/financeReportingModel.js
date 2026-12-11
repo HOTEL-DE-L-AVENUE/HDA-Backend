@@ -25,6 +25,7 @@
 // comptés dans le total global de /finance/summary via l'instantané.
 
 const { pool } = require('../config/db');
+const { ensureHotelHiddenSales } = require('./hotelSalesHistory.model');
 const { DEPARTMENTS, normaliseModule } = require('./financeModel');
 
 function monthKey(department, year, month) {
@@ -98,6 +99,7 @@ async function casinoFinalResults(selectSql, whereSql, params) {
 
 // Agrège toutes les sources de données datées en un Map<"dept|annee|mois", {ca, charges}>
 async function buildMonthlyBuckets({ year } = {}) {
+  await ensureHotelHiddenSales();
   const buckets = new Map();
   const getBucket = (department, y, m) => {
     const key = monthKey(department, y, m);
@@ -117,6 +119,12 @@ async function buildMonthlyBuckets({ year } = {}) {
      WHERE UPPER(COALESCE(statut, '')) IN ('PAYEE', 'PAYE')
        AND UPPER(COALESCE(source_module, '')) <> 'BAR'
        AND created_at IS NOT NULL
+       AND NOT EXISTS (
+         SELECT 1 FROM hotel_hidden_sales hs
+          WHERE hs.entity_id = financial_transactions.reference_id
+            AND ((hs.entity_type = 'RESERVATION' AND financial_transactions.ref_flux_global LIKE 'HOTEL-RESERVATION-%')
+              OR (hs.entity_type = 'MINIBAR' AND financial_transactions.ref_flux_global LIKE 'HOTEL-MINIBAR-%'))
+       )
        ${yearFilter}
      GROUP BY source_module, YEAR(created_at), MONTH(created_at)`,
     yearParams
@@ -176,9 +184,22 @@ async function buildMonthlyBuckets({ year } = {}) {
   );
   stockMovements.forEach((row) => {
     const department = normaliseModule(row.module);
-    if (!department) return;
+    if (!department || department === 'hotel') return;
     getBucket(department, row.annee, row.mois).charges += Number(row.montant) || 0;
   });
+
+  const [hotelPurchases] = await pool.query(
+    `SELECT YEAR(sm.created_at) AS annee, MONTH(sm.created_at) AS mois,
+            COALESCE(SUM(pi.quantite * pi.prix_unitaire), 0) AS montant
+       FROM purchases pur
+       JOIN stock_movements sm ON sm.reference_id = pur.id AND sm.source_module = 'ACHAT' AND sm.location_id = 5
+       JOIN purchase_items pi ON pi.purchase_id = pur.id AND pi.product_id = sm.product_id
+      WHERE pur.supplier_id IS NOT NULL AND UPPER(COALESCE(pur.statut, '')) = 'RECU'
+        AND sm.created_at IS NOT NULL ${yearFilter.replace('created_at', 'sm.created_at')}
+      GROUP BY YEAR(sm.created_at), MONTH(sm.created_at)`,
+    yearParams
+  );
+  hotelPurchases.forEach((row) => getBucket('hotel', row.annee, row.mois).charges += Number(row.montant) || 0);
 
   // 4) Résultat final des fiches Casino, additionné par mois de la fiche.
   const casinoFinals = await casinoFinalResults(
@@ -233,6 +254,7 @@ async function departmentMonthSummary({ department, year, month }) {
 }
 
 async function periodDepartmentBreakdown({ period, department, startDate, endDate }) {
+  await ensureHotelHiddenSales();
   const normalisedDepartment = department ? normaliseModule(department) : undefined;
   if (department && !normalisedDepartment) {
     throw new Error(`Département inconnu: "${department}" (attendus: ${DEPARTMENTS.join(', ')})`);
@@ -261,6 +283,12 @@ async function periodDepartmentBreakdown({ period, department, startDate, endDat
      WHERE UPPER(COALESCE(statut, '')) IN ('PAYEE', 'PAYE')
        AND UPPER(COALESCE(source_module, '')) <> 'BAR'
        AND created_at IS NOT NULL AND ${dateFilter('created_at')}
+       AND NOT EXISTS (
+         SELECT 1 FROM hotel_hidden_sales hs
+          WHERE hs.entity_id = financial_transactions.reference_id
+            AND ((hs.entity_type = 'RESERVATION' AND financial_transactions.ref_flux_global LIKE 'HOTEL-RESERVATION-%')
+              OR (hs.entity_type = 'MINIBAR' AND financial_transactions.ref_flux_global LIKE 'HOTEL-MINIBAR-%'))
+       )
      GROUP BY source_module, ${periodStart('created_at')}, ${periodEnd('created_at')}`,
     [startDate, endDate]
   );
@@ -303,8 +331,22 @@ async function periodDepartmentBreakdown({ period, department, startDate, endDat
   );
   stockMovements.forEach((row) => {
     const module = normaliseModule(row.module);
-    if (module) getBucket(module, row.period_start, row.period_end).charges += Number(row.montant) || 0;
+    if (module && module !== 'hotel') getBucket(module, row.period_start, row.period_end).charges += Number(row.montant) || 0;
   });
+
+  const [hotelPurchases] = await pool.query(
+    `SELECT DATE_FORMAT(${periodStart('sm.created_at')}, '%Y-%m-%d') AS period_start,
+            DATE_FORMAT(${periodEnd('sm.created_at')}, '%Y-%m-%d') AS period_end,
+            COALESCE(SUM(pi.quantite * pi.prix_unitaire), 0) AS montant
+       FROM purchases pur
+       JOIN stock_movements sm ON sm.reference_id = pur.id AND sm.source_module = 'ACHAT' AND sm.location_id = 5
+       JOIN purchase_items pi ON pi.purchase_id = pur.id AND pi.product_id = sm.product_id
+      WHERE pur.supplier_id IS NOT NULL AND UPPER(COALESCE(pur.statut, '')) = 'RECU'
+        AND sm.created_at IS NOT NULL AND ${dateFilter('sm.created_at')}
+      GROUP BY ${periodStart('sm.created_at')}, ${periodEnd('sm.created_at')}`,
+    [startDate, endDate]
+  );
+  hotelPurchases.forEach((row) => getBucket('hotel', row.period_start, row.period_end).charges += Number(row.montant) || 0);
 
   // Résultat final des fiches Casino, additionné sur la période (jour ou semaine) de la fiche.
   const casinoFinals = await casinoFinalResults(

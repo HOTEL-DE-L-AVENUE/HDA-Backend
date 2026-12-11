@@ -232,11 +232,14 @@ async function listBarOrders({ createdBy, user } = {}) {
 
 async function listBarHistory() {
   await ensureBarOrderTables();
+  await ensureBarHistoryExclusions();
   const [orders] = await pool.query(
     `SELECT bo.*, u.nom AS creator_nom, u.prenom AS creator_prenom
        FROM bar_orders bo
        LEFT JOIN users u ON u.id_admin = bo.created_by
-      WHERE bo.statut = 'CLOTUREE'
+      LEFT JOIN bar_history_exclusions hidden
+        ON hidden.entry_type = 'cash_order' AND hidden.entry_key = CAST(bo.id AS CHAR)
+      WHERE bo.statut = 'CLOTUREE' AND hidden.entry_key IS NULL
       ORDER BY bo.cloture_at DESC, bo.created_at DESC`
   );
   const orderIds = orders.map((order) => order.id);
@@ -272,6 +275,37 @@ async function listBarHistory() {
       prix: Number(item.prix || 0),
     })),
   }));
+}
+
+async function ensureBarHistoryExclusions() {
+  await pool.query(`CREATE TABLE IF NOT EXISTS bar_history_exclusions (
+    entry_type VARCHAR(32) NOT NULL,
+    entry_key VARCHAR(128) NOT NULL,
+    deleted_by BIGINT UNSIGNED NULL,
+    deleted_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    PRIMARY KEY (entry_type, entry_key)
+  ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`);
+}
+
+async function listBarHistoryExclusions() {
+  await ensureBarHistoryExclusions();
+  const [rows] = await pool.query('SELECT entry_type, entry_key FROM bar_history_exclusions');
+  return rows;
+}
+
+async function hideBarHistoryEntry({ entryType, entryKey, userId } = {}) {
+  const type = String(entryType || '');
+  const key = String(entryKey || '');
+  if (!['cash_order', 'room_charge'].includes(type) || !key || key.length > 128) {
+    throw ApiError.badRequest('Entrée d’historique invalide.');
+  }
+  await ensureBarHistoryExclusions();
+  await pool.query(
+    `INSERT INTO bar_history_exclusions (entry_type, entry_key, deleted_by)
+     VALUES (?, ?, ?) ON DUPLICATE KEY UPDATE deleted_by = VALUES(deleted_by), deleted_at = CURRENT_TIMESTAMP`,
+    [type, key, userId || null]
+  );
+  return { entry_type: type, entry_key: key, hidden: true };
 }
 
 async function getActiveBarOrderByTable(tableId) {
@@ -960,6 +994,8 @@ async function closeAllBarOrders(orderIds = []) {
 module.exports = {
   listBarOrders,
   listBarHistory,
+  listBarHistoryExclusions,
+  hideBarHistoryEntry,
   createBarOrder,
   getActiveBarOrderByTable,
   appendItemsToActiveBarOrder,
