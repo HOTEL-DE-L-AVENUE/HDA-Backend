@@ -353,7 +353,7 @@ async function updateCentralDepotItemHandler(req, res) {
   await stock.ensureBarStockMovementsSchema();
   const userId = req.user?.id_admin || req.user?.id || null;
   return ok(res, await stock.updateCentralDepotItem(
-    req.params.itemType, req.params.itemId, req.body?.depot_location_id, req.body?.quantite, userId
+    req.params.itemType, req.params.itemId, req.body?.depot_location_id, req.body?.quantite, userId, req.body || {}
   ));
 }
 
