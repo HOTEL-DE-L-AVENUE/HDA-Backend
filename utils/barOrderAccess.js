@@ -37,8 +37,9 @@ function canAppendToBarOrder(orderStatus) {
 
 function canAppendToBarOrderByUser(order, user) {
   const role = String(user?.role || '').toLowerCase();
+  if (['caisse', 'caissier'].includes(role)) return false;
   if (!ORDER_OWNER_ROLES.has(role)) {
-    return ['admin', 'manager', 'caisse', 'caissier', 'barman', 'water'].includes(role);
+    return ['admin', 'manager', 'barman', 'water'].includes(role);
   }
   const userId = getUserId(user);
   return userId !== null && Number(order?.created_by) === userId;
@@ -46,6 +47,7 @@ function canAppendToBarOrderByUser(order, user) {
 
 function canModifyBarOrderMetadata(order, actorRole, actorUserId, updates) {
   const role = String(actorRole || '').toLowerCase();
+  if (['caisse', 'caissier'].includes(role)) return false;
   if (!ORDER_OWNER_ROLES.has(role)) return true;
 
   const userId = Number(actorUserId);
