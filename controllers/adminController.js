@@ -117,7 +117,12 @@ async function login(req, res) {
   await logAction({ userId: user.id_admin, action: 'LOGIN', entite: 'users', entiteId: user.id_admin });
   presence.touch(user.id_admin);
   setAuthCookies(res, token, refreshToken, rememberMe);
-  return ok(res, { success: true, message: 'Connexion réussie', user: renderUser(user) });
+  return ok(res, {
+    success: true,
+    message: 'Connexion réussie',
+    user: renderUser(user),
+    accessToken: token,
+  });
 }
 
 async function verifyAdminPassword(req, res) {
