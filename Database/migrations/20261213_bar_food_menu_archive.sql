@@ -1,0 +1,2 @@
+ALTER TABLE bar_products
+  ADD COLUMN archived_at DATETIME NULL DEFAULT NULL;

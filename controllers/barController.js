@@ -91,6 +91,7 @@ const productsCrud = {
     const product = await barProductModel.updateBarProductWithStock(id, req.body);
     return ok(res, product);
   },
+  archive: async (req, res) => ok(res, await barProductModel.archiveBarProduct(req.params.id)),
   delete: async (req, res) => {
     const { id } = req.params;
     await barProductModel.deleteBarProductWithStock(id);

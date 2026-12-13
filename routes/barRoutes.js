@@ -78,6 +78,7 @@ router.delete('/stock/:id', managementRoles, ctrl.deleteBarStockHandler);
 // Products / Cocktails
 router.get('/products', ctrl.productsCrud.list);
 router.get('/products/:id', ctrl.productsCrud.getOne);
+router.post('/products/:id/archive', managementRoles, ctrl.productsCrud.archive);
 router.use('/products', managementRoles, createCrudRouter(ctrl.productsCrud));
 
 // Ã‰quipements propres au Bar â€” accÃ¨s rÃ©servÃ© Ã  l'administrateur.
