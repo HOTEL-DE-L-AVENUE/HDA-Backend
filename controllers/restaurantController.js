@@ -174,6 +174,8 @@ const normalizeRestaurantProductName = (value) => String(value || '')
   .replace(/[^a-z0-9]+/g, ' ')
   .trim();
 
+const isRestaurantBeverageCategory = (value) => normalizeRestaurantProductName(value).includes('boisson');
+
 async function saveRestaurantProductRecipe(conn, productId, productName, recipeIngredients, {
   consumeIngredients = false,
   userId = null,
@@ -344,6 +346,12 @@ const productsCrud = {
     const code = await nextRestaurantProductCode();
     await resto.ensureRestaurantSchema();
     const product = await withTransaction(async (conn) => {
+      const [[category]] = req.body?.category_id
+        ? await conn.query('SELECT nom FROM categories WHERE id = ? LIMIT 1', [req.body.category_id])
+        : [[null]];
+      const envoyerEnCuisine = isRestaurantBeverageCategory(category?.nom)
+        ? 0
+        : Number(req.body?.envoyer_en_cuisine ?? 1) === 1 ? 1 : 0;
       const productData = {
         ...req.body,
         nom: productName,
@@ -351,6 +359,7 @@ const productsCrud = {
         type_produit: 'PRODUIT_FINI',
         source_module: 'RESTAURANT',
         prix_achat: 0,
+        envoyer_en_cuisine: envoyerEnCuisine,
       };
       const columns = stock.Products.fields.filter((field) => productData[field] !== undefined);
       const values = columns.map((field) => (
@@ -406,10 +415,13 @@ const productsCrud = {
 async function restaurantIngredientsHandler(req, res) {
   await resto.ensureRestaurantSchema();
   const [rows] = await pool.query(
-    `SELECT id, nom, NULL AS code, unite, prix_achat
-       FROM restaurant_ingredients
-      WHERE actif = 1
-      ORDER BY nom`
+    `SELECT i.id, i.nom, NULL AS code, i.unite, i.prix_achat,
+            COALESCE(s.quantite, 0) AS quantite_stock
+       FROM restaurant_ingredients i
+       LEFT JOIN restaurant_ingredient_stocks s
+         ON s.ingredient_id = i.id AND s.location_id = 2
+      WHERE i.actif = 1
+      ORDER BY i.nom`
   );
   return ok(res, rows);
 }

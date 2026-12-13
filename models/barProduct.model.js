@@ -11,10 +11,16 @@ const barProducts = createCrudModel({
 
 async function getBarProductsWithStock() {
   const pool = require('../config/db').pool;
+  // Keep the menu readable on deployments where the archive migration has not
+  // been applied yet. The archive filter is only available after that column
+  // exists; without this check the whole list request fails with SQL error 1054.
+  const [archiveColumn] = await pool.query("SHOW COLUMNS FROM bar_products LIKE 'archived_at'");
+  const archiveFilter = archiveColumn.length ? 'WHERE bp.archived_at IS NULL' : '';
   const [rows] = await pool.query(`
     SELECT bp.*, bs.product_id, bs.quantite, bs.seuil_minimum, bs.unite
     FROM bar_products bp
     LEFT JOIN bar_stock bs ON bs.product_id = bp.id
+    ${archiveFilter}
     ORDER BY bp.id DESC
   `);
   return rows;
@@ -132,10 +138,21 @@ async function deleteBarProductWithStock(id) {
   });
 }
 
+async function archiveBarProduct(id) {
+  const pool = require('../config/db').pool;
+  const [result] = await pool.query(
+    'UPDATE bar_products SET archived_at = COALESCE(archived_at, NOW()) WHERE id = ?',
+    [id]
+  );
+  if (!result.affectedRows) throw new Error(`Produit bar #${id} introuvable`);
+  return { id: Number(id), archived: true };
+}
+
 module.exports = {
   barProducts,
   getBarProductsWithStock,
   addBarProductWithStock,
   updateBarProductWithStock,
   deleteBarProductWithStock,
+  archiveBarProduct,
 };
