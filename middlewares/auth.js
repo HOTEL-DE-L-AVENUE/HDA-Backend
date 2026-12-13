@@ -2,7 +2,7 @@
 const jwt = require('jsonwebtoken');
 const ApiError = require('../utils/ApiError');
 const presence = require('../utils/presence');
-const { ACCESS_COOKIE, REFRESH_COOKIE, readCookie } = require('../utils/authCookies');
+const { ACCESS_COOKIE, REFRESH_COOKIE, readCookie, clearAuthCookies } = require('../utils/authCookies');
 const allowedOrigins = require('../utils/allowedOrigins');
 
 function requireAuth(req, res, next) {
@@ -16,6 +16,7 @@ function requireAuth(req, res, next) {
     presence.touch(payload.id_admin);
     next();
   } catch (err) {
+    clearAuthCookies(res);
     throw ApiError.unauthorized('Token invalide ou expiré');
   }
 }
