@@ -7,7 +7,8 @@ const allowedOrigins = require('../utils/allowedOrigins');
 
 function requireAuth(req, res, next) {
   const header = req.headers.authorization || '';
-  const token = readCookie(req, ACCESS_COOKIE) || (header.startsWith('Bearer ') ? header.slice(7) : null);
+  const bearerToken = header.startsWith('Bearer ') ? header.slice(7) : null;
+  const token = bearerToken || readCookie(req, ACCESS_COOKIE);
   if (!token) throw ApiError.unauthorized('Token manquant');
 
   try {
