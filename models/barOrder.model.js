@@ -530,7 +530,7 @@ async function updateBarOrder(id, { clientName, tableId, nombrePersonnes = 1, mo
       [id]
     );
 
-    const addOnlyRoles = ['caisse', 'caissier', 'hotesse', 'serveur', 'barman', 'water'];
+    const addOnlyRoles = ['caisse', 'caissier', 'hotesse', 'barman', 'water'];
     const isAddOnlyRole = appendOnly || addOnlyRoles.includes(String(actorRole || '').toLowerCase());
     if (isAddOnlyRole && (items || []).some((item) => !Number.isFinite(Number(item.quantite ?? 1)) || Number(item.quantite ?? 1) <= 0)) {
       throw ApiError.forbidden('Vous pouvez ajouter des articles, mais pas retirer ou modifier ceux de la commande.');
