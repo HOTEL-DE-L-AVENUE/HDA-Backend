@@ -147,9 +147,8 @@ async function recordBarOrderPayments({ orderId, payments, user }) {
     if (!order) throw ApiError.notFound('Commande Bar introuvable.');
     const role = String(user?.role || '').toLowerCase();
     const status = String(order.statut).toUpperCase();
-    const canCashierPayStartedOrder = ['caisse', 'caissier'].includes(role) && status === 'EN_PREPARATION';
-    if (status !== 'SERVIE' && !canCashierPayStartedOrder) {
-      throw ApiError.conflict('La commande doit être démarrée ou servie avant l’encaissement.');
+    if (status !== 'SERVIE') {
+      throw ApiError.conflict('La commande doit être servie par le barman avant son encaissement.');
     }
 
     const [[summary]] = await conn.query(

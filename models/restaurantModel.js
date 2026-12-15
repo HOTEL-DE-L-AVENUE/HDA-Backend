@@ -956,7 +956,7 @@ async function orderWithItems(orderId) {
   const [orderRows] = await pool.query(
     `SELECT o.*, c.nom AS client_nom, c.prenom AS client_prenom,
             t.numero AS table_numero,
-            u.nom AS creator_nom, u.prenom AS creator_prenom
+            u.nom AS creator_nom, u.prenom AS creator_prenom, u.role AS creator_role
      FROM orders o
      LEFT JOIN clients c ON c.id = o.client_id
      LEFT JOIN tables_restaurant t ON t.id = o.table_id

@@ -1,8 +1,8 @@
 const SHARED_ACTIVE_STATUSES = new Set(['EN_PREPARATION', 'PRETE']);
 const ORDER_OWNER_ROLES = new Set(['hotesse']);
-const ORDER_START_ROLES = new Set(['admin', 'manager', 'caisse', 'caissier', 'barman', 'water', 'hotesse']);
-const ORDER_READY_ROLES = new Set(['admin', 'manager', 'barman', 'water']);
-const ORDER_SERVE_ROLES = new Set(['admin', 'manager', 'hotesse']);
+const ORDER_START_ROLES = new Set(['admin', 'manager', 'receptioniste', 'caisse', 'caissier', 'barman', 'water', 'hotesse']);
+const ORDER_READY_ROLES = new Set(['admin', 'manager', 'caisse', 'caissier']);
+const ORDER_SERVE_ROLES = new Set(['admin', 'manager', 'barman', 'water']);
 
 function getUserId(user) {
   const id = Number(user?.id_admin ?? user?.id);

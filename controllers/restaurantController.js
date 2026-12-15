@@ -24,7 +24,6 @@ const {
 const { getPagination, getSort, buildWhere } = require('../utils/queryHelpers');
 const {
   canServeRestaurantOrder,
-  getRestaurantStatusAfterStart,
 } = require('../utils/restaurantKitchenRules');
 const {
   getRestaurantOrderOwnerId,
@@ -973,7 +972,7 @@ async function ordersInProgressHandler(req, res) {
   const [rows] = await pool.query(
     `SELECT o.*, c.nom as client_nom, c.prenom as client_prenom,
             t.numero as table_numero,
-            u.nom as creator_nom, u.prenom as creator_prenom
+            u.nom as creator_nom, u.prenom as creator_prenom, u.role as creator_role
        FROM orders o
        LEFT JOIN clients c ON c.id = o.client_id
        LEFT JOIN tables_restaurant t ON t.id = o.table_id
@@ -1223,7 +1222,7 @@ async function menuHandler(req, res) {
 
 async function updateOrderStatusHandler(req, res) {
   const { statut } = req.body;
-  if (!statut || !['EN_COURS', 'SERVIE', 'ANNULEE'].includes(statut)) {
+  if (!statut || !['EN_COURS', 'PRETE', 'SERVIE', 'ANNULEE'].includes(statut)) {
     throw ApiError.badRequest('statut invalide');
   }
 
@@ -1241,6 +1240,9 @@ async function updateOrderStatusHandler(req, res) {
     if (statut === 'EN_COURS' && !canUserStartRestaurantOrder(req.user)) {
       throw ApiError.forbidden('Votre rôle ne permet pas de démarrer une commande.');
     }
+    if (statut === 'PRETE' && !['admin', 'manager', 'caisse', 'caissier'].includes(String(req.user?.role || '').toLowerCase())) {
+      throw ApiError.forbidden('La caisse, la direction ou l’administrateur peut marquer la commande prête.');
+    }
     if (statut === 'SERVIE' && !canUserServeRestaurantOrder(req.user)) {
       throw ApiError.forbidden('Votre rôle ne permet pas de servir une commande.');
     }
@@ -1256,7 +1258,7 @@ async function updateOrderStatusHandler(req, res) {
     if (canonicalOrderStatus(order.statut) === canonicalOrderStatus(statut)) {
       return;
     }
-    if (statut === 'SERVIE') {
+    if (statut === 'PRETE' || statut === 'SERVIE') {
       const [[pendingKitchenItems]] = await conn.query(
         `SELECT COUNT(*) AS total
            FROM order_items oi
@@ -1264,7 +1266,11 @@ async function updateOrderStatusHandler(req, res) {
           WHERE oi.order_id = ? AND oi.statut_cuisine <> 'PRETE'`,
         [req.params.id]
       );
-      if (!canServeRestaurantOrder(order.statut, pendingKitchenItems.total)) {
+      const isAdmin = String(req.user?.role || '').toLowerCase() === 'admin';
+      if (statut === 'PRETE' && !isAdmin && Number(pendingKitchenItems.total) > 0) {
+        throw ApiError.conflict('La cuisine doit d’abord marquer tous les plats comme prêts.');
+      }
+      if (statut === 'SERVIE' && !isAdmin && !canServeRestaurantOrder(order.statut, pendingKitchenItems.total)) {
         throw ApiError.conflict('La cuisine doit d’abord marquer tous les plats comme prêts.');
       }
     }
@@ -1278,7 +1284,7 @@ async function updateOrderStatusHandler(req, res) {
           WHERE oi.order_id = ?`,
         [req.params.id]
       );
-      updatedStatus = getRestaurantStatusAfterStart(kitchenItems.total, kitchenItems.pending);
+      updatedStatus = 'EN_COURS';
     }
     
     // Si on annule une commande avec stock déduit, rétablir le stock

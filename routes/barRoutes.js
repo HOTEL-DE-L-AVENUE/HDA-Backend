@@ -8,16 +8,16 @@ const router = express.Router();
 const managementRoles = requireRole('admin', 'manager');
 const adminOnly = requireRole('admin');
 const cashierRoles = requireRole('admin', 'manager', 'caisse', 'caissier');
-	const orderRoles = requireRole('admin', 'manager', 'caisse', 'caissier', 'water', 'barman', 'hotesse', 'serveur');
-	const createOrderRoles = requireRole('admin', 'manager', 'caisse', 'caissier', 'water', 'barman', 'hotesse', 'serveur');
+	const orderRoles = requireRole('admin', 'manager', 'receptioniste', 'caisse', 'caissier', 'water', 'barman', 'hotesse');
+	const createOrderRoles = requireRole('admin', 'manager', 'receptioniste', 'caisse', 'caissier', 'water', 'barman', 'hotesse');
 
 const orderStatusRoles = (req, res, next) => {
 	const statut = String(req.body?.statut || '').toUpperCase();
 	const rolesByStatus = {
 		ENCAISSEE: ['admin', 'manager', 'caisse', 'caissier'],
-		EN_PREPARATION: ['admin', 'manager', 'barman', 'water', 'hotesse', 'serveur', 'caisse', 'caissier'],
-		PRETE: ['admin', 'manager', 'barman', 'water'],
-		SERVIE: ['admin', 'manager', 'hotesse', 'serveur'],
+		EN_PREPARATION: ['admin', 'manager', 'receptioniste', 'barman', 'water', 'hotesse', 'caisse', 'caissier'],
+		PRETE: ['admin', 'manager', 'caisse', 'caissier'],
+		SERVIE: ['admin', 'manager', 'barman', 'water'],
 		ANNULEE: ['admin', 'manager', 'hotesse'],
 	};
 	const middleware = requireRole(...(rolesByStatus[statut] || ['admin', 'manager']));
