@@ -7,6 +7,7 @@ const { requireAuth, requireRole } = require('../middlewares/auth');
 const ApiError = require('../utils/ApiError');
 
 const router = express.Router();
+const adminOnly = requireRole('admin');
 const assignedModules = (raw) => {
   if (Array.isArray(raw)) return raw.map((item) => typeof item === 'string' ? item : item?.id).filter(Boolean);
   if (typeof raw !== 'string') return [];
@@ -88,6 +89,7 @@ router.post('/purchases', ctrl.createRestaurantPurchaseHandler);
 router.get('/purchases/:id', ctrl.restaurantPurchaseDetailHandler);
 
 // Tables
+router.post('/tables', adminOnly, ctrl.tablesCrud.create);
 router.use('/tables', createCrudRouter(ctrl.tablesCrud));
 
 // Menu

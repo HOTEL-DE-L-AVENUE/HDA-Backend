@@ -10,7 +10,6 @@ const adminOnly = requireRole('admin');
 const cashierRoles = requireRole('admin', 'manager', 'caisse', 'caissier');
 	const orderRoles = requireRole('admin', 'manager', 'caisse', 'caissier', 'water', 'barman', 'hotesse', 'serveur');
 	const createOrderRoles = requireRole('admin', 'manager', 'caisse', 'caissier', 'water', 'barman', 'hotesse', 'serveur');
-const tableRoles = requireRole('admin', 'manager', 'water', 'barman', 'caisse', 'caissier');
 
 const orderStatusRoles = (req, res, next) => {
 	const statut = String(req.body?.statut || '').toUpperCase();
@@ -88,7 +87,7 @@ router.use('/equipments', adminOnly, createCrudRouter(ctrl.barEquipmentsCrud));
 router.get('/tables/stats', ctrl.tablesStatsHandler);
 router.get('/tables', ctrl.tablesCrud.list);
 router.get('/tables/:id', ctrl.tablesCrud.getOne);
-router.post('/tables', tableRoles, ctrl.tablesCrud.create);
+router.post('/tables', adminOnly, ctrl.tablesCrud.create);
 router.put('/tables/:id', managementRoles, ctrl.tablesCrud.update);
 router.delete('/tables/:id', managementRoles, ctrl.tablesCrud.remove);
 

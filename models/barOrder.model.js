@@ -172,7 +172,7 @@ async function listBarOrders({ createdBy, user } = {}) {
   if (hasCreatorFilter) whereValues.push(createdBy);
   const creatorPredicate = hasCreatorFilter ? ' AND bo.created_by = ?' : '';
   const [orders] = await pool.query(
-    `SELECT bo.*, u.nom AS creator_nom, u.prenom AS creator_prenom
+    `SELECT bo.*, u.nom AS creator_nom, u.prenom AS creator_prenom, u.role AS creator_role
        FROM bar_orders bo
        LEFT JOIN users u ON u.id_admin = bo.created_by
       WHERE bo.statut <> 'CLOTUREE' AND (${visibility.sql})${creatorPredicate}
@@ -214,6 +214,7 @@ async function listBarOrders({ createdBy, user } = {}) {
       created_by: order.created_by ?? null,
       creator_nom: order.creator_nom || null,
       creator_prenom: order.creator_prenom || null,
+      creator_role: order.creator_role || null,
       created_at: order.created_at,
       hotel_reservation_id: order.hotel_reservation_id ?? null,
       room_id: order.room_id ?? null,
@@ -485,6 +486,13 @@ async function updateBarOrder(id, { clientName, tableId, nombrePersonnes = 1, mo
     if (!orders.length) return null;
     if (!canAppendToBarOrder(orders[0].statut)) {
       throw ApiError.conflict('Une commande encaissée ou annulée ne peut plus être modifiée.');
+    }
+    const normalizedActorRole = String(actorRole || '').toLowerCase();
+    const isOrderOwner = Number.isSafeInteger(Number(actorUserId)) && Number(actorUserId) > 0
+      && Number(orders[0].created_by) === Number(actorUserId);
+    const isCashier = ['caisse', 'caissier'].includes(normalizedActorRole);
+    if (Number(orders[0].table_id) > 0 && normalizedActorRole !== 'admin' && (!isOrderOwner || isCashier)) {
+      throw ApiError.forbidden('La modification d’une commande sur une table occupée est réservée à son responsable ou à l’administrateur.');
     }
     if (!canModifyBarOrderMetadata(orders[0], actorRole, actorUserId, {
       clientName,
