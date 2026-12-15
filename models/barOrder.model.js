@@ -37,7 +37,10 @@ async function releaseBarTableIfFree(conn, tableId, excludeOrderId = null) {
       [tableId]
     );
   if (active.length === 0) {
-    await conn.query('UPDATE bar_tables SET statut = "LIBRE" WHERE id = ?', [tableId]);
+    await conn.query(
+      'UPDATE bar_tables SET statut = "LIBRE" WHERE id = ? AND statut IN ("OCCUPEE", "EN_COURS")',
+      [tableId]
+    );
   }
 }
 
@@ -311,10 +314,12 @@ async function hideBarHistoryEntry({ entryType, entryKey, userId } = {}) {
 
 async function getActiveBarOrderByTable(tableId) {
   const orders = await listBarOrders();
-  return orders.find((order) => (
+  const activeOrder = orders.find((order) => (
     Number(order.table) === Number(tableId)
     && canAppendToBarOrder(order.statut)
-  )) || null;
+  ));
+  if (!activeOrder) await releaseBarTableIfFree(pool, Number(tableId));
+  return activeOrder || null;
 }
 
 async function appendItemsToActiveBarOrder(tableId, items, actorRole = null, actor = null) {
