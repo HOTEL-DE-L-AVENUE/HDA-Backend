@@ -305,8 +305,34 @@ async function monthlyMaps(month) {
   for (const row of barSales) {
     const key = `bar:${row.product_id}`;
     const totals = barTotals.get(key) || { entrees: 0, sorties: 0, ventes: 0 };
-    totals.ventes = Math.round((Number(row.ventes) || 0) * 1000) / 1000;
+    totals.ventes += Number(row.ventes) || 0;
     barTotals.set(key, totals);
+  }
+  // Rattrape les ventes Bar des commandes modernes dont les anciennes données
+  // n'ont pas de ligne dans bar_transactions (la commande reste la source).
+  const [barOrderSales] = await pool.query(
+    `SELECT i.source_product_id AS product_id, SUM(i.quantite) AS ventes
+       FROM bar_order_items i
+       JOIN bar_orders bo ON bo.id = i.order_id
+      WHERE COALESCE(i.source_module, 'BAR') = 'BAR'
+        AND bo.statut <> 'ANNULEE'
+        AND DATE(bo.created_at) >= ? AND DATE(bo.created_at) < ?
+        AND i.source_product_id IS NOT NULL
+        AND NOT EXISTS (
+          SELECT 1 FROM bar_transactions bt
+           WHERE bt.order_id = i.order_id AND bt.product_id = i.source_product_id
+        )
+      GROUP BY i.source_product_id`,
+    [start, endExclusive]
+  );
+  for (const row of barOrderSales) {
+    const key = `bar:${row.product_id}`;
+    const totals = barTotals.get(key) || { entrees: 0, sorties: 0, ventes: 0 };
+    totals.ventes += Number(row.ventes) || 0;
+    barTotals.set(key, totals);
+  }
+  for (const totals of barTotals.values()) {
+    totals.ventes = Math.round(Number(totals.ventes || 0) * 1000) / 1000;
   }
 
   const [productRows] = await pool.query(
@@ -533,10 +559,27 @@ async function stockItemDetails(cle, month = null) {
                  AND m.reference_id = bt.order_id
                  AND m.product_id = bt.product_id
             )
+         UNION ALL
+         SELECT -i.id, 'BAR_ORDER' AS source, COALESCE(bo.paid_at, bo.created_at),
+                DATE(COALESCE(bo.paid_at, bo.created_at)), 'SORTIE', i.quantite, NULL, 1,
+                NULL, NULL, CONCAT('Vente – commande bar #', bo.id),
+                TRIM(CONCAT(COALESCE(u.prenom, ''), ' ', COALESCE(u.nom, '')))
+           FROM bar_order_items i
+           JOIN bar_orders bo ON bo.id = i.order_id
+           LEFT JOIN users u ON u.id_admin = bo.paid_by
+          WHERE i.source_product_id = ?
+            AND COALESCE(i.source_module, 'BAR') = 'BAR'
+            AND bo.statut IN ('ENCAISSEE', 'CLOTUREE')
+            AND NOT EXISTS (
+              SELECT 1 FROM bar_stock_movements m
+               WHERE m.source_module = 'VENTE_BAR'
+                 AND m.reference_id = bo.id
+                 AND m.product_id = i.source_product_id
+            )
        ) h
        ORDER BY COALESCE(h.date_operation, DATE(h.created_at)) DESC, h.created_at DESC, h.id DESC
        LIMIT 50`,
-      [id, id]
+      [id, id, id]
     );
     return { item: applyMonthly([item], await monthlyMaps(month))[0], history };
   }
@@ -1426,9 +1469,11 @@ async function createArticle(payload = {}, userId = null) {
 async function listStockHistory({ month = null, cle = null, module = null, type = null, limit = 100, offset = 0 } = {}) {
   const { start, endExclusive } = monthBounds(month);
   const barParams = [start, endExclusive];
+  const barOrderParams = [start, endExclusive];
   const productParams = [start, endExclusive];
   const ingredientParams = [start, endExclusive];
   let barFilter = '';
+  let barOrderFilter = '';
   let productFilter = '';
   let ingredientFilter = '';
 
@@ -1436,12 +1481,14 @@ async function listStockHistory({ month = null, cle = null, module = null, type 
     const parsed = parseOverviewKey(cle);
     if (parsed.kind === 'BAR') {
       barFilter = ' AND m.product_id = ?'; barParams.push(parsed.id);
+      barOrderFilter = ' AND i.source_product_id = ?'; barOrderParams.push(parsed.id);
       productFilter = ' AND 1 = 0';
       ingredientFilter = ' AND 1 = 0';
     } else if (parsed.kind === 'ING') {
       ingredientFilter = ' AND m.ingredient_id = ? AND m.location_id = ?';
       ingredientParams.push(parsed.id, parsed.locationId);
       barFilter = ' AND 1 = 0';
+      barOrderFilter = ' AND 1 = 0';
       productFilter = ' AND 1 = 0';
     } else {
       const [[stock]] = await pool.query('SELECT product_id, location_id FROM stocks WHERE id = ?', [parsed.id]);
@@ -1449,6 +1496,7 @@ async function listStockHistory({ month = null, cle = null, module = null, type 
       productFilter = ' AND m.product_id = ? AND m.location_id = ?';
       productParams.push(stock.product_id, stock.location_id);
       barFilter = ' AND 1 = 0';
+      barOrderFilter = ' AND 1 = 0';
       ingredientFilter = ' AND 1 = 0';
     }
   }
@@ -1479,6 +1527,33 @@ async function listStockHistory({ month = null, cle = null, module = null, type 
          LEFT JOIN users u ON u.id_admin = m.user_id
         WHERE COALESCE(m.date_operation, DATE(m.created_at)) >= ?
           AND COALESCE(m.date_operation, DATE(m.created_at)) < ?${barFilter}
+       UNION ALL
+       SELECT 'BAR' COLLATE utf8mb4_unicode_ci AS module, 'BAR_PRODUCT' COLLATE utf8mb4_unicode_ci AS item_type,
+              i.source_product_id AS item_id, 3 AS location_id,
+              bp.nom COLLATE utf8mb4_unicode_ci AS article_nom, bs.unite COLLATE utf8mb4_unicode_ci AS unite,
+              -i.id AS id, 'BAR_ORDER' COLLATE utf8mb4_unicode_ci AS source,
+              DATE(COALESCE(bo.paid_at, bo.created_at)) AS date_operation,
+              COALESCE(bo.paid_at, bo.created_at) AS created_at,
+              'SORTIE' COLLATE utf8mb4_unicode_ci AS type_mouvement, i.quantite, NULL AS stock_after,
+              CONCAT('Vente – commande bar #', bo.id) COLLATE utf8mb4_unicode_ci AS motif,
+              NULL AS reference_externe, NULL AS commentaire,
+              TRIM(CONCAT(COALESCE(u.prenom, ''), ' ', COALESCE(u.nom, ''))) COLLATE utf8mb4_unicode_ci AS user_nom,
+              1 AS est_vente
+         FROM bar_order_items i
+         JOIN bar_orders bo ON bo.id = i.order_id
+         JOIN bar_products bp ON bp.id = i.source_product_id
+         LEFT JOIN bar_stock bs ON bs.product_id = i.source_product_id
+         LEFT JOIN users u ON u.id_admin = bo.paid_by
+        WHERE COALESCE(i.source_module, 'BAR') = 'BAR'
+          AND bo.statut IN ('ENCAISSEE', 'CLOTUREE')
+          AND COALESCE(bo.paid_at, bo.created_at) >= ?
+          AND COALESCE(bo.paid_at, bo.created_at) < ?${barOrderFilter}
+          AND NOT EXISTS (
+            SELECT 1 FROM bar_stock_movements m
+             WHERE m.source_module = 'VENTE_BAR'
+               AND m.reference_id = bo.id
+               AND m.product_id = i.source_product_id
+          )
        UNION ALL
        SELECT UPPER(COALESCE(p.source_module, sl.nom)) COLLATE utf8mb4_unicode_ci AS module,
               'PRODUCT' COLLATE utf8mb4_unicode_ci AS item_type,
@@ -1519,7 +1594,7 @@ async function listStockHistory({ month = null, cle = null, module = null, type 
      ${outer.length ? `WHERE ${outer.join(' AND ')}` : ''}
      ORDER BY COALESCE(h.date_operation, DATE(h.created_at)) DESC, h.created_at DESC, h.id DESC
      LIMIT ? OFFSET ?`,
-    [...barParams, ...productParams, ...ingredientParams, ...outerParams, limitNum, offsetNum]
+    [...barParams, ...barOrderParams, ...productParams, ...ingredientParams, ...outerParams, limitNum, offsetNum]
   );
 
   return rows.map((row) => ({
