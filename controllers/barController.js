@@ -242,10 +242,12 @@ async function listTransactionsHandler(req, res) {
        LEFT JOIN bar_orders bo ON bo.id = t.order_id
        LEFT JOIN bar_tables bt ON bt.id = bo.table_id
        LEFT JOIN users u ON u.id_admin = bo.created_by
-      WHERE t.statut = 'PAYEE'
-        AND (t.order_id IS NULL OR NOT EXISTS (
+      WHERE (
+        (t.order_id IS NULL AND t.statut <> 'ANNULEE')
+        OR (t.statut = 'PAYEE' AND NOT EXISTS (
           SELECT 1 FROM bar_order_items i WHERE i.order_id = t.order_id
         ))
+      )
         AND (t.order_id IS NULL OR NOT EXISTS (
           SELECT 1 FROM bar_history_exclusions hidden
            WHERE hidden.entry_type = 'cash_order'
