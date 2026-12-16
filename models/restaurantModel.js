@@ -764,7 +764,10 @@ async function createOrderWithItems({ clientId, tableId, items, notes, locationT
     );
     const orderId = result.insertId;
 
-    await insertRestaurantOrderItems(conn, orderId, items);
+    const pendingKitchenItems = await insertRestaurantOrderItems(conn, orderId, items);
+    if (pendingKitchenItems > 0) {
+      await conn.query("UPDATE orders SET statut = 'EN_COURS' WHERE id = ?", [orderId]);
+    }
     await syncBarDrinkStock(conn, [], items, orderId, `Vente boisson Restaurant #${orderId}`);
     await syncOrderIngredients(conn, {
       orderId,
@@ -1175,13 +1178,14 @@ async function getKitchenOrders() {
     `SELECT o.id
        FROM orders o
       WHERE o.source_module = 'RESTAURANT'
-        AND o.statut = 'EN_COURS'
+        AND o.statut <> 'ANNULEE'
         AND (o.cloturee = 0 OR o.cloturee IS NULL)
         AND EXISTS (
           SELECT 1
             FROM order_items oi
             JOIN products p ON p.id = oi.product_id AND p.envoyer_en_cuisine = 1
            WHERE oi.order_id = o.id
+             AND oi.statut_cuisine <> 'PRETE'
         )
       ORDER BY o.created_at ASC, o.id ASC`
   );
@@ -1202,6 +1206,7 @@ async function markRestaurantKitchenItemReady(itemId) {
          JOIN orders o ON o.id = oi.order_id
          JOIN products p ON p.id = oi.product_id
         WHERE oi.id = ? AND o.source_module = 'RESTAURANT'
+          AND o.statut <> 'ANNULEE'
         LIMIT 1 FOR UPDATE`,
       [itemId]
     );
@@ -1212,7 +1217,7 @@ async function markRestaurantKitchenItemReady(itemId) {
     if (item.statut_cuisine === 'PRETE') {
       return { order_id: Number(item.order_id), statut: item.order_status, already_ready: true };
     }
-    if (String(item.order_status).toUpperCase() !== 'EN_COURS') {
+    if (!['EN_ATTENTE', 'EN_COURS', 'PRETE', 'SERVIE', 'PAYEE', 'PAYE'].includes(String(item.order_status).toUpperCase())) {
       throw ApiError.conflict('Cette commande n’est plus en préparation.');
     }
 
@@ -1228,7 +1233,7 @@ async function markRestaurantKitchenItemReady(itemId) {
       [item.order_id]
     );
     let orderStatus = String(item.order_status).toUpperCase();
-    if (Number(remaining.total) === 0) {
+    if (Number(remaining.total) === 0 && ['EN_ATTENTE', 'EN_COURS'].includes(String(item.order_status).toUpperCase())) {
       await conn.query(
         `UPDATE orders SET statut = 'PRETE'
           WHERE id = ? AND source_module = 'RESTAURANT'
