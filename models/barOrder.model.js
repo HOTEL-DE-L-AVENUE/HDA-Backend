@@ -908,8 +908,8 @@ async function updateBarOrderItemStatus(itemId, statut, actor = null) {
     const [[summary]] = await conn.query(
       `SELECT COUNT(*) AS total,
               SUM(CASE WHEN GREATEST(COALESCE(i.requires_preparation, 0), COALESCE(p.envoyer_en_cuisine, 0)) = 1 THEN 1 ELSE 0 END) AS prepared_count,
-              SUM(CASE WHEN GREATEST(COALESCE(i.requires_preparation, 0), COALESCE(p.envoyer_en_cuisine, 0)) = 1 AND i.statut_traitement <> 'PRETE' THEN 1 ELSE 0 END) AS pending_preparation,
-              SUM(CASE WHEN i.statut_traitement <> 'SERVIE' THEN 1 ELSE 0 END) AS pending_service
+              SUM(CASE WHEN GREATEST(COALESCE(i.requires_preparation, 0), COALESCE(p.envoyer_en_cuisine, 0)) = 1 AND COALESCE(i.statut_traitement, 'EN_ATTENTE') <> 'PRETE' THEN 1 ELSE 0 END) AS pending_preparation,
+              SUM(CASE WHEN COALESCE(i.statut_traitement, 'EN_ATTENTE') <> 'SERVIE' THEN 1 ELSE 0 END) AS pending_service
          FROM bar_order_items i
          LEFT JOIN products p ON p.id = i.source_product_id AND i.source_module = 'RESTAURANT'
         WHERE i.order_id = ?`,
@@ -938,7 +938,7 @@ async function getBarKitchenOrders() {
                      LEFT JOIN products p ON p.id = i.source_product_id AND i.source_module = 'RESTAURANT'
                      WHERE i.order_id = bo.id
                        AND (i.requires_preparation = 1 OR COALESCE(p.envoyer_en_cuisine, 0) = 1)
-                       AND i.statut_traitement <> 'PRETE')
+                       AND COALESCE(i.statut_traitement, 'EN_ATTENTE') <> 'PRETE')
       ORDER BY bo.created_at ASC, bo.id ASC`
   );
   if (!rows.length) return [];
@@ -993,7 +993,7 @@ async function markBarKitchenItemReady(itemId) {
          LEFT JOIN products p ON p.id = i.source_product_id AND i.source_module = 'RESTAURANT'
         WHERE i.order_id = ?
           AND (i.requires_preparation = 1 OR COALESCE(p.envoyer_en_cuisine, 0) = 1)
-          AND i.statut_traitement <> 'PRETE'`,
+          AND COALESCE(i.statut_traitement, 'EN_ATTENTE') <> 'PRETE'`,
       [item.order_id]
     );
     let status = String(item.order_status).toUpperCase();
