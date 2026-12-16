@@ -277,6 +277,15 @@ const migrations = [
       }
     },
   },
+  {
+    id: '20261217_decouple_bar_inventory_from_cash_history',
+    up: async () => {
+      const [historyTables] = await pool.query("SHOW TABLES LIKE 'bar_history_exclusions'");
+      if (historyTables.length) {
+        await pool.query("DELETE FROM bar_history_exclusions WHERE entry_type = 'cash_order'");
+      }
+    },
+  },
 ];
 
 async function runDatabaseMigrations() {

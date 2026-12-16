@@ -50,16 +50,6 @@ async function ensureProductHistoryExclusions() {
     deleted_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
     PRIMARY KEY (entry_type, entry_key)
   ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`);
-  // Rattrape les suppressions d'inventaire effectuées avant la liaison avec
-  // la caisse : chaque exclusion article/jour masque aussi ses commandes.
-  await pool.query(
-    `INSERT IGNORE INTO bar_history_exclusions (entry_type, entry_key, deleted_by)
-     SELECT DISTINCT 'cash_order', CAST(bt.order_id AS CHAR), hidden.deleted_by
-       FROM bar_product_history_exclusions hidden
-       JOIN bar_transactions bt
-         ON bt.product_id = hidden.product_id AND DATE(bt.created_at) = hidden.sale_date
-      WHERE bt.statut = 'PAYEE' AND bt.order_id IS NOT NULL`
-  );
 }
 
 /**
@@ -139,17 +129,6 @@ async function hideProductHistoryEntry({ productId, saleDate, userId } = {}) {
       [id, date, userId || null, id, date]
     );
     if (!hidden.affectedRows) return false;
-    // Une ligne d'inventaire regroupe les ventes d'un article sur une journée.
-    // Masquer aussi les écritures de caisse des commandes liées, pour éviter
-    // qu'une même vente reste visible dans un seul des deux historiques.
-    await conn.query(
-      `INSERT IGNORE INTO bar_history_exclusions (entry_type, entry_key, deleted_by)
-       SELECT DISTINCT 'cash_order', CAST(sale.order_id AS CHAR), ?
-         FROM (${barSalesUnionSql}) sale
-        WHERE sale.product_id = ? AND DATE(sale.sale_at) = ?
-          AND sale.order_id IS NOT NULL`,
-      [userId || null, id, date]
-    );
     return true;
   });
   if (!result) {
