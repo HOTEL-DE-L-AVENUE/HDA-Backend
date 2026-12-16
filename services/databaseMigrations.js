@@ -44,6 +44,40 @@ async function normalizeHistoricalBarLabels(database = pool) {
 // replayed automatically because some contain data rewrites or destructive SQL.
 const migrations = [
   {
+    id: '20261216_bar_restaurant_action_timestamps',
+    up: async () => {
+      const addColumns = async (table, definitions) => {
+        const [columns] = await pool.query(`SHOW COLUMNS FROM ${table}`);
+        const existing = new Set(columns.map((column) => column.Field));
+        for (const [name, definition] of definitions) {
+          if (!existing.has(name)) await pool.query(`ALTER TABLE ${table} ADD COLUMN ${name} ${definition}`);
+        }
+      };
+      await addColumns('orders', [
+        ['started_at', 'DATETIME NULL'], ['started_by', 'BIGINT UNSIGNED NULL'],
+        ['paid_at', 'DATETIME NULL'], ['paid_by', 'BIGINT UNSIGNED NULL'],
+      ]);
+      await addColumns('order_items', [
+        ['ready_at', 'DATETIME NULL'], ['ready_by', 'BIGINT UNSIGNED NULL'],
+        ['served_at', 'DATETIME NULL'], ['served_by', 'BIGINT UNSIGNED NULL'],
+      ]);
+      const [barOrderTables] = await pool.query("SHOW TABLES LIKE 'bar_orders'");
+      if (barOrderTables.length) {
+        await addColumns('bar_orders', [
+          ['started_at', 'DATETIME NULL'], ['started_by', 'BIGINT UNSIGNED NULL'],
+          ['paid_at', 'DATETIME NULL'], ['paid_by', 'BIGINT UNSIGNED NULL'],
+        ]);
+      }
+      const [barItemTables] = await pool.query("SHOW TABLES LIKE 'bar_order_items'");
+      if (barItemTables.length) {
+        await addColumns('bar_order_items', [
+          ['ready_at', 'DATETIME NULL'], ['ready_by', 'BIGINT UNSIGNED NULL'],
+          ['served_at', 'DATETIME NULL'], ['served_by', 'BIGINT UNSIGNED NULL'],
+        ]);
+      }
+    },
+  },
+  {
     id: '20261213_restaurant_kitchen_default_for_food',
     up: async () => {
       const [productColumns] = await pool.query('SHOW COLUMNS FROM products');

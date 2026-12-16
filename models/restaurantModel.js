@@ -98,6 +98,9 @@ async function ensureRestaurantSchema() {
       if (!orderColumns.some((column) => column.Field === 'order_ingredients_deducted')) {
         await pool.query('ALTER TABLE orders ADD COLUMN order_ingredients_deducted TINYINT(1) NOT NULL DEFAULT 1');
       }
+      for (const [name, definition] of [['started_at', 'DATETIME NULL'], ['started_by', 'BIGINT UNSIGNED NULL'], ['paid_at', 'DATETIME NULL'], ['paid_by', 'BIGINT UNSIGNED NULL']]) {
+        if (!orderColumns.some((column) => column.Field === name)) await pool.query(`ALTER TABLE orders ADD COLUMN ${name} ${definition}`);
+      }
 
       // Add cuisson column to order_items for cooking level customization
       const [orderItemColumns] = await pool.query('SHOW COLUMNS FROM order_items');
@@ -124,6 +127,9 @@ async function ensureRestaurantSchema() {
       }
       if (!orderItemColumns.some((column) => column.Field === 'requires_preparation')) {
         await pool.query('ALTER TABLE order_items ADD COLUMN requires_preparation TINYINT(1) NOT NULL DEFAULT 0');
+      }
+      for (const [name, definition] of [['ready_at', 'DATETIME NULL'], ['ready_by', 'BIGINT UNSIGNED NULL'], ['served_at', 'DATETIME NULL'], ['served_by', 'BIGINT UNSIGNED NULL']]) {
+        if (!orderItemColumns.some((column) => column.Field === name)) await pool.query(`ALTER TABLE order_items ADD COLUMN ${name} ${definition}`);
       }
 
       const [recipeItemColumns] = await pool.query('SHOW COLUMNS FROM recipe_items');
@@ -1011,22 +1017,30 @@ async function orderWithItems(orderId) {
   const [orderRows] = await pool.query(
     `SELECT o.*, c.nom AS client_nom, c.prenom AS client_prenom,
             t.numero AS table_numero,
-            u.nom AS creator_nom, u.prenom AS creator_prenom, u.role AS creator_role
+            u.nom AS creator_nom, u.prenom AS creator_prenom, u.role AS creator_role,
+            su.nom AS started_by_nom, su.prenom AS started_by_prenom,
+            pu.nom AS paid_by_nom, pu.prenom AS paid_by_prenom
      FROM orders o
      LEFT JOIN clients c ON c.id = o.client_id
      LEFT JOIN tables_restaurant t ON t.id = o.table_id
      LEFT JOIN users u ON u.id_admin = o.created_by
+     LEFT JOIN users su ON su.id_admin = o.started_by
+     LEFT JOIN users pu ON pu.id_admin = o.paid_by
      WHERE o.id = ?`,
     [orderId]
   );
   if (!orderRows[0]) return null;
   const [items] = await pool.query(
     `SELECT oi.*, COALESCE(oi.product_nom, p.nom, bp.nom) AS product_nom,
+            ru.nom AS ready_by_nom, ru.prenom AS ready_by_prenom,
+            vu.nom AS served_by_nom, vu.prenom AS served_by_prenom,
             GREATEST(COALESCE(oi.requires_preparation, 0), COALESCE(p.envoyer_en_cuisine, 0)) AS envoyer_en_cuisine,
             COALESCE(oi.statut_cuisine, 'EN_ATTENTE') AS statut_cuisine
        FROM order_items oi
      LEFT JOIN products p ON p.id = oi.product_id
      LEFT JOIN bar_products bp ON bp.id = oi.source_product_id AND oi.source_module = 'BAR'
+     LEFT JOIN users ru ON ru.id_admin = oi.ready_by
+     LEFT JOIN users vu ON vu.id_admin = oi.served_by
      WHERE oi.order_id = ?`,
     [orderId]
   );
@@ -1249,7 +1263,7 @@ async function getKitchenOrders() {
   }));
 }
 
-async function markRestaurantKitchenItemReady(itemId) {
+async function markRestaurantKitchenItemReady(itemId, actor = null) {
   await ensureRestaurantSchema();
   return withTransaction(async (conn) => {
     const [[item]] = await conn.query(
@@ -1277,8 +1291,8 @@ async function markRestaurantKitchenItemReady(itemId) {
     }
 
     await conn.query(
-      "UPDATE order_items SET statut_cuisine = 'PRETE' WHERE id = ?",
-      [item.id]
+      "UPDATE order_items SET statut_cuisine = 'PRETE', ready_at = NOW(), ready_by = ? WHERE id = ?",
+      [Number(actor?.id_admin ?? actor?.id) || null, item.id]
     );
     const [[remaining]] = await conn.query(
       `SELECT COUNT(*) AS total
@@ -1333,10 +1347,11 @@ async function updateRestaurantOrderItemStatus(itemId, nextItemStatus, actor) {
     if (status === 'SERVIE' && requiresPreparation && String(item.statut_cuisine).toUpperCase() !== 'PRETE') {
       throw ApiError.conflict('Marquez d’abord cet article comme prêt.');
     }
+    const actorId = Number(actor?.id_admin ?? actor?.id) || null;
     if (status === 'PRETE') {
-      await conn.query("UPDATE order_items SET statut_cuisine = 'PRETE' WHERE id = ?", [item.id]);
+      await conn.query("UPDATE order_items SET statut_cuisine = 'PRETE', ready_at = NOW(), ready_by = ? WHERE id = ?", [actorId, item.id]);
     } else {
-      await conn.query("UPDATE order_items SET statut_service = 'SERVIE' WHERE id = ?", [item.id]);
+      await conn.query("UPDATE order_items SET statut_service = 'SERVIE', served_at = NOW(), served_by = ? WHERE id = ?", [actorId, item.id]);
     }
     const [[summary]] = await conn.query(
       `SELECT COUNT(*) AS total,
