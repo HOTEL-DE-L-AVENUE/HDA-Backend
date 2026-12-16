@@ -45,7 +45,7 @@ router.use(requireAuth, (req, res, next) => {
 	const method = req.method;
 	const path = req.path;
 	if (role === 'caisse' || role === 'caissier') {
-		if (method === 'GET' && ['/products', '/stock', '/tables', '/orders', '/transactions', '/sessions/open', '/cashier-status'].includes(path)) return next();
+		if (method === 'GET' && ['/products', '/stock', '/tables', '/orders', '/history', '/transactions', '/sessions/open', '/cashier-status'].includes(path)) return next();
 		if (method === 'GET' && /^\/orders\/active-by-table\/\d+$/.test(path)) return next();
 		if (method === 'GET' && /^\/orders\/\d+\/payments$/.test(path)) return next();
 		if (method === 'GET' && /^\/reports\/\d{4}-\d{2}-\d{2}$/.test(path)) return next();
@@ -110,7 +110,7 @@ router.use('/sessions', managementRoles, createCrudRouter(ctrl.sessionsCrud));
 
 // Commandes bar
 router.get('/sales-report/:year', cashierRoles, ctrl.getMonthlySalesReportHandler);
-router.get('/history', managementRoles, ctrl.listBarHistoryHandler);
+router.get('/history', cashierRoles, ctrl.listBarHistoryHandler);
 router.get('/history/exclusions', managementRoles, ctrl.listBarHistoryExclusionsHandler);
 router.delete('/history/exclusions', managementRoles, ctrl.hideBarHistoryEntryHandler);
 router.get('/reports/:date', cashierRoles, ctrl.getBarReportHandler);

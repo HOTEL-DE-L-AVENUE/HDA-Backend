@@ -86,7 +86,19 @@ async function findOrCreateClient(name, connection) {
   return result.insertId;
 }
 
+let barOrderSchemaPromise;
+
 async function ensureBarOrderTables() {
+  if (!barOrderSchemaPromise) {
+    barOrderSchemaPromise = applyBarOrderTablesSchema().catch((error) => {
+      barOrderSchemaPromise = undefined;
+      throw error;
+    });
+  }
+  return barOrderSchemaPromise;
+}
+
+async function applyBarOrderTablesSchema() {
   await pool.query(`
     CREATE TABLE IF NOT EXISTS bar_orders (
       id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
@@ -285,8 +297,9 @@ async function listBarHistory() {
        LEFT JOIN users u ON u.id_admin = bo.created_by
       LEFT JOIN bar_history_exclusions hidden
         ON hidden.entry_type = 'cash_order' AND hidden.entry_key = CAST(bo.id AS CHAR)
-      WHERE bo.statut = 'CLOTUREE' AND hidden.entry_key IS NULL
-      ORDER BY bo.cloture_at DESC, bo.created_at DESC`
+      WHERE UPPER(bo.statut) IN ('ENCAISSEE', 'CLOTUREE', 'PAYEE')
+        AND hidden.entry_key IS NULL
+      ORDER BY COALESCE(bo.cloture_at, bo.paid_at, bo.created_at) DESC, bo.created_at DESC`
   );
   const orderIds = orders.map((order) => order.id);
   if (!orderIds.length) return [];
@@ -1231,6 +1244,7 @@ async function closeAllBarOrders(orderIds = []) {
   });
 }
 module.exports = {
+  ensureBarOrderTables,
   listBarOrders,
   listBarHistory,
   listBarHistoryExclusions,

@@ -2,6 +2,39 @@
 const { pool, withTransaction } = require('../config/db');
 const ApiError = require('../utils/ApiError');
 
+// Orders are the Restaurant-style source of truth after payment. Keep direct
+// legacy Bar sales too, but do not count their order-linked transaction rows
+// twice when an item snapshot exists.
+const barSalesUnionSql = `
+  SELECT bt.id AS sale_id, bt.order_id, bt.product_id,
+         bt.quantite, bt.prix_unitaire,
+         COALESCE(bo.paid_at, bt.created_at) AS sale_at
+    FROM bar_transactions bt
+    LEFT JOIN bar_orders bo ON bo.id = bt.order_id
+   WHERE bt.statut = 'PAYEE'
+     AND (bt.order_id IS NULL OR UPPER(bo.statut) IN ('ENCAISSEE', 'CLOTUREE', 'PAYEE'))
+     AND (bt.order_id IS NULL OR NOT EXISTS (
+       SELECT 1 FROM bar_order_items i WHERE i.order_id = bt.order_id
+     ))
+  UNION ALL
+  SELECT -i.id AS sale_id, bo.id AS order_id,
+         COALESCE(i.source_product_id, (
+           SELECT MIN(bp_match.id) FROM bar_products bp_match
+            WHERE CONVERT(TRIM(bp_match.nom) USING utf8mb4) COLLATE utf8mb4_unicode_ci
+                = CONVERT(TRIM(i.nom) USING utf8mb4) COLLATE utf8mb4_unicode_ci
+         )) AS product_id,
+         i.quantite, i.prix AS prix_unitaire,
+         COALESCE(bo.paid_at, bo.created_at) AS sale_at
+    FROM bar_order_items i
+    JOIN bar_orders bo ON bo.id = i.order_id
+   WHERE COALESCE(i.source_module, 'BAR') = 'BAR'
+     AND COALESCE(i.source_product_id, (
+           SELECT MIN(bp_match.id) FROM bar_products bp_match
+            WHERE CONVERT(TRIM(bp_match.nom) USING utf8mb4) COLLATE utf8mb4_unicode_ci
+                = CONVERT(TRIM(i.nom) USING utf8mb4) COLLATE utf8mb4_unicode_ci
+         )) IS NOT NULL
+     AND UPPER(bo.statut) IN ('ENCAISSEE', 'CLOTUREE', 'PAYEE')`;
+
 async function ensureProductHistoryExclusions() {
   await pool.query(`CREATE TABLE IF NOT EXISTS bar_product_history_exclusions (
     product_id BIGINT UNSIGNED NOT NULL,
@@ -34,42 +67,42 @@ async function ensureProductHistoryExclusions() {
  * Se base sur bar_transactions (statut = 'PAYEE') pour ne compter que le vendu réel.
  */
 async function getProductHistory({ dateFrom, dateTo, productName } = {}) {
+  const { ensureBarOrderTables } = require('./barOrder.model');
+  const { ensureBarTransactionsSchema } = require('./barTransaction.model');
+  await ensureBarOrderTables();
+  await ensureBarTransactionsSchema();
   await ensureProductHistoryExclusions();
   const params = [];
-  const conditions = ["bt.statut = 'PAYEE'"];
+  const conditions = ['1 = 1'];
 
   if (dateFrom) {
-    conditions.push('DATE(bt.created_at) >= ?');
+    conditions.push('DATE(s.sale_at) >= ?');
     params.push(dateFrom);
   }
   if (dateTo) {
-    conditions.push('DATE(bt.created_at) <= ?');
+    conditions.push('DATE(s.sale_at) <= ?');
     params.push(dateTo);
   }
   if (productName && String(productName).trim()) {
-    conditions.push('bp.nom LIKE ?');
+    conditions.push("COALESCE(bp.nom, CONCAT('Produit #', s.product_id)) LIKE ?");
     params.push(`%${String(productName).trim()}%`);
   }
 
   const sql = `
     SELECT
-      DATE(bt.created_at) AS date_vente,
-      bt.product_id AS product_id,
-      bp.nom AS produit,
-      bp.categorie AS categorie,
-      SUM(bt.quantite) AS quantite_totale,
-      SUM(bt.quantite * bt.prix_unitaire) AS montant_total,
-      COUNT(DISTINCT bt.order_id) AS nb_commandes
-    FROM bar_transactions bt
-    JOIN bar_products bp ON bp.id = bt.product_id
+      DATE(s.sale_at) AS date_vente,
+      s.product_id AS product_id,
+      COALESCE(bp.nom, CONCAT('Produit #', s.product_id)) AS produit,
+      COALESCE(bp.categorie, 'Autre') AS categorie,
+      SUM(s.quantite) AS quantite_totale,
+      SUM(s.quantite * s.prix_unitaire) AS montant_total,
+      COUNT(DISTINCT COALESCE(s.order_id, s.sale_id)) AS nb_commandes
+    FROM (${barSalesUnionSql}) s
+    LEFT JOIN bar_products bp ON bp.id = s.product_id
     LEFT JOIN bar_product_history_exclusions hidden
-      ON hidden.product_id = bt.product_id AND hidden.sale_date = DATE(bt.created_at)
-    LEFT JOIN bar_history_exclusions hidden_order
-      ON hidden_order.entry_type = 'cash_order'
-     AND hidden_order.entry_key = CAST(bt.order_id AS CHAR)
+      ON hidden.product_id = s.product_id AND hidden.sale_date = DATE(s.sale_at)
     WHERE ${conditions.join(' AND ')} AND hidden.product_id IS NULL
-      AND hidden_order.entry_key IS NULL
-    GROUP BY DATE(bt.created_at), bt.product_id, bp.nom, bp.categorie
+    GROUP BY DATE(s.sale_at), s.product_id, COALESCE(bp.nom, CONCAT('Produit #', s.product_id)), COALESCE(bp.categorie, 'Autre')
     ORDER BY date_vente DESC, quantite_totale DESC
   `;
 
@@ -99,7 +132,8 @@ async function hideProductHistoryEntry({ productId, saleDate, userId } = {}) {
     const [hidden] = await conn.query(
       `INSERT INTO bar_product_history_exclusions (product_id, sale_date, deleted_by)
        SELECT ?, ?, ? WHERE EXISTS (
-         SELECT 1 FROM bar_transactions WHERE product_id = ? AND DATE(created_at) = ? AND statut = 'PAYEE'
+         SELECT 1 FROM (${barSalesUnionSql}) sale
+          WHERE sale.product_id = ? AND DATE(sale.sale_at) = ?
        )
        ON DUPLICATE KEY UPDATE deleted_by = VALUES(deleted_by), deleted_at = CURRENT_TIMESTAMP`,
       [id, date, userId || null, id, date]
@@ -110,10 +144,10 @@ async function hideProductHistoryEntry({ productId, saleDate, userId } = {}) {
     // qu'une même vente reste visible dans un seul des deux historiques.
     await conn.query(
       `INSERT IGNORE INTO bar_history_exclusions (entry_type, entry_key, deleted_by)
-       SELECT DISTINCT 'cash_order', CAST(bt.order_id AS CHAR), ?
-         FROM bar_transactions bt
-        WHERE bt.product_id = ? AND DATE(bt.created_at) = ?
-          AND bt.statut = 'PAYEE' AND bt.order_id IS NOT NULL`,
+       SELECT DISTINCT 'cash_order', CAST(sale.order_id AS CHAR), ?
+         FROM (${barSalesUnionSql}) sale
+        WHERE sale.product_id = ? AND DATE(sale.sale_at) = ?
+          AND sale.order_id IS NOT NULL`,
       [userId || null, id, date]
     );
     return true;
@@ -125,20 +159,23 @@ async function hideProductHistoryEntry({ productId, saleDate, userId } = {}) {
 }
 
 async function getMonthlyProductSales(year) {
+  const { ensureBarOrderTables } = require('./barOrder.model');
+  const { ensureBarTransactionsSchema } = require('./barTransaction.model');
+  await ensureBarOrderTables();
+  await ensureBarTransactionsSchema();
   const startDate = `${year}-01-01 00:00:00`;
   const endDate = `${year + 1}-01-01 00:00:00`;
   const [rows] = await pool.query(
     `SELECT
-       bt.product_id,
+       s.product_id,
        bp.nom AS produit,
        COALESCE(bp.categorie, 'Autre') AS categorie,
-       MONTH(bt.created_at) AS mois,
-       SUM(bt.quantite) AS quantite_totale
-     FROM bar_transactions bt
-     INNER JOIN bar_products bp ON bp.id = bt.product_id
-     WHERE bt.statut = 'PAYEE'
-       AND bt.created_at >= ? AND bt.created_at < ?
-     GROUP BY bt.product_id, bp.nom, COALESCE(bp.categorie, 'Autre'), MONTH(bt.created_at)
+       MONTH(s.sale_at) AS mois,
+       SUM(s.quantite) AS quantite_totale
+     FROM (${barSalesUnionSql}) s
+     INNER JOIN bar_products bp ON bp.id = s.product_id
+     WHERE s.sale_at >= ? AND s.sale_at < ?
+     GROUP BY s.product_id, bp.nom, COALESCE(bp.categorie, 'Autre'), MONTH(s.sale_at)
      ORDER BY bp.nom, mois`,
     [startDate, endDate]
   );
