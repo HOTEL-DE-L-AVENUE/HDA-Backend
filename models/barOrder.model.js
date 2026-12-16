@@ -321,6 +321,7 @@ async function listBarHistory() {
     creator_nom: order.creator_nom || null,
     creator_prenom: order.creator_prenom || null,
     created_at: order.created_at,
+    paid_at: order.paid_at,
     cloture_at: order.cloture_at,
     hotel_reservation_id: order.hotel_reservation_id ?? null,
     room_id: order.room_id ?? null,
