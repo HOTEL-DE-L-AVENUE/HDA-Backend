@@ -122,6 +122,9 @@ async function ensureRestaurantSchema() {
       if (!orderItemColumns.some((column) => column.Field === 'statut_service')) {
         await pool.query("ALTER TABLE order_items ADD COLUMN statut_service VARCHAR(20) NOT NULL DEFAULT 'EN_ATTENTE'");
       }
+      if (!orderItemColumns.some((column) => column.Field === 'requires_preparation')) {
+        await pool.query('ALTER TABLE order_items ADD COLUMN requires_preparation TINYINT(1) NOT NULL DEFAULT 0');
+      }
 
       const [recipeItemColumns] = await pool.query('SHOW COLUMNS FROM recipe_items');
       if (!recipeItemColumns.some((column) => column.Field === 'unite')) {
@@ -339,7 +342,6 @@ const OrderItems = createCrudModel({
 // Une commande sort du stock du restaurant pour les plats suivis en stock et
 // pour chacun des ingrédients de leur recette.
 const RESTAURANT_LOCATION_ID = 2;
-
 function getOrderItemIdentity(item) {
   const sourceModule = String(item.source_module || 'RESTAURANT').toUpperCase();
   const productId = sourceModule === 'BAR'
@@ -398,8 +400,8 @@ async function insertRestaurantOrderItems(conn, orderId, items, previousItems = 
     await conn.query(
       `INSERT INTO order_items
         (order_id, product_id, quantite, prix_unitaire, cuisson, source_module, source_product_id,
-         product_nom, statut_cuisine, is_addition, statut_service)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+         product_nom, statut_cuisine, is_addition, statut_service, requires_preparation)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       [
         orderId,
         sourceModule === 'BAR' ? null : item.product_id,
@@ -412,6 +414,7 @@ async function insertRestaurantOrderItems(conn, orderId, items, previousItems = 
         statutCuisine,
         Number(isAddition),
         statutService,
+        Number(envoyerEnCuisine),
       ]
     );
   }
@@ -865,7 +868,8 @@ async function updateOrderWithItems({ orderId, clientId, tableId, items, notes, 
     // Seul l'écart entre l'ancienne et la nouvelle commande passe dans le stock.
     const [previousItems] = await conn.query(
       `SELECT oi.product_id, oi.quantite, oi.prix_unitaire, oi.cuisson, oi.source_module, oi.source_product_id,
-              p.envoyer_en_cuisine, oi.statut_cuisine, oi.statut_service
+              GREATEST(COALESCE(oi.requires_preparation, 0), COALESCE(p.envoyer_en_cuisine, 0)) AS envoyer_en_cuisine,
+              oi.statut_cuisine, oi.statut_service
          FROM order_items oi
          LEFT JOIN products p ON p.id = oi.product_id
         WHERE oi.order_id = ?`,
@@ -990,7 +994,7 @@ async function updateOrderWithItems({ orderId, clientId, tableId, items, notes, 
     const [orders] = await conn.query('SELECT * FROM orders WHERE id = ?', [orderId]);
     const [orderItems] = await conn.query(
       `SELECT oi.*, COALESCE(oi.product_nom, p.nom, bp.nom) AS product_nom,
-              COALESCE(p.envoyer_en_cuisine, 0) AS envoyer_en_cuisine,
+              GREATEST(COALESCE(oi.requires_preparation, 0), COALESCE(p.envoyer_en_cuisine, 0)) AS envoyer_en_cuisine,
               COALESCE(oi.statut_cuisine, 'EN_ATTENTE') AS statut_cuisine
          FROM order_items oi
        LEFT JOIN products p ON p.id = oi.product_id
@@ -1018,7 +1022,7 @@ async function orderWithItems(orderId) {
   if (!orderRows[0]) return null;
   const [items] = await pool.query(
     `SELECT oi.*, COALESCE(oi.product_nom, p.nom, bp.nom) AS product_nom,
-            COALESCE(p.envoyer_en_cuisine, 0) AS envoyer_en_cuisine,
+            GREATEST(COALESCE(oi.requires_preparation, 0), COALESCE(p.envoyer_en_cuisine, 0)) AS envoyer_en_cuisine,
             COALESCE(oi.statut_cuisine, 'EN_ATTENTE') AS statut_cuisine
        FROM order_items oi
      LEFT JOIN products p ON p.id = oi.product_id
@@ -1231,8 +1235,9 @@ async function getKitchenOrders() {
         AND EXISTS (
           SELECT 1
             FROM order_items oi
-            JOIN products p ON p.id = oi.product_id AND p.envoyer_en_cuisine = 1
+            LEFT JOIN products p ON p.id = oi.product_id
            WHERE oi.order_id = o.id
+             AND (COALESCE(oi.requires_preparation, 0) = 1 OR COALESCE(p.envoyer_en_cuisine, 0) = 1)
              AND COALESCE(oi.statut_cuisine, 'EN_ATTENTE') <> 'PRETE'
         )
       ORDER BY o.created_at ASC, o.id ASC`
@@ -1248,7 +1253,9 @@ async function markRestaurantKitchenItemReady(itemId) {
   await ensureRestaurantSchema();
   return withTransaction(async (conn) => {
     const [[item]] = await conn.query(
-      `SELECT oi.id, oi.order_id, p.envoyer_en_cuisine, oi.statut_cuisine,
+      `SELECT oi.id, oi.order_id,
+              GREATEST(COALESCE(oi.requires_preparation, 0), COALESCE(p.envoyer_en_cuisine, 0)) AS envoyer_en_cuisine,
+              oi.statut_cuisine,
               o.statut AS order_status
          FROM order_items oi
          JOIN orders o ON o.id = oi.order_id
@@ -1276,8 +1283,10 @@ async function markRestaurantKitchenItemReady(itemId) {
     const [[remaining]] = await conn.query(
       `SELECT COUNT(*) AS total
          FROM order_items oi
-         JOIN products p ON p.id = oi.product_id AND p.envoyer_en_cuisine = 1
-        WHERE oi.order_id = ? AND COALESCE(oi.statut_cuisine, 'EN_ATTENTE') <> 'PRETE'`,
+         LEFT JOIN products p ON p.id = oi.product_id
+         WHERE oi.order_id = ?
+           AND (COALESCE(oi.requires_preparation, 0) = 1 OR COALESCE(p.envoyer_en_cuisine, 0) = 1)
+           AND COALESCE(oi.statut_cuisine, 'EN_ATTENTE') <> 'PRETE'`,
       [item.order_id]
     );
     let orderStatus = String(item.order_status).toUpperCase();
@@ -1305,7 +1314,8 @@ async function updateRestaurantOrderItemStatus(itemId, nextItemStatus, actor) {
   return withTransaction(async (conn) => {
     const [[item]] = await conn.query(
       `SELECT oi.id, oi.order_id, oi.statut_cuisine, oi.statut_service,
-              COALESCE(p.envoyer_en_cuisine, 0) AS requires_preparation, o.statut AS order_status
+              GREATEST(COALESCE(oi.requires_preparation, 0), COALESCE(p.envoyer_en_cuisine, 0)) AS requires_preparation,
+              o.statut AS order_status
          FROM order_items oi
          JOIN orders o ON o.id = oi.order_id
          LEFT JOIN products p ON p.id = oi.product_id
@@ -1330,8 +1340,8 @@ async function updateRestaurantOrderItemStatus(itemId, nextItemStatus, actor) {
     }
     const [[summary]] = await conn.query(
       `SELECT COUNT(*) AS total,
-              SUM(CASE WHEN COALESCE(p.envoyer_en_cuisine, 0) = 1 THEN 1 ELSE 0 END) AS prepared_count,
-              SUM(CASE WHEN COALESCE(p.envoyer_en_cuisine, 0) = 1 AND COALESCE(oi.statut_cuisine, 'EN_ATTENTE') <> 'PRETE' THEN 1 ELSE 0 END) AS pending_preparation,
+              SUM(CASE WHEN GREATEST(COALESCE(oi.requires_preparation, 0), COALESCE(p.envoyer_en_cuisine, 0)) = 1 THEN 1 ELSE 0 END) AS prepared_count,
+              SUM(CASE WHEN GREATEST(COALESCE(oi.requires_preparation, 0), COALESCE(p.envoyer_en_cuisine, 0)) = 1 AND COALESCE(oi.statut_cuisine, 'EN_ATTENTE') <> 'PRETE' THEN 1 ELSE 0 END) AS pending_preparation,
               SUM(CASE WHEN oi.statut_service <> 'SERVIE' THEN 1 ELSE 0 END) AS pending_service
          FROM order_items oi
          LEFT JOIN products p ON p.id = oi.product_id
