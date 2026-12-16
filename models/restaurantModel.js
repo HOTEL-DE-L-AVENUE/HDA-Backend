@@ -1301,6 +1301,9 @@ async function updateRestaurantOrderItemStatus(itemId, nextItemStatus, actor) {
       throw ApiError.conflict('Démarrez d’abord la commande avant de traiter ses articles.');
     }
     const requiresPreparation = Boolean(Number(item.requires_preparation));
+    if (status === 'PRETE' && requiresPreparation && ['caisse', 'caissier'].includes(role)) {
+      throw ApiError.forbidden('Cet article doit être marqué prêt depuis la file de cuisine.');
+    }
     if (status === 'SERVIE' && requiresPreparation && String(item.statut_cuisine).toUpperCase() !== 'PRETE') {
       throw ApiError.conflict('Marquez d’abord cet article comme prêt.');
     }

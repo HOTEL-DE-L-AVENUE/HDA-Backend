@@ -1,5 +1,6 @@
 // controllers/restaurantController.js
 const resto = require('../models/restaurantModel');
+const barOrders = require('../models/barOrder.model');
 const { createCrudController } = require('./controllerFactory');
 const ApiError = require('../utils/ApiError');
 const { convertQuantity } = require('../utils/unitConversion');
@@ -1467,7 +1468,8 @@ async function updateOrderStatusHandler(req, res) {
 }
 
 async function kitchenOrdersHandler(req, res) {
-  return ok(res, await resto.getKitchenOrders());
+  const [restaurantOrders, barKitchenOrders] = await Promise.all([resto.getKitchenOrders(), barOrders.getBarKitchenOrders()]);
+  return ok(res, [...restaurantOrders, ...barKitchenOrders].sort((a, b) => new Date(a.created_at) - new Date(b.created_at)));
 }
 
 async function markKitchenOrderItemReadyHandler(req, res) {
@@ -1475,6 +1477,8 @@ async function markKitchenOrderItemReadyHandler(req, res) {
   if (!Number.isSafeInteger(itemId) || itemId < 1) {
     throw ApiError.badRequest('Identifiant d’article invalide.');
   }
+  const sourceModule = String(req.query?.module || 'RESTAURANT').toUpperCase();
+  if (sourceModule === 'BAR') return ok(res, await barOrders.markBarKitchenItemReady(itemId));
   return ok(res, await resto.markRestaurantKitchenItemReady(itemId));
 }
 

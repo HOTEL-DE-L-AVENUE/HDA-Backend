@@ -890,6 +890,9 @@ async function updateBarOrderItemStatus(itemId, statut, actor = null) {
       throw ApiError.conflict('Démarrez d’abord la commande avant de traiter ses articles.');
     }
     const requiresPreparation = Boolean(Number(item.requires_preparation));
+    if (String(statut).toUpperCase() === 'PRETE' && requiresPreparation && ['caisse', 'caissier'].includes(role)) {
+      throw ApiError.forbidden('Cet article doit être marqué prêt depuis la file de cuisine.');
+    }
     const currentItemStatus = String(item.statut_traitement || 'EN_ATTENTE').toUpperCase();
     if (statut === 'SERVIE' && requiresPreparation && currentItemStatus !== 'PRETE') {
       throw ApiError.conflict('Marquez d’abord cet article comme prêt.');
@@ -909,6 +912,73 @@ async function updateBarOrderItemStatus(itemId, statut, actor = null) {
     else if (Number(summary.prepared_count || 0) > 0 && Number(summary.pending_preparation || 0) === 0) nextOrderStatus = 'PRETE';
     await conn.query('UPDATE bar_orders SET statut = ? WHERE id = ?', [nextOrderStatus, item.order_id]);
     return { order_id: Number(item.order_id), item_id: Number(item.id), item_status: statut, statut: nextOrderStatus };
+  });
+}
+
+async function getBarKitchenOrders() {
+  await ensureBarOrderTables();
+  const [rows] = await pool.query(
+    `SELECT bo.id, bo.table_id, bo.client_name, bo.statut, bo.created_at,
+            bo.observation, bo.created_by,
+            u.nom AS creator_nom, u.prenom AS creator_prenom,
+            bt.numero AS table_numero
+       FROM bar_orders bo
+       LEFT JOIN users u ON u.id_admin = bo.created_by
+       LEFT JOIN bar_tables bt ON bt.id = bo.table_id
+      WHERE bo.statut IN ('EN_PREPARATION', 'PRETE')
+        AND EXISTS (SELECT 1 FROM bar_order_items i
+                     WHERE i.order_id = bo.id AND i.requires_preparation = 1
+                       AND i.statut_traitement <> 'PRETE')
+      ORDER BY bo.created_at ASC, bo.id ASC`
+  );
+  if (!rows.length) return [];
+  const [items] = await pool.query(
+    'SELECT * FROM bar_order_items WHERE order_id IN (?) AND requires_preparation = 1 ORDER BY id ASC',
+    [rows.map((row) => row.id)]
+  );
+  const byOrder = new Map();
+  for (const item of items) {
+    const list = byOrder.get(Number(item.order_id)) || [];
+    list.push({
+      id: Number(item.id), product_id: item.source_product_id == null ? null : Number(item.source_product_id),
+      product_nom: item.nom || 'Article', quantite: Number(item.quantite || 1),
+      statut_cuisine: item.statut_traitement || 'EN_ATTENTE', source_module: 'BAR',
+    });
+    byOrder.set(Number(item.order_id), list);
+  }
+  return rows.map((order) => ({
+    ...order, id: Number(order.id), source_module: 'BAR', statut: order.statut,
+    creator_name: `${order.creator_prenom || ''} ${order.creator_nom || ''}`.trim() || 'Utilisateur inconnu',
+    items: byOrder.get(Number(order.id)) || [],
+  }));
+}
+
+async function markBarKitchenItemReady(itemId) {
+  await ensureBarOrderTables();
+  return withTransaction(async (conn) => {
+    const [[item]] = await conn.query(
+      `SELECT i.id, i.order_id, i.requires_preparation, i.statut_traitement, o.statut AS order_status
+         FROM bar_order_items i JOIN bar_orders o ON o.id = i.order_id
+        WHERE i.id = ? LIMIT 1 FOR UPDATE`, [itemId]
+    );
+    if (!item) throw ApiError.notFound('Article de cuisine introuvable.');
+    if (!Boolean(Number(item.requires_preparation))) throw ApiError.forbidden('Cet article n’est pas destiné à la cuisine.');
+    if (!['EN_PREPARATION', 'PRETE'].includes(String(item.order_status).toUpperCase())) {
+      throw ApiError.conflict('La commande doit d’abord être démarrée.');
+    }
+    if (item.statut_traitement !== 'PRETE') {
+      await conn.query("UPDATE bar_order_items SET statut_traitement = 'PRETE' WHERE id = ?", [item.id]);
+    }
+    const [[remaining]] = await conn.query(
+      "SELECT COUNT(*) AS total FROM bar_order_items WHERE order_id = ? AND requires_preparation = 1 AND statut_traitement <> 'PRETE'",
+      [item.order_id]
+    );
+    let status = String(item.order_status).toUpperCase();
+    if (Number(remaining.total) === 0 && status === 'EN_PREPARATION') {
+      await conn.query("UPDATE bar_orders SET statut = 'PRETE' WHERE id = ?", [item.order_id]);
+      status = 'PRETE';
+    }
+    return { order_id: Number(item.order_id), item_id: Number(item.id), statut: status, already_ready: item.statut_traitement === 'PRETE' };
   });
 }
 
@@ -1094,5 +1164,7 @@ module.exports = {
   deleteBarOrder,
   updateBarOrderStatus,
   updateBarOrderItemStatus,
+  getBarKitchenOrders,
+  markBarKitchenItemReady,
   closeAllBarOrders,
 };
