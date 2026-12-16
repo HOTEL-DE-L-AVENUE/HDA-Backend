@@ -227,9 +227,34 @@ async function listTransactionsHandler(req, res) {
        )
      ORDER BY t.created_at DESC LIMIT 50`
   );
-  const orderIds = [...new Set(rows.map((row) => Number(row.order_id)).filter((id) => id > 0))];
+  // Les plats du Restaurant ajoutés à une commande Bar sont stockés dans
+  // bar_order_items, pas dans bar_transactions (qui ne suit que le stock Bar).
+  // Ils doivent quand même apparaître dans les ventes Bar après encaissement.
+  const [restaurantItems] = await pool.query(
+    `SELECT -i.id AS id, i.order_id, i.source_product_id AS product_id,
+            i.quantite, i.prix AS prix_unitaire, bo.created_at,
+            i.nom, 'Restaurant' AS categorie, bo.client_name,
+            bo.moyen_paiement, bt.numero AS table_numero,
+            u.nom AS creator_nom, u.prenom AS creator_prenom
+       FROM bar_order_items i
+       JOIN bar_orders bo ON bo.id = i.order_id
+       LEFT JOIN bar_tables bt ON bt.id = bo.table_id
+       LEFT JOIN users u ON u.id_admin = bo.created_by
+      WHERE i.source_module = 'RESTAURANT'
+        AND bo.statut = 'ENCAISSEE'
+        AND NOT EXISTS (
+          SELECT 1 FROM bar_history_exclusions hidden
+           WHERE hidden.entry_type = 'cash_order'
+             AND hidden.entry_key = CAST(bo.id AS CHAR)
+        )
+      ORDER BY bo.created_at DESC LIMIT 50`
+  );
+  const transactionRows = [...rows, ...restaurantItems]
+    .sort((a, b) => new Date(b.created_at).getTime() - new Date(a.created_at).getTime())
+    .slice(0, 50);
+  const orderIds = [...new Set(transactionRows.map((row) => Number(row.order_id)).filter((id) => id > 0))];
   const paymentsByOrder = await listBarOrderPayments(orderIds);
-  return ok(res, rows.map((row) => ({
+  return ok(res, transactionRows.map((row) => ({
     ...row,
     payments: paymentsByOrder.get(Number(row.order_id)) || [],
   })));

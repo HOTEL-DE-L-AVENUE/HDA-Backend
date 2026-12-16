@@ -922,7 +922,7 @@ async function updateBarOrderItemStatus(itemId, statut, actor = null) {
       throw ApiError.conflict('Démarrez d’abord la commande avant de traiter ses articles.');
     }
     const requiresPreparation = Boolean(Number(item.requires_preparation));
-    if (String(statut).toUpperCase() === 'PRETE' && requiresPreparation && ['caisse', 'caissier', 'barman'].includes(role)) {
+    if (String(statut).toUpperCase() === 'PRETE' && requiresPreparation && ['caisse', 'caissier'].includes(role)) {
       throw ApiError.forbidden('Cet article doit être marqué prêt depuis la file de cuisine.');
     }
     const currentItemStatus = String(item.statut_traitement || 'EN_ATTENTE').toUpperCase();
