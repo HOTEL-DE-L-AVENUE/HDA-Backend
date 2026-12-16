@@ -292,14 +292,28 @@ async function monthlyMaps(month) {
   }
   const barTotals = new Map();
   for (const [key, rows] of barGroups) {
-    barTotals.set(key, aggregateMovements(rows, { salesFromLedger: false }));
+    // Comme pour le Restaurant, les ventes enregistrées dans le journal stock
+    // restent visibles après rechargement de l'inventaire.
+    barTotals.set(key, aggregateMovements(rows));
   }
   const [barSales] = await pool.query(
-    `SELECT product_id, SUM(quantite) AS ventes
-       FROM bar_transactions
-      WHERE statut <> 'ANNULEE'
-        AND DATE(created_at) >= ? AND DATE(created_at) < ?
-      GROUP BY product_id`,
+    `SELECT t.product_id, SUM(t.quantite) AS ventes
+       FROM bar_transactions t
+       LEFT JOIN bar_orders bo ON bo.id = t.order_id
+      WHERE COALESCE(t.statut, '') <> 'ANNULEE'
+        AND (bo.id IS NULL OR UPPER(bo.statut) <> 'ANNULEE')
+        AND DATE(t.created_at) >= ? AND DATE(t.created_at) < ?
+        AND NOT EXISTS (
+          SELECT 1 FROM bar_stock_movements m
+           WHERE m.source_module = 'VENTE_BAR'
+             AND m.reference_id = COALESCE(t.order_id, t.id)
+             AND m.product_id = t.product_id
+        )
+        AND (t.order_id IS NULL OR NOT EXISTS (
+          SELECT 1 FROM bar_order_items i
+           WHERE i.order_id = t.order_id AND i.source_product_id = t.product_id
+        ))
+      GROUP BY t.product_id`,
     [start, endExclusive]
   );
   for (const row of barSales) {
@@ -308,8 +322,8 @@ async function monthlyMaps(month) {
     totals.ventes += Number(row.ventes) || 0;
     barTotals.set(key, totals);
   }
-  // Rattrape les ventes Bar des commandes modernes dont les anciennes données
-  // n'ont pas de ligne dans bar_transactions (la commande reste la source).
+  // Les commandes Bar sont agrégées depuis leur snapshot d'articles. Le statut
+  // de la ligne bar_transactions ne doit pas pouvoir mettre leurs ventes à zéro.
   const [barOrderSales] = await pool.query(
     `SELECT i.source_product_id AS product_id, SUM(i.quantite) AS ventes
        FROM bar_order_items i
@@ -319,8 +333,10 @@ async function monthlyMaps(month) {
         AND DATE(bo.created_at) >= ? AND DATE(bo.created_at) < ?
         AND i.source_product_id IS NOT NULL
         AND NOT EXISTS (
-          SELECT 1 FROM bar_transactions bt
-           WHERE bt.order_id = i.order_id AND bt.product_id = i.source_product_id
+          SELECT 1 FROM bar_stock_movements m
+           WHERE m.source_module = 'VENTE_BAR'
+             AND m.reference_id = bo.id
+             AND m.product_id = i.source_product_id
         )
       GROUP BY i.source_product_id`,
     [start, endExclusive]

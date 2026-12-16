@@ -392,6 +392,7 @@ async function appendItemsToActiveBarOrder(tableId, items, actorRole = null, act
 async function createBarOrder({ clientName, tableId, nombrePersonnes = 1, moyenPaiement = 'ESPECES', observation = '', items, createdBy = null, hotelReservationId = null, roomId = null, roomGuestName = null, roomAccountPaid = false }) {
   await ensureBarOrderTables();
   await ensureBarTransactionsSchema();
+  await stockModel.ensureBarStockMovementsSchema();
 
   return withTransaction(async (conn) => {
     if (tableId) {
@@ -535,6 +536,7 @@ async function createBarOrder({ clientName, tableId, nombrePersonnes = 1, moyenP
 async function updateBarOrder(id, { clientName, tableId, nombrePersonnes = 1, moyenPaiement = 'ESPECES', observation = '', items, createdBy, actorRole = null, actorUserId = null, appendOnly = false, hotelReservationId = null, roomId = null, roomGuestName = null, roomAccountPaid = false }) {
   await ensureBarOrderTables();
   await ensureBarTransactionsSchema();
+  await stockModel.ensureBarStockMovementsSchema();
 
   return withTransaction(async (conn) => {
     const [orders] = await conn.query('SELECT * FROM bar_orders WHERE id = ? FOR UPDATE', [id]);
@@ -1191,6 +1193,14 @@ async function updateBarOrderStatus(id, statut, moyenPaiement, actor = null) {
 async function closeAllBarOrders(orderIds = []) {
   await ensureBarOrderTables();
   await ensureBarTransactionsSchema();
+  const [financialColumns] = await pool.query('SHOW COLUMNS FROM financial_transactions');
+  const existingFinancialColumns = new Set(financialColumns.map((column) => column.Field));
+  if (!existingFinancialColumns.has('cloturee')) {
+    await pool.query('ALTER TABLE financial_transactions ADD COLUMN cloturee TINYINT(1) NOT NULL DEFAULT 0 AFTER statut_sync');
+  }
+  if (!existingFinancialColumns.has('cloture_at')) {
+    await pool.query('ALTER TABLE financial_transactions ADD COLUMN cloture_at DATETIME NULL AFTER cloturee');
+  }
 
   return withTransaction(async (conn) => {
     const targetIds = [...new Set(orderIds.map(Number))];
@@ -1206,6 +1216,16 @@ async function closeAllBarOrders(orderIds = []) {
     }
     if (targetIds.length > 0) {
       await conn.query("UPDATE bar_orders SET statut = 'CLOTUREE', cloture_at = NOW() WHERE id IN (?) AND statut = 'ENCAISSEE'", [targetIds]);
+      // Reset the active Bar cash register totals while preserving the closed
+      // movements for the financial history and global reports.
+      await conn.query(
+        `UPDATE financial_transactions
+            SET cloturee = 1, cloture_at = NOW()
+          WHERE UPPER(COALESCE(module, '')) = 'BAR'
+            AND reference_id IN (?)
+            AND (cloturee = 0 OR cloturee IS NULL)`,
+        [targetIds]
+      );
     }
     return { closed_orders: targetIds.length, archived: true };
   });
