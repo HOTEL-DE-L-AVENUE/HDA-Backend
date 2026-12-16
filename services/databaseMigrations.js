@@ -257,6 +257,26 @@ const migrations = [
     id: '20261210_normalize_bar_history_labels',
     up: () => normalizeHistoricalBarLabels(),
   },
+  {
+    id: '20261216_restore_hidden_bar_inventory',
+    up: async () => {
+      // Restore inventory visibility only. Transaction history exclusions are
+      // intentionally left unchanged.
+      const [productHistoryTables] = await pool.query("SHOW TABLES LIKE 'bar_product_history_exclusions'");
+      if (productHistoryTables.length) await pool.query('DELETE FROM bar_product_history_exclusions');
+    },
+  },
+  {
+    id: '20261216_restore_hidden_bar_cash_history',
+    up: async () => {
+      // Restore archived Bar sales in cashier transactions and history. Keep
+      // room-charge exclusions, which are managed independently.
+      const [historyTables] = await pool.query("SHOW TABLES LIKE 'bar_history_exclusions'");
+      if (historyTables.length) {
+        await pool.query("DELETE FROM bar_history_exclusions WHERE entry_type = 'cash_order'");
+      }
+    },
+  },
 ];
 
 async function runDatabaseMigrations() {
