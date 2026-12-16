@@ -199,8 +199,8 @@ async function recordBarOrderPayments({ orderId, payments, user }) {
     const orderMethod = Number(methods.total_methods) > 1 ? 'MIXTE' : methods.single_method;
     if (nextBalance === 0) {
       await conn.query(
-        'UPDATE bar_orders SET statut = ?, moyen_paiement = ? WHERE id = ?',
-        ['ENCAISSEE', orderMethod, orderId]
+        'UPDATE bar_orders SET statut = ?, moyen_paiement = ?, paid_at = NOW(), paid_by = ? WHERE id = ?',
+        ['ENCAISSEE', orderMethod, actorId, orderId]
       );
       await conn.query("UPDATE bar_transactions SET statut = 'PAYEE' WHERE order_id = ?", [orderId]);
       if (order.table_id) {
@@ -215,7 +215,7 @@ async function recordBarOrderPayments({ orderId, payments, user }) {
         }
       }
     } else {
-      await conn.query('UPDATE bar_orders SET moyen_paiement = ? WHERE id = ?', [orderMethod, orderId]);
+      await conn.query('UPDATE bar_orders SET moyen_paiement = ?, paid_at = NOW(), paid_by = ? WHERE id = ?', [orderMethod, actorId, orderId]);
     }
 
     return {

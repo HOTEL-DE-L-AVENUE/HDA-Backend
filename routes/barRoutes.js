@@ -125,7 +125,7 @@ router.get('/orders/active-by-table/:tableId', ctrl.activeOrderByTableHandler);
 router.post('/orders', createOrderRoles, ctrl.createBarOrderHandler);
 router.post('/orders/active-table/:tableId/items', createOrderRoles, ctrl.appendActiveTableItemsHandler);
 router.put('/orders/:id', orderRoles, ctrl.updateBarOrderHandler);
-router.put('/orders/items/:itemId/status', requireRole('admin', 'caisse', 'caissier'), ctrl.updateBarOrderItemStatusHandler);
+router.put('/orders/items/:itemId/status', requireRole('admin', 'caisse', 'caissier', 'barman'), ctrl.updateBarOrderItemStatusHandler);
 router.put('/orders/:id/status', orderStatusRoles, ctrl.updateBarOrderStatusHandler);
 router.get('/orders/:id/payments', cashierRoles, ctrl.getBarOrderPaymentsHandler);
 router.post('/orders/:id/payments', cashierRoles, ctrl.recordBarOrderPaymentsHandler);

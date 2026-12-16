@@ -138,6 +138,9 @@ async function ensureBarOrderTables() {
   if (!existingItemColumns.has('statut_traitement')) {
     await pool.query("ALTER TABLE bar_order_items ADD COLUMN statut_traitement VARCHAR(20) NOT NULL DEFAULT 'EN_ATTENTE' AFTER requires_preparation");
   }
+  for (const [name, definition] of [['ready_at', 'DATETIME NULL'], ['ready_by', 'BIGINT UNSIGNED NULL'], ['served_at', 'DATETIME NULL'], ['served_by', 'BIGINT UNSIGNED NULL']]) {
+    if (!existingItemColumns.has(name)) await pool.query(`ALTER TABLE bar_order_items ADD COLUMN ${name} ${definition}`);
+  }
 
   const [columns] = await pool.query('SHOW COLUMNS FROM bar_orders');
   const existing = new Set(columns.map((column) => column.Field));
@@ -170,6 +173,9 @@ async function ensureBarOrderTables() {
   if (!existing.has('room_account_paid')) {
     await pool.query('ALTER TABLE bar_orders ADD COLUMN room_account_paid BOOLEAN NOT NULL DEFAULT FALSE AFTER room_guest_name');
   }
+  for (const [name, definition] of [['started_at', 'DATETIME NULL'], ['started_by', 'BIGINT UNSIGNED NULL'], ['paid_at', 'DATETIME NULL'], ['paid_by', 'BIGINT UNSIGNED NULL']]) {
+    if (!existing.has(name)) await pool.query(`ALTER TABLE bar_orders ADD COLUMN ${name} ${definition}`);
+  }
   const [indexes] = await pool.query('SHOW INDEX FROM bar_orders WHERE Key_name = ?', ['idx_bar_orders_hotel_room']);
   if (!indexes.length) {
     await pool.query('ALTER TABLE bar_orders ADD INDEX idx_bar_orders_hotel_room (hotel_reservation_id, room_id, room_account_paid)');
@@ -184,9 +190,13 @@ async function listBarOrders({ createdBy, user } = {}) {
   if (hasCreatorFilter) whereValues.push(createdBy);
   const creatorPredicate = hasCreatorFilter ? ' AND bo.created_by = ?' : '';
   const [orders] = await pool.query(
-    `SELECT bo.*, u.nom AS creator_nom, u.prenom AS creator_prenom, u.role AS creator_role
+    `SELECT bo.*, u.nom AS creator_nom, u.prenom AS creator_prenom, u.role AS creator_role,
+            su.nom AS started_by_nom, su.prenom AS started_by_prenom,
+            pu.nom AS paid_by_nom, pu.prenom AS paid_by_prenom
        FROM bar_orders bo
        LEFT JOIN users u ON u.id_admin = bo.created_by
+       LEFT JOIN users su ON su.id_admin = bo.started_by
+       LEFT JOIN users pu ON pu.id_admin = bo.paid_by
       WHERE bo.statut <> 'CLOTUREE' AND (${visibility.sql})${creatorPredicate}
       ORDER BY bo.created_at DESC`,
     whereValues
@@ -195,9 +205,13 @@ async function listBarOrders({ createdBy, user } = {}) {
   if (!orderIds.length) return [];
 
   const [items] = await pool.query(
-    `SELECT i.*, GREATEST(COALESCE(i.requires_preparation, 0), COALESCE(p.envoyer_en_cuisine, 0)) AS kitchen_required
+    `SELECT i.*, ru.nom AS ready_by_nom, ru.prenom AS ready_by_prenom,
+            vu.nom AS served_by_nom, vu.prenom AS served_by_prenom,
+            GREATEST(COALESCE(i.requires_preparation, 0), COALESCE(p.envoyer_en_cuisine, 0)) AS kitchen_required
        FROM bar_order_items i
        LEFT JOIN products p ON p.id = i.source_product_id AND i.source_module = 'RESTAURANT'
+       LEFT JOIN users ru ON ru.id_admin = i.ready_by
+       LEFT JOIN users vu ON vu.id_admin = i.served_by
       WHERE i.order_id IN (?) ORDER BY i.id ASC`,
     [orderIds]
   );
@@ -231,6 +245,12 @@ async function listBarOrders({ createdBy, user } = {}) {
       creator_prenom: order.creator_prenom || null,
       creator_role: order.creator_role || null,
       created_at: order.created_at,
+      started_at: order.started_at,
+      started_by_nom: order.started_by_nom,
+      started_by_prenom: order.started_by_prenom,
+      paid_at: order.paid_at,
+      paid_by_nom: order.paid_by_nom,
+      paid_by_prenom: order.paid_by_prenom,
       hotel_reservation_id: order.hotel_reservation_id ?? null,
       room_id: order.room_id ?? null,
       room_guest_name: order.room_guest_name || null,
@@ -245,6 +265,12 @@ async function listBarOrders({ createdBy, user } = {}) {
         is_addition: Boolean(Number(item.is_addition)),
         requires_preparation: Boolean(Number(item.kitchen_required ?? item.requires_preparation)),
         statut_traitement: item.statut_traitement || 'EN_ATTENTE',
+        ready_at: item.ready_at,
+        ready_by_nom: item.ready_by_nom,
+        ready_by_prenom: item.ready_by_prenom,
+        served_at: item.served_at,
+        served_by_nom: item.served_by_nom,
+        served_by_prenom: item.served_by_prenom,
       })),
     };
   });
@@ -874,8 +900,8 @@ async function deleteBarOrder(id) {
 async function updateBarOrderItemStatus(itemId, statut, actor = null) {
   await ensureBarOrderTables();
   const role = String(actor?.role || '').toLowerCase();
-  if (!['admin', 'super_admin', 'superadmin', 'super admin', 'caisse', 'caissier'].includes(role)) {
-    throw ApiError.forbidden('Seule la caisse peut mettre à jour la préparation et le service des articles.');
+  if (!['admin', 'super_admin', 'superadmin', 'super admin', 'caisse', 'caissier', 'barman'].includes(role)) {
+    throw ApiError.forbidden('Le barman, la caisse ou l’administrateur peut mettre à jour la préparation et le service des articles.');
   }
   if (!['PRETE', 'SERVIE'].includes(String(statut).toUpperCase())) {
     throw ApiError.badRequest('Statut d’article invalide.');
@@ -896,14 +922,17 @@ async function updateBarOrderItemStatus(itemId, statut, actor = null) {
       throw ApiError.conflict('Démarrez d’abord la commande avant de traiter ses articles.');
     }
     const requiresPreparation = Boolean(Number(item.requires_preparation));
-    if (String(statut).toUpperCase() === 'PRETE' && requiresPreparation && ['caisse', 'caissier'].includes(role)) {
+    if (String(statut).toUpperCase() === 'PRETE' && requiresPreparation && ['caisse', 'caissier', 'barman'].includes(role)) {
       throw ApiError.forbidden('Cet article doit être marqué prêt depuis la file de cuisine.');
     }
     const currentItemStatus = String(item.statut_traitement || 'EN_ATTENTE').toUpperCase();
     if (statut === 'SERVIE' && requiresPreparation && currentItemStatus !== 'PRETE') {
       throw ApiError.conflict('Marquez d’abord cet article comme prêt.');
     }
-    await conn.query('UPDATE bar_order_items SET statut_traitement = ? WHERE id = ?', [statut, item.id]);
+    const actorId = Number(actor?.id_admin ?? actor?.id) || null;
+    const timestampColumn = String(statut).toUpperCase() === 'PRETE' ? 'ready_at' : 'served_at';
+    const actorColumn = String(statut).toUpperCase() === 'PRETE' ? 'ready_by' : 'served_by';
+    await conn.query(`UPDATE bar_order_items SET statut_traitement = ?, ${timestampColumn} = NOW(), ${actorColumn} = ? WHERE id = ?`, [statut, actorId, item.id]);
 
     const [[summary]] = await conn.query(
       `SELECT COUNT(*) AS total,
@@ -943,9 +972,13 @@ async function getBarKitchenOrders() {
   );
   if (!rows.length) return [];
   const [items] = await pool.query(
-    `SELECT i.*, GREATEST(COALESCE(i.requires_preparation, 0), COALESCE(p.envoyer_en_cuisine, 0)) AS kitchen_required
+    `SELECT i.*, ru.nom AS ready_by_nom, ru.prenom AS ready_by_prenom,
+            vu.nom AS served_by_nom, vu.prenom AS served_by_prenom,
+            GREATEST(COALESCE(i.requires_preparation, 0), COALESCE(p.envoyer_en_cuisine, 0)) AS kitchen_required
        FROM bar_order_items i
        LEFT JOIN products p ON p.id = i.source_product_id AND i.source_module = 'RESTAURANT'
+       LEFT JOIN users ru ON ru.id_admin = i.ready_by
+       LEFT JOIN users vu ON vu.id_admin = i.served_by
       WHERE i.order_id IN (?)
         AND (i.requires_preparation = 1 OR COALESCE(p.envoyer_en_cuisine, 0) = 1)
       ORDER BY i.id ASC`,
@@ -968,7 +1001,7 @@ async function getBarKitchenOrders() {
   }));
 }
 
-async function markBarKitchenItemReady(itemId) {
+async function markBarKitchenItemReady(itemId, actor = null) {
   await ensureBarOrderTables();
   return withTransaction(async (conn) => {
     const [[item]] = await conn.query(
@@ -985,7 +1018,7 @@ async function markBarKitchenItemReady(itemId) {
       throw ApiError.conflict('Cette commande n’est plus en préparation.');
     }
     if (item.statut_traitement !== 'PRETE') {
-      await conn.query("UPDATE bar_order_items SET statut_traitement = 'PRETE' WHERE id = ?", [item.id]);
+      await conn.query("UPDATE bar_order_items SET statut_traitement = 'PRETE', ready_at = NOW(), ready_by = ? WHERE id = ?", [Number(actor?.id_admin ?? actor?.id) || null, item.id]);
     }
     const [[remaining]] = await conn.query(
       `SELECT COUNT(*) AS total
@@ -1118,7 +1151,9 @@ async function updateBarOrderStatus(id, statut, moyenPaiement, actor = null) {
 
     if (statut === 'ENCAISSEE') {
       const paymentValue = moyenPaiement || orders[0].moyen_paiement || 'ESPECES';
-      await conn.query('UPDATE bar_orders SET statut = ?, moyen_paiement = ? WHERE id = ?', [statut, paymentValue, id]);
+      await conn.query('UPDATE bar_orders SET statut = ?, moyen_paiement = ?, paid_at = NOW(), paid_by = ? WHERE id = ?', [statut, paymentValue, Number(actorUser?.id_admin ?? actorUser?.id) || null, id]);
+    } else if (statut === 'EN_PREPARATION') {
+      await conn.query('UPDATE bar_orders SET statut = ?, started_at = NOW(), started_by = ? WHERE id = ?', [statut, Number(actorUser?.id_admin ?? actorUser?.id) || null, id]);
     } else {
       await conn.query('UPDATE bar_orders SET statut = ? WHERE id = ?', [statut, id]);
     }

@@ -1448,8 +1448,12 @@ async function updateOrderStatusHandler(req, res) {
     }
     
     await conn.query(
-      'UPDATE orders SET statut = ? WHERE id = ?',
-      [updatedStatus, req.params.id]
+      statut === 'EN_COURS'
+        ? 'UPDATE orders SET statut = ?, started_at = NOW(), started_by = ? WHERE id = ?'
+        : 'UPDATE orders SET statut = ? WHERE id = ?',
+      statut === 'EN_COURS'
+        ? [updatedStatus, Number(req.user?.id_admin ?? req.user?.id) || null, req.params.id]
+        : [updatedStatus, req.params.id]
     );
     if (['PAYEE', 'PAYE', 'ANNULEE'].includes(String(updatedStatus).toUpperCase()) && order.table_id) {
       const [[activeOrder]] = await conn.query(
@@ -1478,8 +1482,8 @@ async function markKitchenOrderItemReadyHandler(req, res) {
     throw ApiError.badRequest('Identifiant d’article invalide.');
   }
   const sourceModule = String(req.query?.module || 'RESTAURANT').toUpperCase();
-  if (sourceModule === 'BAR') return ok(res, await barOrders.markBarKitchenItemReady(itemId));
-  return ok(res, await resto.markRestaurantKitchenItemReady(itemId));
+  if (sourceModule === 'BAR') return ok(res, await barOrders.markBarKitchenItemReady(itemId, req.user));
+  return ok(res, await resto.markRestaurantKitchenItemReady(itemId, req.user));
 }
 
 async function updateRestaurantOrderItemStatusHandler(req, res) {
@@ -1680,8 +1684,12 @@ async function processPaymentHandler(req, res) {
 
     const nouveauSolde = Math.max(0, soldeRestant - normalized.total);
     const nouveauStatut = getRestaurantPaymentStatus(order.statut, nouveauSolde);
-    if (nouveauStatut !== String(order.statut).toUpperCase()) {
-      await conn.query('UPDATE orders SET statut = ? WHERE id = ?', [nouveauStatut, order_id]);
+    if (nouveauSolde === 0) {
+      await conn.query('UPDATE orders SET statut = ?, paid_at = NOW(), paid_by = ? WHERE id = ?', [nouveauStatut, actorId, order_id]);
+    } else if (nouveauStatut !== String(order.statut).toUpperCase()) {
+      await conn.query('UPDATE orders SET statut = ?, paid_at = NOW(), paid_by = ? WHERE id = ?', [nouveauStatut, actorId, order_id]);
+    } else {
+      await conn.query('UPDATE orders SET paid_at = NOW(), paid_by = ? WHERE id = ?', [actorId, order_id]);
     }
     if (nouveauSolde === 0 && order.table_id) {
       const [[activeOrder]] = await conn.query(
