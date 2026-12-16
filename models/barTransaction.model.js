@@ -29,13 +29,14 @@ const BarTransactions = createCrudModel({
 });
 
 async function addTransaction({ session_id, product_id, quantite, prix_unitaire }) {
+  await ensureBarTransactionsSchema();
   const quantity = Number(quantite || 1);
   const unitPrice = Number(prix_unitaire);
   const conn = await pool.getConnection();
   try {
     await conn.beginTransaction();
     const [result] = await conn.query(
-      'INSERT INTO bar_transactions (session_id, product_id, quantite, prix_unitaire) VALUES (?, ?, ?, ?)',
+      "INSERT INTO bar_transactions (session_id, product_id, quantite, prix_unitaire, statut) VALUES (?, ?, ?, ?, 'PAYEE')",
       [session_id || null, product_id, quantity, unitPrice]
     );
     const transactionId = result.insertId;
