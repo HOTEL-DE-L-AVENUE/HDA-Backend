@@ -223,7 +223,7 @@ async function listTransactionsHandler(req, res) {
        JOIN bar_orders bo ON bo.id = i.order_id
        LEFT JOIN bar_tables bt ON bt.id = bo.table_id
        LEFT JOIN users u ON u.id_admin = bo.created_by
-      WHERE UPPER(bo.statut) IN ('ENCAISSEE', 'CLOTUREE', 'PAYEE')
+      WHERE UPPER(bo.statut) IN ('ENCAISSEE', 'PAYEE')
         AND NOT EXISTS (
           SELECT 1 FROM bar_history_exclusions hidden
            WHERE hidden.entry_type = 'cash_order'
@@ -243,7 +243,7 @@ async function listTransactionsHandler(req, res) {
        FROM bar_orders bo
        LEFT JOIN bar_tables bt ON bt.id = bo.table_id
        LEFT JOIN users u ON u.id_admin = bo.created_by
-      WHERE UPPER(bo.statut) IN ('ENCAISSEE', 'CLOTUREE', 'PAYEE')
+      WHERE UPPER(bo.statut) IN ('ENCAISSEE', 'PAYEE')
         AND NOT EXISTS (SELECT 1 FROM bar_order_items i WHERE i.order_id = bo.id)
         AND NOT EXISTS (
           SELECT 1 FROM bar_transactions t
@@ -273,6 +273,7 @@ async function listTransactionsHandler(req, res) {
           SELECT 1 FROM bar_order_items i WHERE i.order_id = t.order_id
         ))
       )
+        AND (t.order_id IS NULL OR UPPER(bo.statut) IN ('ENCAISSEE', 'PAYEE'))
         AND (t.order_id IS NULL OR NOT EXISTS (
           SELECT 1 FROM bar_history_exclusions hidden
            WHERE hidden.entry_type = 'cash_order'
@@ -297,7 +298,7 @@ async function listBarOrdersHandler(req, res) {
 }
 
 async function listBarHistoryHandler(req, res) {
-  return ok(res, await listBarHistory());
+  return ok(res, await listBarHistory({ includeClosed: req.query.includeClosed === 'true' }));
 }
 
 async function listBarHistoryExclusionsHandler(req, res) {

@@ -226,7 +226,10 @@ async function financialSummary() {
     ? `AND NOT EXISTS (
          SELECT 1 FROM bar_product_history_exclusions hidden_product
           WHERE hidden_product.product_id = bt.product_id
-            AND hidden_product.sale_date = DATE(bt.created_at)
+            AND hidden_product.sale_date = DATE(COALESCE(
+              (SELECT bo.created_at FROM bar_orders bo WHERE bo.id = bt.order_id LIMIT 1),
+              bt.created_at
+            ))
        )`
     : '';
   const [barTransactions] = await pool.query(
