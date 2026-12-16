@@ -195,7 +195,10 @@ async function listBarOrders({ createdBy, user } = {}) {
   if (!orderIds.length) return [];
 
   const [items] = await pool.query(
-    'SELECT * FROM bar_order_items WHERE order_id IN (?) ORDER BY id ASC',
+    `SELECT i.*, GREATEST(COALESCE(i.requires_preparation, 0), COALESCE(p.envoyer_en_cuisine, 0)) AS kitchen_required
+       FROM bar_order_items i
+       LEFT JOIN products p ON p.id = i.source_product_id AND i.source_module = 'RESTAURANT'
+      WHERE i.order_id IN (?) ORDER BY i.id ASC`,
     [orderIds]
   );
 
@@ -240,7 +243,7 @@ async function listBarOrders({ createdBy, user } = {}) {
         quantite: Number(item.quantite || 1),
         prix: Number(item.prix || 0),
         is_addition: Boolean(Number(item.is_addition)),
-        requires_preparation: Boolean(Number(item.requires_preparation)),
+        requires_preparation: Boolean(Number(item.kitchen_required ?? item.requires_preparation)),
         statut_traitement: item.statut_traitement || 'EN_ATTENTE',
       })),
     };
@@ -879,9 +882,12 @@ async function updateBarOrderItemStatus(itemId, statut, actor = null) {
   }
   return withTransaction(async (conn) => {
     const [[item]] = await conn.query(
-      `SELECT i.id, i.order_id, i.requires_preparation, i.statut_traitement, o.statut AS order_status
+      `SELECT i.id, i.order_id,
+              GREATEST(COALESCE(i.requires_preparation, 0), COALESCE(p.envoyer_en_cuisine, 0)) AS requires_preparation,
+              i.statut_traitement, o.statut AS order_status
          FROM bar_order_items i
          JOIN bar_orders o ON o.id = i.order_id
+         LEFT JOIN products p ON p.id = i.source_product_id AND i.source_module = 'RESTAURANT'
         WHERE i.id = ? LIMIT 1 FOR UPDATE`,
       [itemId]
     );
@@ -901,10 +907,12 @@ async function updateBarOrderItemStatus(itemId, statut, actor = null) {
 
     const [[summary]] = await conn.query(
       `SELECT COUNT(*) AS total,
-              SUM(CASE WHEN requires_preparation = 1 THEN 1 ELSE 0 END) AS prepared_count,
-              SUM(CASE WHEN requires_preparation = 1 AND statut_traitement <> 'PRETE' THEN 1 ELSE 0 END) AS pending_preparation,
-              SUM(CASE WHEN statut_traitement <> 'SERVIE' THEN 1 ELSE 0 END) AS pending_service
-         FROM bar_order_items WHERE order_id = ?`,
+              SUM(CASE WHEN GREATEST(COALESCE(i.requires_preparation, 0), COALESCE(p.envoyer_en_cuisine, 0)) = 1 THEN 1 ELSE 0 END) AS prepared_count,
+              SUM(CASE WHEN GREATEST(COALESCE(i.requires_preparation, 0), COALESCE(p.envoyer_en_cuisine, 0)) = 1 AND i.statut_traitement <> 'PRETE' THEN 1 ELSE 0 END) AS pending_preparation,
+              SUM(CASE WHEN i.statut_traitement <> 'SERVIE' THEN 1 ELSE 0 END) AS pending_service
+         FROM bar_order_items i
+         LEFT JOIN products p ON p.id = i.source_product_id AND i.source_module = 'RESTAURANT'
+        WHERE i.order_id = ?`,
       [item.order_id]
     );
     let nextOrderStatus = 'EN_PREPARATION';
@@ -925,15 +933,22 @@ async function getBarKitchenOrders() {
        FROM bar_orders bo
        LEFT JOIN users u ON u.id_admin = bo.created_by
        LEFT JOIN bar_tables bt ON bt.id = bo.table_id
-      WHERE bo.statut IN ('EN_PREPARATION', 'PRETE')
+      WHERE bo.statut NOT IN ('ENCAISSEE', 'CLOTUREE', 'ANNULEE')
         AND EXISTS (SELECT 1 FROM bar_order_items i
-                     WHERE i.order_id = bo.id AND i.requires_preparation = 1
+                     LEFT JOIN products p ON p.id = i.source_product_id AND i.source_module = 'RESTAURANT'
+                     WHERE i.order_id = bo.id
+                       AND (i.requires_preparation = 1 OR COALESCE(p.envoyer_en_cuisine, 0) = 1)
                        AND i.statut_traitement <> 'PRETE')
       ORDER BY bo.created_at ASC, bo.id ASC`
   );
   if (!rows.length) return [];
   const [items] = await pool.query(
-    'SELECT * FROM bar_order_items WHERE order_id IN (?) AND requires_preparation = 1 ORDER BY id ASC',
+    `SELECT i.*, GREATEST(COALESCE(i.requires_preparation, 0), COALESCE(p.envoyer_en_cuisine, 0)) AS kitchen_required
+       FROM bar_order_items i
+       LEFT JOIN products p ON p.id = i.source_product_id AND i.source_module = 'RESTAURANT'
+      WHERE i.order_id IN (?)
+        AND (i.requires_preparation = 1 OR COALESCE(p.envoyer_en_cuisine, 0) = 1)
+      ORDER BY i.id ASC`,
     [rows.map((row) => row.id)]
   );
   const byOrder = new Map();
@@ -957,20 +972,28 @@ async function markBarKitchenItemReady(itemId) {
   await ensureBarOrderTables();
   return withTransaction(async (conn) => {
     const [[item]] = await conn.query(
-      `SELECT i.id, i.order_id, i.requires_preparation, i.statut_traitement, o.statut AS order_status
+      `SELECT i.id, i.order_id,
+              GREATEST(COALESCE(i.requires_preparation, 0), COALESCE(p.envoyer_en_cuisine, 0)) AS requires_preparation,
+              i.statut_traitement, o.statut AS order_status
          FROM bar_order_items i JOIN bar_orders o ON o.id = i.order_id
+         LEFT JOIN products p ON p.id = i.source_product_id AND i.source_module = 'RESTAURANT'
         WHERE i.id = ? LIMIT 1 FOR UPDATE`, [itemId]
     );
     if (!item) throw ApiError.notFound('Article de cuisine introuvable.');
     if (!Boolean(Number(item.requires_preparation))) throw ApiError.forbidden('Cet article n’est pas destiné à la cuisine.');
-    if (!['EN_PREPARATION', 'PRETE'].includes(String(item.order_status).toUpperCase())) {
-      throw ApiError.conflict('La commande doit d’abord être démarrée.');
+    if (!['EN_ATTENTE', 'EN_PREPARATION', 'PRETE'].includes(String(item.order_status).toUpperCase())) {
+      throw ApiError.conflict('Cette commande n’est plus en préparation.');
     }
     if (item.statut_traitement !== 'PRETE') {
       await conn.query("UPDATE bar_order_items SET statut_traitement = 'PRETE' WHERE id = ?", [item.id]);
     }
     const [[remaining]] = await conn.query(
-      "SELECT COUNT(*) AS total FROM bar_order_items WHERE order_id = ? AND requires_preparation = 1 AND statut_traitement <> 'PRETE'",
+      `SELECT COUNT(*) AS total
+         FROM bar_order_items i
+         LEFT JOIN products p ON p.id = i.source_product_id AND i.source_module = 'RESTAURANT'
+        WHERE i.order_id = ?
+          AND (i.requires_preparation = 1 OR COALESCE(p.envoyer_en_cuisine, 0) = 1)
+          AND i.statut_traitement <> 'PRETE'`,
       [item.order_id]
     );
     let status = String(item.order_status).toUpperCase();
