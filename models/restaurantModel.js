@@ -722,7 +722,23 @@ async function syncBarDrinkStock(conn, fromItems, toItems, orderId, motif) {
   for (const id of new Set([...before.keys(), ...after.keys()])) {
     const delta = (after.get(id) || 0) - (before.get(id) || 0);
     if (!delta) continue;
-    const [[stock]] = await conn.query('SELECT quantite FROM bar_stock WHERE product_id = ? FOR UPDATE', [id]);
+    let [[stock]] = await conn.query('SELECT quantite FROM bar_stock WHERE product_id = ? FOR UPDATE', [id]);
+    // Lors d'une suppression/annulation (delta négatif), il faut pouvoir
+    // recréer la ligne de stock manquante pour ne pas bloquer la suppression.
+    // À la vente (delta positif), l'absence de stock reste une erreur.
+    if (!stock && delta < 0) {
+      const [[barProduct]] = await conn.query('SELECT id FROM bar_products WHERE id = ? LIMIT 1', [id]);
+      if (barProduct) {
+        await conn.query(
+          "INSERT IGNORE INTO bar_stock (product_id, quantite, seuil_minimum, unite) VALUES (?, 0, 5, 'unités')",
+          [id]
+        );
+        [[stock]] = await conn.query('SELECT quantite FROM bar_stock WHERE product_id = ? FOR UPDATE', [id]);
+      }
+    }
+    // Le produit peut avoir été supprimé du catalogue. Dans ce cas il n'y a
+    // plus de stock exploitable à recréditer et on laisse l'opération continuer.
+    if (!stock && delta < 0) continue;
     if (!stock) throw ApiError.badRequest(`Stock introuvable pour la boisson #${id}.`);
     const next = Number(stock.quantite) - delta;
     if (next < 0) throw ApiError.badRequest(`Stock insuffisant pour la boisson #${id}. Disponible : ${stock.quantite}.`);
