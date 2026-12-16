@@ -223,13 +223,38 @@ async function listTransactionsHandler(req, res) {
        JOIN bar_orders bo ON bo.id = i.order_id
        LEFT JOIN bar_tables bt ON bt.id = bo.table_id
        LEFT JOIN users u ON u.id_admin = bo.created_by
-      WHERE bo.statut IN ('ENCAISSEE', 'CLOTUREE')
+      WHERE UPPER(bo.statut) IN ('ENCAISSEE', 'CLOTUREE', 'PAYEE')
         AND NOT EXISTS (
           SELECT 1 FROM bar_history_exclusions hidden
            WHERE hidden.entry_type = 'cash_order'
              AND hidden.entry_key = CAST(bo.id AS CHAR)
         )
       ORDER BY bo.created_at DESC LIMIT 50`
+  );
+  // Même si une ancienne commande n'a plus ses lignes d'articles, son
+  // encaissement doit rester visible dans le journal à partir du total payé.
+  const [ordersWithoutItems] = await pool.query(
+    `SELECT -bo.id AS id, bo.id AS order_id, NULL AS product_id,
+            1 AS quantite, bo.montant_total AS prix_unitaire,
+            COALESCE(bo.paid_at, bo.created_at) AS created_at,
+            CONCAT('Commande Bar #', bo.id) AS nom, 'COMMANDE' AS categorie,
+            bo.client_name, bo.moyen_paiement, bt.numero AS table_numero,
+            u.nom AS creator_nom, u.prenom AS creator_prenom
+       FROM bar_orders bo
+       LEFT JOIN bar_tables bt ON bt.id = bo.table_id
+       LEFT JOIN users u ON u.id_admin = bo.created_by
+      WHERE UPPER(bo.statut) IN ('ENCAISSEE', 'CLOTUREE', 'PAYEE')
+        AND NOT EXISTS (SELECT 1 FROM bar_order_items i WHERE i.order_id = bo.id)
+        AND NOT EXISTS (
+          SELECT 1 FROM bar_transactions t
+           WHERE t.order_id = bo.id AND t.statut <> 'ANNULEE'
+        )
+        AND NOT EXISTS (
+          SELECT 1 FROM bar_history_exclusions hidden
+           WHERE hidden.entry_type = 'cash_order'
+             AND hidden.entry_key = CAST(bo.id AS CHAR)
+        )
+      ORDER BY COALESCE(bo.paid_at, bo.created_at) DESC LIMIT 50`
   );
   // Conserver aussi les anciennes ventes qui n'ont pas de snapshot dans
   // bar_order_items, sans dupliquer celles qui en ont un.
@@ -255,7 +280,7 @@ async function listTransactionsHandler(req, res) {
         ))
       ORDER BY t.created_at DESC LIMIT 50`
   );
-  const transactionRows = [...orderItems, ...legacyRows]
+  const transactionRows = [...orderItems, ...ordersWithoutItems, ...legacyRows]
     .sort((a, b) => new Date(b.created_at).getTime() - new Date(a.created_at).getTime())
     .slice(0, 50);
   const orderIds = [...new Set(transactionRows.map((row) => Number(row.order_id)).filter((id) => id > 0))];
