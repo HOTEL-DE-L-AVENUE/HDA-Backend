@@ -32,17 +32,9 @@ function normalizeRestaurantPayments(payments, balanceDue) {
   return { payments: normalized, total };
 }
 
-function canCorrectRestaurantPayment(payment, user, activeSession) {
+function canCorrectRestaurantPayment(payment, user) {
   const role = String(user?.role || '').toLowerCase();
-  const userId = Number(user?.id_admin);
-  if (role === 'admin' || role === 'manager') return true;
-  const isOwnOpenSessionPayment = ['caisse', 'caissier'].includes(role)
-    && Number(payment?.created_by) === userId
-    && Number(payment?.cashier_session_id) > 0
-    && Number(payment?.cashier_session_id) === Number(activeSession?.id)
-    && Number(activeSession?.user_id) === userId
-    && !activeSession?.fermeture_at;
-  return isOwnOpenSessionPayment;
+  return ['admin', 'caisse', 'caissier'].includes(role);
 }
 
 function getRestaurantPaymentStatus(currentStatus, balanceAfterPayment) {
@@ -63,8 +55,8 @@ function normalizeRestaurantPaymentCorrection({ payment, method, reason, user, a
     throw new Error('Choisissez un mode différent du mode de paiement actuel.');
   }
 
-  if (!canCorrectRestaurantPayment(payment, user, activeSession)) {
-    throw new Error('La correction est réservée à l’auteur du paiement pendant sa session ouverte, ou à la direction.');
+  if (!canCorrectRestaurantPayment(payment, user)) {
+    throw new Error('La correction du mode de paiement est réservée à la caisse et à l’administrateur.');
   }
 
   return { moyen_paiement: normalizedMethod, motif: correctionReason };

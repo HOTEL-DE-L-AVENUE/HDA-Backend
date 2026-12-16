@@ -147,9 +147,8 @@ async function recordBarOrderPayments({ orderId, payments, user }) {
     if (!order) throw ApiError.notFound('Commande Bar introuvable.');
     const role = String(user?.role || '').toLowerCase();
     const status = String(order.statut).toUpperCase();
-    const canCashierPayStartedOrder = ['caisse', 'caissier'].includes(role) && status === 'EN_PREPARATION';
-    if (status !== 'SERVIE' && !canCashierPayStartedOrder) {
-      throw ApiError.conflict('La commande doit être démarrée ou servie avant l’encaissement.');
+    if (status !== 'SERVIE') {
+      throw ApiError.conflict('La commande doit être servie par le barman avant son encaissement.');
     }
 
     const [[summary]] = await conn.query(
@@ -301,10 +300,21 @@ async function correctBarOrderPayment({ orderId, paymentId, method, reason, user
       method: correction.moyen_paiement,
       amount: payment.montant,
     });
-    await conn.query(
-      'UPDATE bar_orders SET moyen_paiement = ? WHERE id = ?',
-      [correction.moyen_paiement, orderId]
+    const [[activeMethods]] = await conn.query(
+      `SELECT COUNT(DISTINCT payment.moyen_paiement) AS total_methods,
+              MIN(payment.moyen_paiement) AS single_method
+         FROM bar_order_payments payment
+        WHERE payment.order_id = ? AND payment.montant > 0
+          AND NOT EXISTS (
+            SELECT 1 FROM bar_order_payments reversal
+             WHERE reversal.reversal_of_payment_id = payment.id
+          )`,
+      [orderId]
     );
+    const orderMethod = Number(activeMethods.total_methods) > 1
+      ? 'MIXTE'
+      : activeMethods.single_method || correction.moyen_paiement;
+    await conn.query('UPDATE bar_orders SET moyen_paiement = ? WHERE id = ?', [orderMethod, orderId]);
     return { payment_id: Number(replacement.insertId), reversal_id: Number(reversal.insertId), motif: correction.motif };
   });
 }

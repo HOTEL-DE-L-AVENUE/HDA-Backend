@@ -7,6 +7,7 @@ const { requireAuth, requireRole } = require('../middlewares/auth');
 const ApiError = require('../utils/ApiError');
 
 const router = express.Router();
+const adminOnly = requireRole('admin');
 const assignedModules = (raw) => {
   if (Array.isArray(raw)) return raw.map((item) => typeof item === 'string' ? item : item?.id).filter(Boolean);
   if (typeof raw !== 'string') return [];
@@ -88,6 +89,7 @@ router.post('/purchases', ctrl.createRestaurantPurchaseHandler);
 router.get('/purchases/:id', ctrl.restaurantPurchaseDetailHandler);
 
 // Tables
+router.post('/tables', adminOnly, ctrl.tablesCrud.create);
 router.use('/tables', createCrudRouter(ctrl.tablesCrud));
 
 // Menu
@@ -107,7 +109,7 @@ router.get('/orders/:id/invoice.pdf', requireRole('admin', 'manager', 'caisse', 
 router.get('/orders/:id/detail', ctrl.orderDetailHandler);
 router.get('/orders/:id(\\d+)', ctrl.orderByIdHandler);
 router.put('/orders/:id', ctrl.updateOrderHandler);
-router.put('/orders/:id/status', requireRole('admin', 'manager', 'caisse', 'caissier', 'hotesse', 'serveur'), ctrl.updateOrderStatusHandler);
+router.put('/orders/:id/status', requireRole('admin', 'manager', 'receptioniste', 'caisse', 'caissier', 'hotesse', 'serveur'), ctrl.updateOrderStatusHandler);
 router.delete('/orders/:id', requireRole('admin'), ctrl.removeOrderHandler);
 router.use('/orders', createCrudRouter(ctrl.ordersCrud));
 router.use('/order-items', createCrudRouter(ctrl.orderItemsCrud));
@@ -123,7 +125,7 @@ router.use('/sessions', createCrudRouter(ctrl.sessionsCrud));
 
 // Payments
 router.post('/payments', ctrl.processPaymentHandler);
-router.post('/payments/:paymentId/correct', requireRole('admin', 'manager', 'caisse', 'caissier'), ctrl.correctPaymentHandler);
+router.post('/payments/:paymentId/correct', requireRole('admin', 'caisse', 'caissier'), ctrl.correctPaymentHandler);
 router.post('/bill-to-room', ctrl.billToRoomHandler);
 
 // Stats

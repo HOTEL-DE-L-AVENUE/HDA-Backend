@@ -9,6 +9,7 @@ const SeedQuintanaSkyDrinks = require('./seedQuintanaSkyDrinks');
 const SeedBillardExtras = require('./seedBillardExtras');
 const SeedBottleExtras = require('./seedBottleExtras');
 const SeedRestaurantPizzas = require('./seedRestaurantPizzas');
+const seedRestaurantAccompaniments = require('./seedRestaurantAccompaniments');
 const { seedBarTapas } = require('./seedPizzaTapas');
 
 /**
@@ -58,6 +59,9 @@ async function runAllSeeders() {
     // 10. Seeder du menu Restaurant (pizzas + ingrédients + recettes)
     const seedRestaurantPizzas = new SeedRestaurantPizzas();
     await seedRestaurantPizzas.run();
+
+    // 11. Modèles d'accompagnements Restaurant visibles aussi dans le Bar
+    await seedRestaurantAccompaniments();
 
     console.log('\n🎉 Tous les seeders ont été exécutés avec succès !');
 

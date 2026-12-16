@@ -8,17 +8,17 @@ const router = express.Router();
 const managementRoles = requireRole('admin', 'manager');
 const adminOnly = requireRole('admin');
 const cashierRoles = requireRole('admin', 'manager', 'caisse', 'caissier');
-	const orderRoles = requireRole('admin', 'manager', 'caisse', 'caissier', 'water', 'barman', 'hotesse', 'serveur');
-	const createOrderRoles = requireRole('admin', 'manager', 'caisse', 'caissier', 'water', 'barman', 'hotesse', 'serveur');
-const tableRoles = requireRole('admin', 'manager', 'water', 'barman', 'caisse', 'caissier');
+const paymentCorrectionRoles = requireRole('admin', 'caisse', 'caissier');
+	const orderRoles = requireRole('admin', 'manager', 'receptioniste', 'caisse', 'caissier', 'water', 'barman', 'hotesse');
+	const createOrderRoles = requireRole('admin', 'manager', 'receptioniste', 'caisse', 'caissier', 'water', 'barman', 'hotesse');
 
 const orderStatusRoles = (req, res, next) => {
 	const statut = String(req.body?.statut || '').toUpperCase();
 	const rolesByStatus = {
 		ENCAISSEE: ['admin', 'manager', 'caisse', 'caissier'],
-		EN_PREPARATION: ['admin', 'manager', 'barman', 'water', 'hotesse', 'serveur', 'caisse', 'caissier'],
-		PRETE: ['admin', 'manager', 'barman', 'water'],
-		SERVIE: ['admin', 'manager', 'hotesse', 'serveur'],
+		EN_PREPARATION: ['admin', 'manager', 'receptioniste', 'barman', 'water', 'hotesse', 'caisse', 'caissier'],
+		PRETE: ['admin', 'manager', 'caisse', 'caissier'],
+		SERVIE: ['admin', 'manager', 'barman', 'water'],
 		ANNULEE: ['admin', 'manager', 'hotesse'],
 	};
 	const middleware = requireRole(...(rolesByStatus[statut] || ['admin', 'manager']));
@@ -88,7 +88,7 @@ router.use('/equipments', adminOnly, createCrudRouter(ctrl.barEquipmentsCrud));
 router.get('/tables/stats', ctrl.tablesStatsHandler);
 router.get('/tables', ctrl.tablesCrud.list);
 router.get('/tables/:id', ctrl.tablesCrud.getOne);
-router.post('/tables', tableRoles, ctrl.tablesCrud.create);
+router.post('/tables', adminOnly, ctrl.tablesCrud.create);
 router.put('/tables/:id', managementRoles, ctrl.tablesCrud.update);
 router.delete('/tables/:id', managementRoles, ctrl.tablesCrud.remove);
 
@@ -127,7 +127,7 @@ router.put('/orders/:id', orderRoles, ctrl.updateBarOrderHandler);
 router.put('/orders/:id/status', orderStatusRoles, ctrl.updateBarOrderStatusHandler);
 router.get('/orders/:id/payments', cashierRoles, ctrl.getBarOrderPaymentsHandler);
 router.post('/orders/:id/payments', cashierRoles, ctrl.recordBarOrderPaymentsHandler);
-router.post('/orders/:id/payments/:paymentId/correct', cashierRoles, ctrl.correctBarOrderPaymentHandler);
+router.post('/orders/:id/payments/:paymentId/correct', paymentCorrectionRoles, ctrl.correctBarOrderPaymentHandler);
 router.post('/orders/close-all', cashierRoles, ctrl.closeAllBarOrdersHandler);
 router.delete('/orders/:id', adminOnly, ctrl.deleteBarOrderHandler);
 

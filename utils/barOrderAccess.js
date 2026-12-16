@@ -1,8 +1,8 @@
 const SHARED_ACTIVE_STATUSES = new Set(['EN_PREPARATION', 'PRETE']);
-const ORDER_OWNER_ROLES = new Set(['hotesse', 'serveur']);
-const ORDER_START_ROLES = new Set(['admin', 'manager', 'caisse', 'caissier', 'barman', 'water', 'hotesse', 'serveur']);
-const ORDER_READY_ROLES = new Set(['admin', 'manager', 'barman', 'water']);
-const ORDER_SERVE_ROLES = new Set(['admin', 'manager', 'hotesse', 'serveur']);
+const ORDER_OWNER_ROLES = new Set(['hotesse']);
+const ORDER_START_ROLES = new Set(['admin', 'manager', 'receptioniste', 'caisse', 'caissier', 'barman', 'water', 'hotesse']);
+const ORDER_READY_ROLES = new Set(['admin', 'manager', 'caisse', 'caissier']);
+const ORDER_SERVE_ROLES = new Set(['admin', 'manager', 'barman', 'water']);
 
 function getUserId(user) {
   const id = Number(user?.id_admin ?? user?.id);
@@ -12,7 +12,7 @@ function getUserId(user) {
 function canViewBarOrder(order, user) {
   const role = String(user?.role || '').toLowerCase();
   if (['admin', 'manager', 'caisse', 'caissier', 'barman', 'water'].includes(role)) return true;
-  if (!['hotesse', 'serveur'].includes(role)) return false;
+  if (role !== 'hotesse') return false;
 
   const userId = getUserId(user);
   if (userId === null) return false;
@@ -22,7 +22,7 @@ function canViewBarOrder(order, user) {
 
 function getBarOrderVisibilityFilter(user) {
   const role = String(user?.role || '').toLowerCase();
-  if (!['hotesse', 'serveur'].includes(role)) return { sql: '1 = 1', values: [] };
+  if (role !== 'hotesse') return { sql: '1 = 1', values: [] };
   const userId = getUserId(user);
   if (userId === null) return { sql: '1 = 0', values: [] };
   return {
@@ -37,12 +37,10 @@ function canAppendToBarOrder(orderStatus) {
 
 function canAppendToBarOrderByUser(order, user) {
   const role = String(user?.role || '').toLowerCase();
-  if (['caisse', 'caissier'].includes(role)) return false;
-  if (!ORDER_OWNER_ROLES.has(role)) {
-    return ['admin', 'manager', 'barman', 'water'].includes(role);
-  }
+  if (!order || ['caisse', 'caissier'].includes(role)) return false;
+  if (role === 'admin') return true;
   const userId = getUserId(user);
-  return userId !== null && Number(order?.created_by) === userId;
+  return userId !== null && Number(order.created_by) === userId;
 }
 
 function canModifyBarOrderMetadata(order, actorRole, actorUserId, updates) {

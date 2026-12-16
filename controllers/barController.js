@@ -19,6 +19,7 @@ const {
   closeAllBarOrders,
 } = require('../models/barOrder.model');
 const {
+  listBarOrderPayments,
   getBarOrderPaymentHistory,
   recordBarOrderPayments,
   correctBarOrderPayment,
@@ -29,6 +30,7 @@ const { createCrudController } = require('./controllerFactory');
 const ApiError = require('../utils/ApiError');
 const { ok, created } = require('../utils/apiResponse');
 const { canViewBarOrder, canAppendToBarOrderByUser } = require('../utils/barOrderAccess');
+const { canCorrectBarOrderPayment } = require('../utils/barPaymentRules');
 
 const tablesCrud = {
   ...createCrudController(BarTables, { filterable: ['statut'] }),
@@ -224,7 +226,12 @@ async function listTransactionsHandler(req, res) {
        )
      ORDER BY t.created_at DESC LIMIT 50`
   );
-  return ok(res, rows);
+  const orderIds = [...new Set(rows.map((row) => Number(row.order_id)).filter((id) => id > 0))];
+  const paymentsByOrder = await listBarOrderPayments(orderIds);
+  return ok(res, rows.map((row) => ({
+    ...row,
+    payments: paymentsByOrder.get(Number(row.order_id)) || [],
+  })));
 }
 
 async function listBarOrdersHandler(req, res) {
@@ -364,7 +371,11 @@ async function activeOrderByTableHandler(req, res) {
   }
   const order = await getActiveBarOrderByTable(tableId);
   if (!order || Number(order.table) !== tableId) return ok(res, null);
-  const detailsAvailable = canViewBarOrder(order, req.user);
+  const currentUserId = Number(req.user?.id_admin ?? req.user?.id);
+  const isOrderOwner = Number.isSafeInteger(currentUserId) && currentUserId > 0
+    && Number(order.created_by) === currentUserId;
+  const detailsAvailable = (String(req.user?.role || '').toLowerCase() === 'admin' || isOrderOwner)
+    && canViewBarOrder(order, req.user);
   const canAdd = canAppendToBarOrderByUser(order, req.user);
   return ok(res, {
     id: Number(order.id),
@@ -373,6 +384,7 @@ async function activeOrderByTableHandler(req, res) {
     created_by: order.created_by ?? null,
     creator_nom: order.creator_nom ?? null,
     creator_prenom: order.creator_prenom ?? null,
+    creator_role: order.creator_role ?? null,
     can_add: canAdd,
     details_available: detailsAvailable,
     ...(canAdd ? {
@@ -418,7 +430,7 @@ async function updateBarOrderHandler(req, res) {
     observation: normalized.observation,
     items: normalized.items,
     actorRole: req.user?.role,
-    actorUserId: req.user?.id_admin,
+    actorUserId: req.user?.id_admin ?? req.user?.id,
     hotelReservationId: normalized.hotel_reservation_id,
     roomId: normalized.room_id,
     roomGuestName: normalized.room_guest_name,
@@ -454,7 +466,14 @@ async function getBarOrderPaymentsHandler(req, res) {
   if (!Number.isSafeInteger(orderId) || orderId <= 0) {
     throw ApiError.badRequest('Identifiant de commande invalide.');
   }
-  return ok(res, await getBarOrderPaymentHistory(orderId));
+  const payments = await getBarOrderPaymentHistory(orderId);
+  return ok(res, payments.map((payment) => ({
+    ...payment,
+    can_correct: Number(payment.montant) > 0
+      && !payment.is_reversed
+      && !payment.reversal_of_payment_id
+      && canCorrectBarOrderPayment(payment, req.user),
+  })));
 }
 
 async function recordBarOrderPaymentsHandler(req, res) {

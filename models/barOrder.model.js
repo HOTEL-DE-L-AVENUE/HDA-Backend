@@ -37,7 +37,10 @@ async function releaseBarTableIfFree(conn, tableId, excludeOrderId = null) {
       [tableId]
     );
   if (active.length === 0) {
-    await conn.query('UPDATE bar_tables SET statut = "LIBRE" WHERE id = ?', [tableId]);
+    await conn.query(
+      'UPDATE bar_tables SET statut = "LIBRE" WHERE id = ? AND statut IN ("OCCUPEE", "EN_COURS")',
+      [tableId]
+    );
   }
 }
 
@@ -50,7 +53,7 @@ async function validateRestaurantMenuItems(conn, items) {
        JOIN categories c ON c.id = p.category_id
       WHERE p.id IN (?) AND p.actif = 1 AND p.type_produit = 'PRODUIT_FINI'
         AND (p.source_module = 'RESTAURANT' OR p.source_module IS NULL)
-        AND UPPER(TRIM(c.nom)) IN ('PIZZA', 'CARTE SELECTIONNER', 'CARTE SELECTIONNEE')`,
+        AND UPPER(TRIM(c.nom)) IN ('PIZZA', 'CARTE SELECTIONNER', 'CARTE SELECTIONNEE', 'ACCOMPAGNEMENTS')`,
     [productIds]
   );
   const validIds = new Set(products.map((product) => Number(product.id)));
@@ -172,7 +175,7 @@ async function listBarOrders({ createdBy, user } = {}) {
   if (hasCreatorFilter) whereValues.push(createdBy);
   const creatorPredicate = hasCreatorFilter ? ' AND bo.created_by = ?' : '';
   const [orders] = await pool.query(
-    `SELECT bo.*, u.nom AS creator_nom, u.prenom AS creator_prenom
+    `SELECT bo.*, u.nom AS creator_nom, u.prenom AS creator_prenom, u.role AS creator_role
        FROM bar_orders bo
        LEFT JOIN users u ON u.id_admin = bo.created_by
       WHERE bo.statut <> 'CLOTUREE' AND (${visibility.sql})${creatorPredicate}
@@ -214,6 +217,7 @@ async function listBarOrders({ createdBy, user } = {}) {
       created_by: order.created_by ?? null,
       creator_nom: order.creator_nom || null,
       creator_prenom: order.creator_prenom || null,
+      creator_role: order.creator_role || null,
       created_at: order.created_at,
       hotel_reservation_id: order.hotel_reservation_id ?? null,
       room_id: order.room_id ?? null,
@@ -310,10 +314,12 @@ async function hideBarHistoryEntry({ entryType, entryKey, userId } = {}) {
 
 async function getActiveBarOrderByTable(tableId) {
   const orders = await listBarOrders();
-  return orders.find((order) => (
+  const activeOrder = orders.find((order) => (
     Number(order.table) === Number(tableId)
     && canAppendToBarOrder(order.statut)
-  )) || null;
+  ));
+  if (!activeOrder) await releaseBarTableIfFree(pool, Number(tableId));
+  return activeOrder || null;
 }
 
 async function appendItemsToActiveBarOrder(tableId, items, actorRole = null, actor = null) {
@@ -486,6 +492,13 @@ async function updateBarOrder(id, { clientName, tableId, nombrePersonnes = 1, mo
     if (!canAppendToBarOrder(orders[0].statut)) {
       throw ApiError.conflict('Une commande encaissée ou annulée ne peut plus être modifiée.');
     }
+    const normalizedActorRole = String(actorRole || '').toLowerCase();
+    const isOrderOwner = Number.isSafeInteger(Number(actorUserId)) && Number(actorUserId) > 0
+      && Number(orders[0].created_by) === Number(actorUserId);
+    const isCashier = ['caisse', 'caissier'].includes(normalizedActorRole);
+    if (Number(orders[0].table_id) > 0 && normalizedActorRole !== 'admin' && (!isOrderOwner || isCashier)) {
+      throw ApiError.forbidden('La modification d’une commande sur une table occupée est réservée à son responsable ou à l’administrateur.');
+    }
     if (!canModifyBarOrderMetadata(orders[0], actorRole, actorUserId, {
       clientName,
       tableId,
@@ -522,7 +535,7 @@ async function updateBarOrder(id, { clientName, tableId, nombrePersonnes = 1, mo
       [id]
     );
 
-    const addOnlyRoles = ['caisse', 'caissier', 'hotesse', 'serveur', 'barman', 'water'];
+    const addOnlyRoles = ['caisse', 'caissier', 'hotesse', 'barman', 'water'];
     const isAddOnlyRole = appendOnly || addOnlyRoles.includes(String(actorRole || '').toLowerCase());
     if (isAddOnlyRole && (items || []).some((item) => !Number.isFinite(Number(item.quantite ?? 1)) || Number(item.quantite ?? 1) <= 0)) {
       throw ApiError.forbidden('Vous pouvez ajouter des articles, mais pas retirer ou modifier ceux de la commande.');

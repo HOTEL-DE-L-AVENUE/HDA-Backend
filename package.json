@@ -11,11 +11,14 @@
     "seed": "node Database/seed.js",
     "seed:user": "node Database/seedUser.js",
     "seed:category": "node Database/SeedCategories.js",
+    "seed:accompaniments": "node Database/seedRestaurantAccompaniments.js",
     "seed:location": "node Database/seedStockLocation.js",
     "seed:unit": "node Database/seedUnit.js",
     "seed:productType": "node Database/seedProductType.js",
     "seed:ingredients": "node Database/seedRestaurantIngredients.js",
     "seed:stock-articles": "node Database/seedRestaurantStockArticles.js",
+    "seed:bar-8cl": "node Database/seedBar8cl.js",
+    "seed:restaurant-8cl": "node Database/seedRestaurant8cl.js",
     "seed:refresh": "node Database/seed.js --refresh"
   },
   "dependencies": {
