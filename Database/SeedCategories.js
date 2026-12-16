@@ -25,7 +25,8 @@ class SeedCategory {
       { id: 12, nom: 'Produits surgelés' },
       { id: 13, nom: "Produits d'entretien" },
       { id: 14, nom: 'Consommables' },
-      { id: 15, nom: 'Plats cuisinés' }
+      { id: 15, nom: 'Plats cuisinés' },
+      { nom: 'Accompagnements' }
     ];
   }
 
@@ -42,10 +43,9 @@ class SeedCategory {
 
       for (const item of items) {
         // Vérifier si la catégorie existe déjà (par ID)
-        const [existing] = await pool.query(
-          'SELECT id FROM categories WHERE id = ?',
-          [item.id]
-        );
+        const [existing] = item.id
+          ? await pool.query('SELECT id FROM categories WHERE id = ? OR LOWER(TRIM(nom)) = LOWER(?) LIMIT 1', [item.id, item.nom])
+          : await pool.query('SELECT id FROM categories WHERE LOWER(TRIM(nom)) = LOWER(?) LIMIT 1', [item.nom]);
 
         if (existing.length > 0) {
           console.log(`⏭️  Catégorie déjà existante: ${item.nom} (id ${item.id}) – ignorée`);
@@ -54,12 +54,13 @@ class SeedCategory {
         }
 
         // Insérer la catégorie
-        await pool.query(
-          'INSERT INTO categories (id, nom) VALUES (?, ?)',
-          [item.id, item.nom]
-        );
+        if (item.id) {
+          await pool.query('INSERT INTO categories (id, nom) VALUES (?, ?)', [item.id, item.nom]);
+        } else {
+          await pool.query('INSERT INTO categories (nom) VALUES (?)', [item.nom]);
+        }
 
-        console.log(`✅ Catégorie créée: ${item.nom} (id ${item.id})`);
+        console.log(`✅ Catégorie créée: ${item.nom}${item.id ? ` (id ${item.id})` : ''}`);
         insertedCount++;
       }
 
