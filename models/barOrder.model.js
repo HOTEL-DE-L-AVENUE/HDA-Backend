@@ -851,7 +851,8 @@ async function updateBarOrderStatus(id, statut, moyenPaiement, actor = null) {
     throw ApiError.conflict('L’encaissement doit être enregistré avec ses montants et modes de paiement.');
   }
   const role = String(typeof actor === 'string' ? actor : actor?.role || '').toLowerCase();
-  const isPreparationRole = canUserStartBarOrder(typeof actor === 'string' ? { role: actor } : actor);
+  const actorUser = typeof actor === 'string' ? { role: actor } : actor;
+  const isPreparationRole = canUserStartBarOrder(actorUser);
   const canMarkReady = canUserMarkBarOrderReady(typeof actor === 'string' ? { role: actor } : actor);
   const isServingRole = canUserServeBarOrder(typeof actor === 'string' ? { role: actor } : actor);
   const allowedTransitions = {
@@ -870,6 +871,12 @@ async function updateBarOrderStatus(id, statut, moyenPaiement, actor = null) {
     const currentStatus = orders[0].statut;
     if (role && statut === 'EN_PREPARATION' && !isPreparationRole) {
       throw ApiError.forbidden('Votre rôle ne peut pas démarrer cette commande.');
+    }
+    if (statut === 'EN_PREPARATION' && !['admin', 'manager'].includes(role)) {
+      const actorId = Number(actorUser?.id_admin ?? actorUser?.id);
+      if (!Number.isSafeInteger(actorId) || actorId <= 0 || Number(orders[0].created_by) !== actorId) {
+        throw ApiError.forbidden('Vous pouvez uniquement démarrer une commande que vous avez créée.');
+      }
     }
     if (role && statut === 'PRETE' && !canMarkReady) {
       throw ApiError.forbidden('Seule la préparation peut marquer une commande comme prête.');

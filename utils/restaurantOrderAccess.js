@@ -1,6 +1,6 @@
 const ORDER_OWNER_ROLES = new Set(['hotesse', 'serveur']);
 const ORDER_START_ROLES = new Set(['admin', 'manager', 'receptioniste', 'caisse', 'caissier', 'hotesse', 'serveur']);
-const ORDER_SERVE_ROLES = new Set(['admin', 'manager', 'hotesse', 'serveur']);
+const ORDER_SERVE_ROLES = new Set(['admin', 'manager', 'hotesse', 'serveur', 'caisse', 'caissier']);
 
 function getRestaurantOrderOwnerId(user) {
   const role = String(user?.role || '').toLowerCase();
