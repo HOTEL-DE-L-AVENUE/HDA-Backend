@@ -288,16 +288,19 @@ async function listBarOrders({ createdBy, user } = {}) {
   });
 }
 
-async function listBarHistory() {
+async function listBarHistory({ includeClosed = false } = {}) {
   await ensureBarOrderTables();
   await ensureBarHistoryExclusions();
+  const statusFilter = includeClosed
+    ? "IN ('ENCAISSEE', 'CLOTUREE', 'PAYEE')"
+    : "IN ('ENCAISSEE', 'PAYEE')";
   const [orders] = await pool.query(
     `SELECT bo.*, u.nom AS creator_nom, u.prenom AS creator_prenom
        FROM bar_orders bo
        LEFT JOIN users u ON u.id_admin = bo.created_by
       LEFT JOIN bar_history_exclusions hidden
         ON hidden.entry_type = 'cash_order' AND hidden.entry_key = CAST(bo.id AS CHAR)
-      WHERE UPPER(bo.statut) IN ('ENCAISSEE', 'CLOTUREE', 'PAYEE')
+      WHERE UPPER(bo.statut) ${statusFilter}
         AND hidden.entry_key IS NULL
       ORDER BY COALESCE(bo.cloture_at, bo.paid_at, bo.created_at) DESC, bo.created_at DESC`
   );
