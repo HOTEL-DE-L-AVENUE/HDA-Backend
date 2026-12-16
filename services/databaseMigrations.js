@@ -44,6 +44,31 @@ async function normalizeHistoricalBarLabels(database = pool) {
 // replayed automatically because some contain data rewrites or destructive SQL.
 const migrations = [
   {
+    id: '20261213_restaurant_kitchen_default_for_food',
+    up: async () => {
+      const [productColumns] = await pool.query('SHOW COLUMNS FROM products');
+      if (!productColumns.some((column) => column.Field === 'envoyer_en_cuisine')) {
+        await pool.query('ALTER TABLE products ADD COLUMN envoyer_en_cuisine TINYINT(1) NOT NULL DEFAULT 0');
+      }
+      await pool.query(`
+        UPDATE products p
+        LEFT JOIN categories c ON c.id = p.category_id
+           SET p.envoyer_en_cuisine = 1
+         WHERE p.source_module = 'RESTAURANT'
+           AND p.type_produit = 'PRODUIT_FINI'
+           AND LOWER(COALESCE(c.nom, '')) NOT LIKE '%boisson%'
+      `);
+      await pool.query(`
+        UPDATE products p
+        JOIN categories c ON c.id = p.category_id
+           SET p.envoyer_en_cuisine = 0
+         WHERE p.source_module = 'RESTAURANT'
+           AND p.type_produit = 'PRODUIT_FINI'
+           AND LOWER(c.nom) LIKE '%boisson%'
+      `);
+    },
+  },
+  {
     id: '20261210_stock_transfers',
     up: async () => {
       await pool.query("INSERT IGNORE INTO stock_locations (id, nom) VALUES (6, 'Stock principal')");
