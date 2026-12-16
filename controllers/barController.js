@@ -19,6 +19,7 @@ const {
   closeAllBarOrders,
 } = require('../models/barOrder.model');
 const {
+  listBarOrderPayments,
   getBarOrderPaymentHistory,
   recordBarOrderPayments,
   correctBarOrderPayment,
@@ -225,7 +226,12 @@ async function listTransactionsHandler(req, res) {
        )
      ORDER BY t.created_at DESC LIMIT 50`
   );
-  return ok(res, rows);
+  const orderIds = [...new Set(rows.map((row) => Number(row.order_id)).filter((id) => id > 0))];
+  const paymentsByOrder = await listBarOrderPayments(orderIds);
+  return ok(res, rows.map((row) => ({
+    ...row,
+    payments: paymentsByOrder.get(Number(row.order_id)) || [],
+  })));
 }
 
 async function listBarOrdersHandler(req, res) {

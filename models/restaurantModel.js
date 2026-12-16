@@ -983,6 +983,19 @@ async function orderWithItems(orderId) {
        FROM payments WHERE order_id = ?`,
     [orderId, orderId]
   );
+  const [orderPayments] = await pool.query(
+    `SELECT payment.id, payment.moyen_paiement, payment.montant
+       FROM payments payment
+      WHERE payment.order_id = ?
+        AND payment.montant > 0
+        AND payment.reversal_of_payment_id IS NULL
+        AND NOT EXISTS (
+          SELECT 1 FROM payments reversal
+           WHERE reversal.reversal_of_payment_id = payment.id
+        )
+      ORDER BY payment.date_paiement ASC, payment.id ASC`,
+    [orderId]
+  );
   const montantPaye = Number(paymentSummary.montant_paye || 0);
   const montantTotal = Number(orderRows[0].montant_total || 0);
   return {
@@ -990,6 +1003,11 @@ async function orderWithItems(orderId) {
     moyen_paiement: paymentSummary.moyen_paiement || orderRows[0].moyen_paiement_prevu || null,
     montant_paye: montantPaye,
     solde_restant: Math.max(0, montantTotal - montantPaye),
+    payments: orderPayments.map((payment) => ({
+      id: Number(payment.id),
+      moyen_paiement: payment.moyen_paiement,
+      montant: Number(payment.montant),
+    })),
     items,
   };
 }
