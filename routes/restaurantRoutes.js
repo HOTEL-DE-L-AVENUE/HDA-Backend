@@ -17,7 +17,7 @@ const assignedModules = (raw) => {
 // Restaurant scope for the two restricted roles. Admin and the existing roles
 // keep their current route policies; these checks also protect direct API calls.
 router.use(requireAuth, (req, res, next) => {
-  const role = String(req.user?.role || '').toLowerCase();
+  const role = String(req.user?.role || '').trim().toLowerCase();
   const path = req.path;
   const method = req.method;
   const hasRestaurant = assignedModules(req.user?.module).includes('restaurant');

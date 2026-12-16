@@ -38,7 +38,9 @@ function requireTrustedOrigin(req, res, next) {
 function requireRole(...roles) {
   return (req, res, next) => {
     if (!req.user) throw ApiError.unauthorized();
-    if (!roles.includes(req.user.role)) {
+    const userRole = String(req.user.role || '').trim().toLowerCase();
+    const allowedRoles = roles.map((role) => String(role).trim().toLowerCase());
+    if (!allowedRoles.includes(userRole)) {
       throw ApiError.forbidden(`Rôle insuffisant (requis: ${roles.join(', ')})`);
     }
     next();
