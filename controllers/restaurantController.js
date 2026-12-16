@@ -446,13 +446,16 @@ const productsCrud = {
               `ADD CONSTRAINT \`${constraintName}\` FOREIGN KEY (product_id) REFERENCES \`${foreignKey.REFERENCED_TABLE_NAME}\` (\`${foreignKey.REFERENCED_COLUMN_NAME}\`) ON DELETE ${onDelete} ON UPDATE ${onUpdate}`
             );
           }
-          await pool.query(
-            `ALTER TABLE minibar_consumptions ${[
-              ...dropForeignKeys,
-              'MODIFY COLUMN product_id BIGINT UNSIGNED NULL',
-              ...addForeignKeys,
-            ].join(', ')}`
-          );
+          // MySQL can report ER_FK_DUP_NAME when a constraint is dropped and
+          // recreated with the same name in one ALTER TABLE statement. Apply
+          // these schema changes separately so the old name is released first.
+          if (dropForeignKeys.length) {
+            await pool.query(`ALTER TABLE minibar_consumptions ${dropForeignKeys.join(', ')}`);
+          }
+          await pool.query('ALTER TABLE minibar_consumptions MODIFY COLUMN product_id BIGINT UNSIGNED NULL');
+          for (const addForeignKey of addForeignKeys) {
+            await pool.query(`ALTER TABLE minibar_consumptions ${addForeignKey}`);
+          }
         }
       }
     }
