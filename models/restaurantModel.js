@@ -1233,7 +1233,7 @@ async function getKitchenOrders() {
             FROM order_items oi
             JOIN products p ON p.id = oi.product_id AND p.envoyer_en_cuisine = 1
            WHERE oi.order_id = o.id
-             AND oi.statut_cuisine <> 'PRETE'
+             AND COALESCE(oi.statut_cuisine, 'EN_ATTENTE') <> 'PRETE'
         )
       ORDER BY o.created_at ASC, o.id ASC`
   );
@@ -1277,7 +1277,7 @@ async function markRestaurantKitchenItemReady(itemId) {
       `SELECT COUNT(*) AS total
          FROM order_items oi
          JOIN products p ON p.id = oi.product_id AND p.envoyer_en_cuisine = 1
-        WHERE oi.order_id = ? AND oi.statut_cuisine <> 'PRETE'`,
+        WHERE oi.order_id = ? AND COALESCE(oi.statut_cuisine, 'EN_ATTENTE') <> 'PRETE'`,
       [item.order_id]
     );
     let orderStatus = String(item.order_status).toUpperCase();
@@ -1331,7 +1331,7 @@ async function updateRestaurantOrderItemStatus(itemId, nextItemStatus, actor) {
     const [[summary]] = await conn.query(
       `SELECT COUNT(*) AS total,
               SUM(CASE WHEN COALESCE(p.envoyer_en_cuisine, 0) = 1 THEN 1 ELSE 0 END) AS prepared_count,
-              SUM(CASE WHEN COALESCE(p.envoyer_en_cuisine, 0) = 1 AND oi.statut_cuisine <> 'PRETE' THEN 1 ELSE 0 END) AS pending_preparation,
+              SUM(CASE WHEN COALESCE(p.envoyer_en_cuisine, 0) = 1 AND COALESCE(oi.statut_cuisine, 'EN_ATTENTE') <> 'PRETE' THEN 1 ELSE 0 END) AS pending_preparation,
               SUM(CASE WHEN oi.statut_service <> 'SERVIE' THEN 1 ELSE 0 END) AS pending_service
          FROM order_items oi
          LEFT JOIN products p ON p.id = oi.product_id
