@@ -19,7 +19,7 @@ const orderStatusRoles = (req, res, next) => {
 		EN_PREPARATION: ['admin', 'manager', 'receptioniste', 'barman', 'water', 'hotesse', 'caisse', 'caissier'],
 		PRETE: ['admin', 'manager', 'caisse', 'caissier'],
 		SERVIE: ['admin', 'manager', 'barman', 'water', 'caisse', 'caissier'],
-		ANNULEE: ['admin', 'manager', 'hotesse'],
+		ANNULEE: ['admin', 'manager'],
 	};
 	const middleware = requireRole(...(rolesByStatus[statut] || ['admin', 'manager']));
 	return middleware(req, res, next);
@@ -56,6 +56,7 @@ router.use(requireAuth, (req, res, next) => {
 		if (method === 'POST' && /^\/orders\/\d+\/payments$/.test(path)) return next();
 		if (method === 'POST' && /^\/orders\/\d+\/payments\/\d+\/correct$/.test(path)) return next();
 		if (method === 'PUT' && /^\/orders\/\d+$/.test(path)) return next();
+		if (method === 'PUT' && /^\/orders\/items\/\d+\/status$/.test(path)) return next();
 		if (method === 'PUT' && /^\/orders\/\d+\/status$/.test(path)) return next();
 		if (method === 'POST' && ['/orders/close-all', '/sessions/open', '/sessions/close'].includes(path)) return next();
 		return next(require('../utils/ApiError').forbidden('Le rÃ´le caisse est limitÃ© aux chiffres et aux opÃ©rations dâ€™encaissement du Bar'));
@@ -124,6 +125,7 @@ router.get('/orders/active-by-table/:tableId', ctrl.activeOrderByTableHandler);
 router.post('/orders', createOrderRoles, ctrl.createBarOrderHandler);
 router.post('/orders/active-table/:tableId/items', createOrderRoles, ctrl.appendActiveTableItemsHandler);
 router.put('/orders/:id', orderRoles, ctrl.updateBarOrderHandler);
+router.put('/orders/items/:itemId/status', requireRole('admin', 'caisse', 'caissier'), ctrl.updateBarOrderItemStatusHandler);
 router.put('/orders/:id/status', orderStatusRoles, ctrl.updateBarOrderStatusHandler);
 router.get('/orders/:id/payments', cashierRoles, ctrl.getBarOrderPaymentsHandler);
 router.post('/orders/:id/payments', cashierRoles, ctrl.recordBarOrderPaymentsHandler);

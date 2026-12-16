@@ -116,6 +116,12 @@ async function ensureRestaurantSchema() {
       if (!orderItemColumns.some((column) => column.Field === 'statut_cuisine')) {
         await pool.query("ALTER TABLE order_items ADD COLUMN statut_cuisine VARCHAR(20) NOT NULL DEFAULT 'EN_ATTENTE'");
       }
+      if (!orderItemColumns.some((column) => column.Field === 'is_addition')) {
+        await pool.query('ALTER TABLE order_items ADD COLUMN is_addition TINYINT(1) NOT NULL DEFAULT 0');
+      }
+      if (!orderItemColumns.some((column) => column.Field === 'statut_service')) {
+        await pool.query("ALTER TABLE order_items ADD COLUMN statut_service VARCHAR(20) NOT NULL DEFAULT 'EN_ATTENTE'");
+      }
 
       const [recipeItemColumns] = await pool.query('SHOW COLUMNS FROM recipe_items');
       if (!recipeItemColumns.some((column) => column.Field === 'unite')) {
@@ -361,9 +367,15 @@ async function insertRestaurantOrderItems(conn, orderId, items, previousItems = 
     Boolean(Number(product.envoyer_en_cuisine)),
   ]));
   const previousKitchenStatuses = new Map();
+  const previousServiceStatuses = new Map();
+  const previousItemCounts = new Map();
   for (const previousItem of previousItems) {
-    if (!Boolean(Number(previousItem.envoyer_en_cuisine))) continue;
     const key = getOrderItemIdentity(previousItem);
+    previousItemCounts.set(key, (previousItemCounts.get(key) || 0) + 1);
+    const serviceStatuses = previousServiceStatuses.get(key) || [];
+    serviceStatuses.push(previousItem.statut_service || 'EN_ATTENTE');
+    previousServiceStatuses.set(key, serviceStatuses);
+    if (!Boolean(Number(previousItem.envoyer_en_cuisine))) continue;
     const statuses = previousKitchenStatuses.get(key) || [];
     statuses.push(previousItem.statut_cuisine === 'PRETE' ? 'PRETE' : 'EN_ATTENTE');
     previousKitchenStatuses.set(key, statuses);
@@ -375,13 +387,19 @@ async function insertRestaurantOrderItems(conn, orderId, items, previousItems = 
     const productId = Number(item.product_id);
     const envoyerEnCuisine = sourceModule !== 'BAR' && kitchenFlagByProductId.get(productId) === true;
     const previousStatuses = previousKitchenStatuses.get(getOrderItemIdentity(item));
-    const statutCuisine = envoyerEnCuisine ? previousStatuses?.shift() || 'EN_ATTENTE' : 'EN_ATTENTE';
+    const previousStatus = previousStatuses?.shift();
+    const statutCuisine = envoyerEnCuisine ? previousStatus || 'EN_ATTENTE' : 'EN_ATTENTE';
+    const itemKey = getOrderItemIdentity(item);
+    const matchingPreviousItems = previousItemCounts.get(itemKey) || 0;
+    const isAddition = matchingPreviousItems === 0 && previousItems.length > 0;
+    if (matchingPreviousItems > 0) previousItemCounts.set(itemKey, matchingPreviousItems - 1);
+    const statutService = previousServiceStatuses.get(itemKey)?.shift() || 'EN_ATTENTE';
     if (envoyerEnCuisine && statutCuisine !== 'PRETE') pendingKitchenItems += 1;
     await conn.query(
       `INSERT INTO order_items
         (order_id, product_id, quantite, prix_unitaire, cuisson, source_module, source_product_id,
-         product_nom, statut_cuisine)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+         product_nom, statut_cuisine, is_addition, statut_service)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       [
         orderId,
         sourceModule === 'BAR' ? null : item.product_id,
@@ -392,6 +410,8 @@ async function insertRestaurantOrderItems(conn, orderId, items, previousItems = 
         sourceModule === 'BAR' ? item.source_product_id : null,
         item.nom || null,
         statutCuisine,
+        Number(isAddition),
+        statutService,
       ]
     );
   }
@@ -829,12 +849,24 @@ async function updateOrderWithItems({ orderId, clientId, tableId, items, notes, 
     // Seul l'écart entre l'ancienne et la nouvelle commande passe dans le stock.
     const [previousItems] = await conn.query(
       `SELECT oi.product_id, oi.quantite, oi.prix_unitaire, oi.cuisson, oi.source_module, oi.source_product_id,
-              p.envoyer_en_cuisine, oi.statut_cuisine
+              p.envoyer_en_cuisine, oi.statut_cuisine, oi.statut_service
          FROM order_items oi
          LEFT JOIN products p ON p.id = oi.product_id
         WHERE oi.order_id = ?`,
       [orderId]
     );
+    const previousItemCounts = new Map();
+    for (const item of previousItems) {
+      const key = getOrderItemIdentity(item);
+      previousItemCounts.set(key, (previousItemCounts.get(key) || 0) + 1);
+    }
+    let hasNewItems = false;
+    for (const item of items) {
+      const key = getOrderItemIdentity(item);
+      const remaining = previousItemCounts.get(key) || 0;
+      if (remaining > 0) previousItemCounts.set(key, remaining - 1);
+      else hasNewItems = true;
+    }
     if (['caisse', 'caissier', 'hotesse', 'serveur'].includes(String(actorRole || '').toLowerCase())) {
       const getItemKey = (item) => {
         const sourceModule = String(item.source_module || 'RESTAURANT').toUpperCase();
@@ -919,8 +951,8 @@ async function updateOrderWithItems({ orderId, clientId, tableId, items, notes, 
     await conn.query('DELETE FROM order_items WHERE order_id = ?', [orderId]);
     const pendingKitchenItems = await insertRestaurantOrderItems(conn, orderId, items, previousItems);
     const currentStatus = String(existingRows[0].statut).toUpperCase();
-    if (pendingKitchenItems > 0 && ['PRETE', 'SERVIE'].includes(currentStatus)) {
-      await conn.query('UPDATE orders SET statut = "EN_COURS" WHERE id = ?', [orderId]);
+    if (hasNewItems && currentStatus !== 'EN_ATTENTE') {
+      await conn.query('UPDATE orders SET statut = "EN_ATTENTE" WHERE id = ?', [orderId]);
     } else if (pendingKitchenItems === 0 && currentStatus === 'EN_COURS') {
       await conn.query('UPDATE orders SET statut = "PRETE" WHERE id = ?', [orderId]);
     }
@@ -1246,12 +1278,61 @@ async function markRestaurantKitchenItemReady(itemId) {
   });
 }
 
+async function updateRestaurantOrderItemStatus(itemId, nextItemStatus, actor) {
+  await ensureRestaurantSchema();
+  const role = String(actor?.role || '').toLowerCase();
+  if (!['admin', 'super_admin', 'superadmin', 'super admin', 'caisse', 'caissier'].includes(role)) {
+    throw ApiError.forbidden('Seule la caisse peut mettre à jour la préparation et le service des articles.');
+  }
+  const status = String(nextItemStatus || '').toUpperCase();
+  if (!['PRETE', 'SERVIE'].includes(status)) throw ApiError.badRequest('Statut d’article invalide.');
+  return withTransaction(async (conn) => {
+    const [[item]] = await conn.query(
+      `SELECT oi.id, oi.order_id, oi.statut_cuisine, oi.statut_service,
+              COALESCE(p.envoyer_en_cuisine, 0) AS requires_preparation, o.statut AS order_status
+         FROM order_items oi
+         JOIN orders o ON o.id = oi.order_id
+         LEFT JOIN products p ON p.id = oi.product_id
+        WHERE oi.id = ? AND o.source_module = 'RESTAURANT' LIMIT 1 FOR UPDATE`,
+      [itemId]
+    );
+    if (!item) throw ApiError.notFound('Article de commande introuvable.');
+    if (!['EN_COURS', 'PRETE'].includes(String(item.order_status).toUpperCase())) {
+      throw ApiError.conflict('Démarrez d’abord la commande avant de traiter ses articles.');
+    }
+    const requiresPreparation = Boolean(Number(item.requires_preparation));
+    if (status === 'SERVIE' && requiresPreparation && String(item.statut_cuisine).toUpperCase() !== 'PRETE') {
+      throw ApiError.conflict('Marquez d’abord cet article comme prêt.');
+    }
+    if (status === 'PRETE') {
+      await conn.query("UPDATE order_items SET statut_cuisine = 'PRETE' WHERE id = ?", [item.id]);
+    } else {
+      await conn.query("UPDATE order_items SET statut_service = 'SERVIE' WHERE id = ?", [item.id]);
+    }
+    const [[summary]] = await conn.query(
+      `SELECT COUNT(*) AS total,
+              SUM(CASE WHEN COALESCE(p.envoyer_en_cuisine, 0) = 1 THEN 1 ELSE 0 END) AS prepared_count,
+              SUM(CASE WHEN COALESCE(p.envoyer_en_cuisine, 0) = 1 AND oi.statut_cuisine <> 'PRETE' THEN 1 ELSE 0 END) AS pending_preparation,
+              SUM(CASE WHEN oi.statut_service <> 'SERVIE' THEN 1 ELSE 0 END) AS pending_service
+         FROM order_items oi
+         LEFT JOIN products p ON p.id = oi.product_id
+        WHERE oi.order_id = ?`,
+      [item.order_id]
+    );
+    let orderStatus = 'EN_COURS';
+    if (Number(summary.total || 0) > 0 && Number(summary.pending_service || 0) === 0) orderStatus = 'SERVIE';
+    else if (Number(summary.prepared_count || 0) > 0 && Number(summary.pending_preparation || 0) === 0) orderStatus = 'PRETE';
+    await conn.query('UPDATE orders SET statut = ? WHERE id = ?', [orderStatus, item.order_id]);
+    return { order_id: Number(item.order_id), item_id: Number(item.id), item_status: status, statut: orderStatus };
+  });
+}
+
 module.exports = {
   TablesRestaurant, Orders, OrderItems,
   RestaurantCashiers, RestaurantSessions,
   getMissingStandardRestaurantTableNumbers,
   createOrderWithItems, updateOrderWithItems, orderWithItems, activeOrderByTable, ordersByTable, ensureRestaurantSchema, ingredientNeeds, restoreOrderIngredients,
-  getKitchenOrders, markRestaurantKitchenItemReady,
+  getKitchenOrders, markRestaurantKitchenItemReady, updateRestaurantOrderItemStatus,
   syncOrderIngredients,
   recordRestaurantIngredientMovement, consumeRestaurantRecipeIngredients,
   closeAllRestaurantOrders, updateOrderStatus,

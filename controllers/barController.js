@@ -16,6 +16,7 @@ const {
   updateBarOrder,
   deleteBarOrder,
   updateBarOrderStatus,
+  updateBarOrderItemStatus,
   closeAllBarOrders,
 } = require('../models/barOrder.model');
 const {
@@ -456,9 +457,19 @@ async function updateBarOrderStatusHandler(req, res) {
   if (!['EN_ATTENTE', 'EN_PREPARATION', 'PRETE', 'SERVIE', 'ENCAISSEE', 'ANNULEE'].includes(statut)) {
     throw ApiError.badRequest('Statut de commande invalide');
   }
+  if (['PRETE', 'SERVIE'].includes(statut)) {
+    throw ApiError.badRequest('Mettez à jour chaque article depuis le détail de la commande.');
+  }
   const order = await updateBarOrderStatus(req.params.id, statut, moyen_paiement, req.user);
   if (!order) throw ApiError.notFound(`Commande #${req.params.id} introuvable`);
   return ok(res, order);
+}
+
+async function updateBarOrderItemStatusHandler(req, res) {
+  const itemId = Number(req.params.itemId);
+  if (!Number.isSafeInteger(itemId) || itemId <= 0) throw ApiError.badRequest('Identifiant d’article invalide.');
+  const statut = String(req.body?.statut || '').toUpperCase();
+  return ok(res, await updateBarOrderItemStatus(itemId, statut, req.user));
 }
 
 async function getBarOrderPaymentsHandler(req, res) {
@@ -523,7 +534,7 @@ module.exports = {
   addTransactionHandler, latestTransactionsByProductHandler, listTransactionsHandler,
   listBarOrdersHandler, listBarHistoryHandler, listBarHistoryExclusionsHandler, hideBarHistoryEntryHandler, getBarReportHandler, saveBarReportHandler,
   getProductHistoryHandler, deleteProductHistoryEntryHandler, getMonthlySalesReportHandler,
-  createBarOrderHandler, activeOrderByTableHandler, appendActiveTableItemsHandler, updateBarOrderHandler, deleteBarOrderHandler, updateBarOrderStatusHandler,
+  createBarOrderHandler, activeOrderByTableHandler, appendActiveTableItemsHandler, updateBarOrderHandler, deleteBarOrderHandler, updateBarOrderStatusHandler, updateBarOrderItemStatusHandler,
   getBarOrderPaymentsHandler, recordBarOrderPaymentsHandler, correctBarOrderPaymentHandler, closeAllBarOrdersHandler,
   normalizeBarOrderRequest,
 };

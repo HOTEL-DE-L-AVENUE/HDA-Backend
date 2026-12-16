@@ -33,7 +33,7 @@ router.use(requireAuth, (req, res, next) => {
     if (method === 'GET' && /^\/sales-report\/\d{4}$/.test(path)) return next();
     if (method === 'POST' && path === '/orders') return next();
     if (method === 'GET' && (/^\/orders\/[^/]+\/(?:detail|invoice(?:\.pdf)?)$/.test(path) || /^\/orders\/active-by-table\/\d+$/.test(path))) return next();
-    if (method === 'PUT' && (/^\/orders\/[^/]+$/.test(path) || /^\/orders\/[^/]+\/status$/.test(path))) return next();
+    if (method === 'PUT' && (/^\/orders\/items\/\d+\/status$/.test(path) || /^\/orders\/[^/]+$/.test(path) || /^\/orders\/[^/]+\/status$/.test(path))) return next();
     if (method === 'POST' && ['/payments', '/reports', '/orders/close-all', '/cashier/open', '/cashier/close'].includes(path)) return next();
     if (method === 'POST' && /^\/payments\/\d+\/correct$/.test(path)) return next();
     return next(ApiError.forbidden('Le rôle caisse est limité aux chiffres et aux opérations d’encaissement du restaurant'));
@@ -103,6 +103,7 @@ router.get('/orders/active-by-table/:tableId', ctrl.activeOrderByTableHandler);
 router.get('/orders/history-total', ctrl.historyTotalHandler);
 router.get('/kitchen/orders', requireRole('admin', 'cuisine'), ctrl.kitchenOrdersHandler);
 router.put('/kitchen/items/:itemId/ready', requireRole('admin', 'cuisine'), ctrl.markKitchenOrderItemReadyHandler);
+router.put('/orders/items/:itemId/status', requireRole('admin', 'caisse', 'caissier'), ctrl.updateRestaurantOrderItemStatusHandler);
 router.get('/orders/:id/invoice', requireRole('admin', 'manager', 'caisse', 'caissier'), ctrl.orderInvoiceHandler);
 router.get('/orders/:id/invoice.pdf', requireRole('admin', 'manager', 'caisse', 'caissier'), ctrl.orderInvoicePdfHandler);
 router.get('/orders/:id/detail', ctrl.orderDetailHandler);
