@@ -15,6 +15,12 @@ function logDatabaseError(err, req) {
   });
 }
 
+function internalErrorMessage(err) {
+  if (process.env.NODE_ENV === 'production') return 'Erreur interne du serveur.';
+  const reason = err.sqlMessage || err.message || 'Erreur inconnue';
+  return `Erreur interne du serveur (${err.code || err.name || 'ERROR'}) : ${reason}`;
+}
+
 // eslint-disable-next-line no-unused-vars
 function errorHandler(err, req, res, next) {
   if (err instanceof ApiError) {
@@ -36,11 +42,11 @@ function errorHandler(err, req, res, next) {
   }
   if (err && err.code === 'ER_BAD_FIELD_ERROR') {
     logDatabaseError(err, req);
-    return fail(res, 500, 'Erreur interne du serveur.');
+    return fail(res, 500, internalErrorMessage(err));
   }
   if (err && err.code === 'ER_NO_SUCH_TABLE') {
     logDatabaseError(err, req);
-    return fail(res, 500, 'Erreur interne du serveur.');
+    return fail(res, 500, internalErrorMessage(err));
   }
   if (err && err.code === 'ER_NO_DEFAULT_FOR_FIELD') {
     logDatabaseError(err, req);
@@ -56,7 +62,7 @@ function errorHandler(err, req, res, next) {
   }
 
   console.error('[error]', err);
-  return fail(res, 500, 'Erreur interne du serveur.');
+  return fail(res, 500, internalErrorMessage(err));
 }
 
 module.exports = { notFoundHandler, errorHandler };

@@ -22,7 +22,6 @@ router.use(requireAuth, (req, res, next) => {
   const method = req.method;
   const hasRestaurant = assignedModules(req.user?.module).includes('restaurant');
   if (role === 'cuisine') {
-    if (!hasRestaurant) return next(ApiError.forbidden('Le module Restaurant n’est pas attribué à cet utilisateur'));
     if (method === 'GET' && path === '/kitchen/orders') return next();
     if (method === 'PUT' && /^\/kitchen\/items\/\d+\/ready$/.test(path)) return next();
     return next(ApiError.forbidden('Le rôle cuisine est limité à la file de préparation Restaurant'));

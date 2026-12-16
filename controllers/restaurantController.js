@@ -401,12 +401,150 @@ const productsCrud = {
     }));
   },
   remove: async (req, res) => {
-    const product = await stock.Products.findById(req.params.id);
+    await resto.ensureRestaurantSchema();
+    const id = req.params.id;
+    const product = await stock.Products.findById(id);
     if (!product || product.source_module !== 'RESTAURANT') {
       throw ApiError.notFound(`Produit restaurant #${req.params.id} introuvable`);
     }
-    // Keep historical links by archiving the product, but free its menu code.
-    await stock.Products.update(req.params.id, { actif: false, code: null });
+
+    // Keep purchase and minibar history intact while allowing the catalog
+    // product to be physically removed. These tables predate product snapshots.
+    for (const tableName of ['purchase_items', 'minibar_consumptions']) {
+      const [columns] = await pool.query(`SHOW COLUMNS FROM \`${tableName}\``);
+      if (!columns.some((column) => column.Field === 'product_nom')) {
+        await pool.query(`ALTER TABLE \`${tableName}\` ADD COLUMN product_nom VARCHAR(255) NULL`);
+      }
+      if (tableName === 'minibar_consumptions') {
+        const productIdColumn = columns.find((column) => column.Field === 'product_id');
+        if (productIdColumn?.Null !== 'YES') {
+          const [foreignKeys] = await pool.query(
+            `SELECT k.CONSTRAINT_NAME, k.REFERENCED_TABLE_NAME, k.REFERENCED_COLUMN_NAME,
+                    r.UPDATE_RULE, r.DELETE_RULE
+               FROM information_schema.KEY_COLUMN_USAGE k
+               JOIN information_schema.REFERENTIAL_CONSTRAINTS r
+                 ON r.CONSTRAINT_SCHEMA = k.CONSTRAINT_SCHEMA
+                AND r.TABLE_NAME = k.TABLE_NAME
+                AND r.CONSTRAINT_NAME = k.CONSTRAINT_NAME
+              WHERE k.TABLE_SCHEMA = DATABASE()
+                AND k.TABLE_NAME = 'minibar_consumptions'
+                AND k.COLUMN_NAME = 'product_id'
+                AND k.REFERENCED_TABLE_NAME IS NOT NULL`
+          );
+          const dropForeignKeys = [];
+          const addForeignKeys = [];
+          for (const foreignKey of foreignKeys) {
+            const constraintName = String(foreignKey.CONSTRAINT_NAME).replace(/`/g, '``');
+            const onDelete = ['CASCADE', 'SET NULL', 'NO ACTION', 'RESTRICT'].includes(foreignKey.DELETE_RULE)
+              ? foreignKey.DELETE_RULE
+              : 'RESTRICT';
+            const onUpdate = ['CASCADE', 'SET NULL', 'NO ACTION', 'RESTRICT'].includes(foreignKey.UPDATE_RULE)
+              ? foreignKey.UPDATE_RULE
+              : 'RESTRICT';
+            dropForeignKeys.push(`DROP FOREIGN KEY \`${constraintName}\``);
+            addForeignKeys.push(
+              `ADD CONSTRAINT \`${constraintName}\` FOREIGN KEY (product_id) REFERENCES \`${foreignKey.REFERENCED_TABLE_NAME}\` (\`${foreignKey.REFERENCED_COLUMN_NAME}\`) ON DELETE ${onDelete} ON UPDATE ${onUpdate}`
+            );
+          }
+          await pool.query(
+            `ALTER TABLE minibar_consumptions ${[
+              ...dropForeignKeys,
+              'MODIFY COLUMN product_id BIGINT UNSIGNED NULL',
+              ...addForeignKeys,
+            ].join(', ')}`
+          );
+        }
+      }
+    }
+
+    await withTransaction(async (conn) => {
+      // Keep historical order lines readable after removing their catalog link.
+      await conn.query(
+        `UPDATE order_items
+            SET product_nom = COALESCE(NULLIF(product_nom, ''), ?), product_id = NULL
+          WHERE product_id = ?`,
+        [product.nom || `Produit #${id}`, id]
+      );
+      // Preserve stock movement records, but detach them from the deleted
+      // catalog row and keep its name in the movement reason.
+      await conn.query(
+        `UPDATE stock_movements
+            SET motif = CONCAT('Produit supprimé : ', ?, CASE WHEN motif IS NULL OR motif = '' THEN '' ELSE CONCAT(' — ', motif) END),
+                product_id = NULL
+          WHERE product_id = ?`,
+        [product.nom || `Produit #${id}`, id]
+      );
+      // A recipe belongs to its finished product, so remove that product's
+      // recipe rows and ingredients with it.
+      await conn.query(
+        `DELETE ri FROM recipe_items ri
+          JOIN recipes r ON r.id = ri.recipe_id
+         WHERE r.product_id = ?`,
+        [id]
+      );
+      await conn.query('DELETE FROM recipes WHERE product_id = ?', [id]);
+      // Remove this product from other recipes when it was used as an ingredient.
+      await conn.query('DELETE FROM recipe_items WHERE ingredient_id = ?', [id]);
+      // Remove current inventory rows before deleting the catalog row.
+      await conn.query('DELETE FROM stocks WHERE product_id = ?', [req.params.id]);
+
+      const [references] = await conn.query(
+        `SELECT k.TABLE_NAME, k.COLUMN_NAME, c.IS_NULLABLE
+           FROM information_schema.KEY_COLUMN_USAGE k
+           JOIN information_schema.COLUMNS c
+             ON c.TABLE_SCHEMA = k.TABLE_SCHEMA
+            AND c.TABLE_NAME = k.TABLE_NAME
+            AND c.COLUMN_NAME = k.COLUMN_NAME
+          WHERE k.TABLE_SCHEMA = DATABASE()
+            AND k.REFERENCED_TABLE_NAME = 'products'
+            AND k.REFERENCED_COLUMN_NAME = 'id'`
+      );
+      for (const reference of references) {
+        const tableName = String(reference.TABLE_NAME);
+        const columnName = String(reference.COLUMN_NAME);
+        if (['stocks', 'stock_movements', 'order_items', 'recipes'].includes(tableName)) continue;
+
+        if (tableName === 'room_minibar') {
+          await conn.query('DELETE FROM room_minibar WHERE product_id = ?', [id]);
+          continue;
+        }
+        if (reference.IS_NULLABLE === 'YES') {
+          const [[snapshotColumn]] = await conn.query(
+            `SELECT COUNT(*) AS found
+               FROM information_schema.COLUMNS
+              WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = ? AND COLUMN_NAME = 'product_nom'`,
+            [tableName]
+          );
+          if (Number(snapshotColumn?.found) > 0) {
+            await conn.query(
+              `UPDATE \`${tableName}\`
+                  SET product_nom = COALESCE(NULLIF(product_nom, ''), ?), \`${columnName}\` = NULL
+                WHERE \`${columnName}\` = ?`,
+              [product.nom || `Produit #${id}`, id]
+            );
+          } else {
+            await conn.query(
+              `UPDATE \`${tableName}\` SET \`${columnName}\` = NULL WHERE \`${columnName}\` = ?`,
+              [id]
+            );
+          }
+          continue;
+        }
+
+        const [[usage]] = await conn.query(
+          `SELECT COUNT(*) AS total FROM \`${tableName}\` WHERE \`${columnName}\` = ?`,
+          [id]
+        );
+        if (Number(usage?.total) > 0) {
+          throw ApiError.conflict(`Suppression impossible : ${tableName}.${columnName} contient une référence obligatoire à cet article.`);
+        }
+      }
+
+      await conn.query(
+        "DELETE FROM products WHERE id = ? AND source_module = 'RESTAURANT'",
+        [req.params.id]
+      );
+    });
     return noContent(res);
   }
 };
