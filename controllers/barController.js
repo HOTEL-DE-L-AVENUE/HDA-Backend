@@ -29,6 +29,7 @@ const { createCrudController } = require('./controllerFactory');
 const ApiError = require('../utils/ApiError');
 const { ok, created } = require('../utils/apiResponse');
 const { canViewBarOrder, canAppendToBarOrderByUser } = require('../utils/barOrderAccess');
+const { canCorrectBarOrderPayment } = require('../utils/barPaymentRules');
 
 const tablesCrud = {
   ...createCrudController(BarTables, { filterable: ['statut'] }),
@@ -459,7 +460,14 @@ async function getBarOrderPaymentsHandler(req, res) {
   if (!Number.isSafeInteger(orderId) || orderId <= 0) {
     throw ApiError.badRequest('Identifiant de commande invalide.');
   }
-  return ok(res, await getBarOrderPaymentHistory(orderId));
+  const payments = await getBarOrderPaymentHistory(orderId);
+  return ok(res, payments.map((payment) => ({
+    ...payment,
+    can_correct: Number(payment.montant) > 0
+      && !payment.is_reversed
+      && !payment.reversal_of_payment_id
+      && canCorrectBarOrderPayment(payment, req.user),
+  })));
 }
 
 async function recordBarOrderPaymentsHandler(req, res) {

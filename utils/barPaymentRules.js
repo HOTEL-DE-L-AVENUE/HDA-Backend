@@ -31,16 +31,9 @@ function normalizeBarOrderPayments(payments, balanceDue) {
   return { payments: normalized, total };
 }
 
-function canCorrectBarOrderPayment(payment, user, activeSession) {
+function canCorrectBarOrderPayment(payment, user) {
   const role = String(user?.role || '').toLowerCase();
-  const userId = Number(user?.id_admin ?? user?.id);
-  if (role === 'admin' || role === 'manager') return true;
-  return ['caisse', 'caissier'].includes(role)
-    && Number(payment?.created_by) === userId
-    && Number(payment?.cashier_session_id) > 0
-    && Number(payment?.cashier_session_id) === Number(activeSession?.id)
-    && Number(activeSession?.user_id) === userId
-    && !activeSession?.fermeture_at;
+  return ['admin', 'caisse', 'caissier'].includes(role);
 }
 
 function normalizeBarOrderPaymentCorrection({ payment, method, reason, user, activeSession }) {
@@ -52,8 +45,8 @@ function normalizeBarOrderPaymentCorrection({ payment, method, reason, user, act
   if (normalizedMethod === String(payment?.moyen_paiement || '').trim().toUpperCase()) {
     throw new Error('Choisissez un mode différent du mode de paiement actuel.');
   }
-  if (!canCorrectBarOrderPayment(payment, user, activeSession)) {
-    throw new Error('La correction est réservée à l’auteur du paiement pendant sa session ouverte, ou à la direction.');
+  if (!canCorrectBarOrderPayment(payment, user)) {
+    throw new Error('La correction du mode de paiement est réservée à la caisse et à l’administrateur.');
   }
   return { moyen_paiement: normalizedMethod, motif: correctionReason };
 }

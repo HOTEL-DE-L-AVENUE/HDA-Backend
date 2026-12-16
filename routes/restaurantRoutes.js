@@ -125,7 +125,7 @@ router.use('/sessions', createCrudRouter(ctrl.sessionsCrud));
 
 // Payments
 router.post('/payments', ctrl.processPaymentHandler);
-router.post('/payments/:paymentId/correct', requireRole('admin', 'manager', 'caisse', 'caissier'), ctrl.correctPaymentHandler);
+router.post('/payments/:paymentId/correct', requireRole('admin', 'caisse', 'caissier'), ctrl.correctPaymentHandler);
 router.post('/bill-to-room', ctrl.billToRoomHandler);
 
 // Stats

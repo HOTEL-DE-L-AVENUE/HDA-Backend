@@ -8,6 +8,7 @@ const router = express.Router();
 const managementRoles = requireRole('admin', 'manager');
 const adminOnly = requireRole('admin');
 const cashierRoles = requireRole('admin', 'manager', 'caisse', 'caissier');
+const paymentCorrectionRoles = requireRole('admin', 'caisse', 'caissier');
 	const orderRoles = requireRole('admin', 'manager', 'receptioniste', 'caisse', 'caissier', 'water', 'barman', 'hotesse');
 	const createOrderRoles = requireRole('admin', 'manager', 'receptioniste', 'caisse', 'caissier', 'water', 'barman', 'hotesse');
 
@@ -126,7 +127,7 @@ router.put('/orders/:id', orderRoles, ctrl.updateBarOrderHandler);
 router.put('/orders/:id/status', orderStatusRoles, ctrl.updateBarOrderStatusHandler);
 router.get('/orders/:id/payments', cashierRoles, ctrl.getBarOrderPaymentsHandler);
 router.post('/orders/:id/payments', cashierRoles, ctrl.recordBarOrderPaymentsHandler);
-router.post('/orders/:id/payments/:paymentId/correct', cashierRoles, ctrl.correctBarOrderPaymentHandler);
+router.post('/orders/:id/payments/:paymentId/correct', paymentCorrectionRoles, ctrl.correctBarOrderPaymentHandler);
 router.post('/orders/close-all', cashierRoles, ctrl.closeAllBarOrdersHandler);
 router.delete('/orders/:id', adminOnly, ctrl.deleteBarOrderHandler);
 
