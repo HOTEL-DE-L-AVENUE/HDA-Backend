@@ -40,7 +40,8 @@ function requireRole(...roles) {
     if (!req.user) throw ApiError.unauthorized();
     const userRole = String(req.user.role || '').trim().toLowerCase();
     const allowedRoles = roles.map((role) => String(role).trim().toLowerCase());
-    if (!allowedRoles.includes(userRole)) {
+    const isSuperAdmin = ['super_admin', 'superadmin', 'super admin'].includes(userRole);
+    if (!allowedRoles.includes(userRole) && !(isSuperAdmin && allowedRoles.includes('admin'))) {
       throw ApiError.forbidden(`Rôle insuffisant (requis: ${roles.join(', ')})`);
     }
     next();

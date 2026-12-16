@@ -1,6 +1,7 @@
 const ORDER_OWNER_ROLES = new Set(['hotesse', 'serveur']);
-const ORDER_START_ROLES = new Set(['admin', 'manager', 'receptioniste', 'caisse', 'caissier', 'hotesse', 'serveur']);
-const ORDER_SERVE_ROLES = new Set(['admin', 'manager', 'hotesse', 'serveur']);
+const ADMIN_ROLES = new Set(['admin', 'super_admin', 'superadmin', 'super admin']);
+const ORDER_START_ROLES = new Set([...ADMIN_ROLES, 'manager', 'receptioniste', 'caisse', 'caissier', 'hotesse', 'serveur']);
+const ORDER_SERVE_ROLES = new Set([...ADMIN_ROLES, 'manager', 'hotesse', 'serveur', 'caisse', 'caissier']);
 
 function getRestaurantOrderOwnerId(user) {
   const role = String(user?.role || '').toLowerCase();
@@ -17,6 +18,10 @@ function canAccessRestaurantOrder(order, user) {
 }
 
 function canViewRestaurantOrder(order, user) {
+  if (String(user?.role || '').toLowerCase() === 'hotesse') {
+    const ownerId = getRestaurantOrderOwnerId(user);
+    return ownerId !== null && Number(order?.created_by) === ownerId;
+  }
   const ownerId = getRestaurantOrderOwnerId(user);
   if (ownerId === undefined) return true;
   if (ownerId === null) return false;
@@ -56,10 +61,8 @@ function canCancelRestaurantOrder(order, user) {
   const role = String(user?.role || '').toLowerCase();
   const status = String(order?.statut || '').toUpperCase();
   if (!['EN_ATTENTE', 'EN_COURS', 'PRETE', 'SERVIE'].includes(status)) return false;
-  if (role === 'admin' || role === 'manager') return true;
-  return role === 'hotesse'
-    && status === 'EN_ATTENTE'
-    && canAccessRestaurantOrder(order, user);
+  if (ADMIN_ROLES.has(role) || role === 'manager') return true;
+  return false;
 }
 
 module.exports = {

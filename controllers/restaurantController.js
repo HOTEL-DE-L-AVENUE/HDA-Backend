@@ -1,5 +1,6 @@
 // controllers/restaurantController.js
 const resto = require('../models/restaurantModel');
+const barOrders = require('../models/barOrder.model');
 const { createCrudController } = require('./controllerFactory');
 const ApiError = require('../utils/ApiError');
 const { convertQuantity } = require('../utils/unitConversion');
@@ -73,7 +74,9 @@ const ordersCrud = {
     let whereValues = baseWhereValues;
     if (ownerId !== undefined) {
       const requestedPredicate = baseWhereSql.replace(/^WHERE\s*/i, '').trim();
-      const visibilityPredicate = "(created_by = ? OR statut IN ('EN_COURS', 'PRETE'))";
+      const visibilityPredicate = String(req.user?.role || '').toLowerCase() === 'hotesse'
+        ? 'created_by = ?'
+        : "(created_by = ? OR statut IN ('EN_COURS', 'PRETE'))";
       whereSql = `WHERE (${visibilityPredicate}${requestedPredicate ? ` AND (${requestedPredicate})` : ''})`;
       whereValues = [ownerId, ...baseWhereValues];
     }
@@ -1108,7 +1111,11 @@ async function ordersInProgressHandler(req, res) {
   if (ownerId === null) {
     throw ApiError.forbidden('Identifiant utilisateur invalide pour consulter les commandes.');
   }
-  const ownerFilter = ownerId === undefined ? '' : " AND (o.created_by = ? OR o.statut IN ('EN_COURS', 'PRETE'))";
+  const ownerFilter = ownerId === undefined
+    ? ''
+    : String(req.user?.role || '').toLowerCase() === 'hotesse'
+      ? ' AND o.created_by = ?'
+      : " AND (o.created_by = ? OR o.statut IN ('EN_COURS', 'PRETE'))";
   const params = ownerId === undefined ? [] : [ownerId];
   const [rows] = await pool.query(
     `SELECT o.*, c.nom as client_nom, c.prenom as client_prenom,
@@ -1366,6 +1373,9 @@ async function updateOrderStatusHandler(req, res) {
   if (!statut || !['EN_COURS', 'PRETE', 'SERVIE', 'ANNULEE'].includes(statut)) {
     throw ApiError.badRequest('statut invalide');
   }
+  if (['PRETE', 'SERVIE'].includes(statut)) {
+    throw ApiError.badRequest('Mettez à jour chaque article depuis le détail de la commande.');
+  }
 
   await resto.ensureRestaurantSchema();
   let updatedStatus = statut;
@@ -1380,6 +1390,10 @@ async function updateOrderStatusHandler(req, res) {
     }
     if (statut === 'EN_COURS' && !canUserStartRestaurantOrder(req.user)) {
       throw ApiError.forbidden('Votre rôle ne permet pas de démarrer une commande.');
+    }
+    if (statut === 'EN_COURS' && !['admin', 'super_admin', 'superadmin', 'super admin', 'manager', 'caisse', 'caissier'].includes(String(req.user?.role || '').toLowerCase())
+      && Number(order.created_by) !== Number(req.user?.id_admin ?? req.user?.id)) {
+      throw ApiError.forbidden('Vous pouvez uniquement démarrer une commande que vous avez créée.');
     }
     if (statut === 'PRETE' && !['admin', 'manager', 'caisse', 'caissier'].includes(String(req.user?.role || '').toLowerCase())) {
       throw ApiError.forbidden('La caisse, la direction ou l’administrateur peut marquer la commande prête.');
@@ -1454,7 +1468,8 @@ async function updateOrderStatusHandler(req, res) {
 }
 
 async function kitchenOrdersHandler(req, res) {
-  return ok(res, await resto.getKitchenOrders());
+  const [restaurantOrders, barKitchenOrders] = await Promise.all([resto.getKitchenOrders(), barOrders.getBarKitchenOrders()]);
+  return ok(res, [...restaurantOrders, ...barKitchenOrders].sort((a, b) => new Date(a.created_at) - new Date(b.created_at)));
 }
 
 async function markKitchenOrderItemReadyHandler(req, res) {
@@ -1462,7 +1477,15 @@ async function markKitchenOrderItemReadyHandler(req, res) {
   if (!Number.isSafeInteger(itemId) || itemId < 1) {
     throw ApiError.badRequest('Identifiant d’article invalide.');
   }
+  const sourceModule = String(req.query?.module || 'RESTAURANT').toUpperCase();
+  if (sourceModule === 'BAR') return ok(res, await barOrders.markBarKitchenItemReady(itemId));
   return ok(res, await resto.markRestaurantKitchenItemReady(itemId));
+}
+
+async function updateRestaurantOrderItemStatusHandler(req, res) {
+  const itemId = Number(req.params.itemId);
+  if (!Number.isSafeInteger(itemId) || itemId < 1) throw ApiError.badRequest('Identifiant d’article invalide.');
+  return ok(res, await resto.updateRestaurantOrderItemStatus(itemId, req.body?.statut, req.user));
 }
 
 async function removeOrderHandler(req, res) {
@@ -1856,7 +1879,7 @@ module.exports = {
   adjustRestaurantStockHandler, removeRestaurantStockHandler, consumeRestaurantPortionHandler,
   getRestaurantPurchasesHandler, getRestaurantPurchaseByIdHandler,
   listRestaurantPurchasesHandler, restaurantPurchaseDetailHandler, createRestaurantPurchaseHandler,
-  menuHandler, updateOrderStatusHandler, kitchenOrdersHandler, markKitchenOrderItemReadyHandler, removeOrderHandler, historyTotalHandler, openCashierHandler, closeCashierHandler,
+  menuHandler, updateOrderStatusHandler, kitchenOrdersHandler, markKitchenOrderItemReadyHandler, updateRestaurantOrderItemStatusHandler, removeOrderHandler, historyTotalHandler, openCashierHandler, closeCashierHandler,
   isAllowedRestaurantStatusTransition,
   cashierStatusHandler, processPaymentHandler, correctPaymentHandler, billToRoomHandler, statsHandler,
 };
