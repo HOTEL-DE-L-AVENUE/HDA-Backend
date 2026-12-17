@@ -221,6 +221,13 @@ const migrations = [
     },
   },
   {
+    id: '20261217_bar_fridge_stock_location',
+    up: async () => {
+      await pool.query("INSERT IGNORE INTO stock_locations (id, nom) VALUES (10, 'Frigo Bar')");
+      await pool.query("UPDATE stock_locations SET nom = 'Frigo Bar' WHERE id = 10");
+    },
+  },
+  {
     id: '20261123_stock_movement_schema_compat',
     up: async () => {
       await stockModel.ensureStockMovementsSchema();
@@ -296,6 +303,168 @@ const migrations = [
           (9, 'Cuisine rooftop')
         ON DUPLICATE KEY UPDATE nom = VALUES(nom)
       `);
+    },
+  },
+  {
+    id: '20261217_bar_product_archive_support',
+    up: async () => {
+      const [columns] = await pool.query("SHOW COLUMNS FROM bar_products LIKE 'archived_at'");
+      if (!columns.length) {
+        await pool.query('ALTER TABLE bar_products ADD COLUMN archived_at DATETIME NULL DEFAULT NULL');
+      }
+    },
+  },
+  {
+    id: '20261217_restore_bar_menu_products',
+    up: async () => {
+      await pool.query("UPDATE bar_products SET archived_at = NULL WHERE type_produit = 'PRODUIT_FINI'");
+    },
+  },
+  {
+    id: '20261217_bar_rooftop_fridge_location',
+    up: async () => {
+      await pool.query("INSERT INTO stock_locations (id, nom) VALUES (11, 'Frigo Rooftop') ON DUPLICATE KEY UPDATE nom = VALUES(nom)");
+    },
+  },
+  {
+    id: '20261217_bar_fridge_sales_inventory',
+    up: async () => {
+      const [tables] = await pool.query("SHOW TABLES LIKE 'bar_order_items'");
+      if (!tables.length) return;
+      const [columns] = await pool.query("SHOW COLUMNS FROM bar_order_items LIKE 'fridge_stock_location_id'");
+      if (!columns.length) {
+        await pool.query('ALTER TABLE bar_order_items ADD COLUMN fridge_stock_location_id BIGINT UNSIGNED NULL AFTER source_product_id');
+      }
+      const [productColumns] = await pool.query("SHOW COLUMNS FROM bar_order_items LIKE 'fridge_stock_product_id'");
+      if (!productColumns.length) {
+        await pool.query('ALTER TABLE bar_order_items ADD COLUMN fridge_stock_product_id BIGINT UNSIGNED NULL AFTER fridge_stock_location_id');
+      }
+    },
+  },
+  {
+    id: '20261217_quintana_fridge_location',
+    up: async () => {
+      await pool.query("INSERT INTO stock_locations (id, nom) VALUES (12, 'Frigo Quintana') ON DUPLICATE KEY UPDATE nom = VALUES(nom)");
+    },
+  },
+  {
+    id: '20261217_merge_quintana_fridge_into_rooftop',
+    up: async () => {
+      const conn = await pool.getConnection();
+      const tableExists = async (table) => {
+        const [[row]] = await conn.query(
+          'SELECT COUNT(*) AS total FROM information_schema.TABLES WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = ?',
+          [table]
+        );
+        return Number(row.total) > 0;
+      };
+      try {
+        await conn.beginTransaction();
+        // Merge balances first, preserving the existing Rooftop stock row IDs.
+        await conn.query(`
+          UPDATE stocks rooftop
+          JOIN stocks quintana ON quintana.product_id = rooftop.product_id AND quintana.location_id = 12
+          SET rooftop.quantite = COALESCE(rooftop.quantite, 0) + COALESCE(quintana.quantite, 0),
+              rooftop.seuil_minimum = COALESCE(rooftop.seuil_minimum, 0) + COALESCE(quintana.seuil_minimum, 0),
+              rooftop.seuil_maximum = CASE
+                WHEN rooftop.seuil_maximum IS NULL AND quintana.seuil_maximum IS NULL THEN NULL
+                ELSE COALESCE(rooftop.seuil_maximum, 0) + COALESCE(quintana.seuil_maximum, 0)
+              END,
+              rooftop.stock_initial = CASE
+                WHEN rooftop.stock_initial IS NULL AND quintana.stock_initial IS NULL THEN NULL
+                ELSE COALESCE(rooftop.stock_initial, 0) + COALESCE(quintana.stock_initial, 0)
+              END,
+              rooftop.stock_initial_date = CASE
+                WHEN rooftop.stock_initial_date IS NULL THEN quintana.stock_initial_date
+                WHEN quintana.stock_initial_date IS NULL THEN rooftop.stock_initial_date
+                ELSE LEAST(rooftop.stock_initial_date, quintana.stock_initial_date)
+              END
+          WHERE rooftop.location_id = 11
+        `);
+        await conn.query(`
+          DELETE quintana FROM stocks quintana
+          JOIN stocks rooftop ON rooftop.product_id = quintana.product_id AND rooftop.location_id = 11
+          WHERE quintana.location_id = 12
+        `);
+        await conn.query('UPDATE stocks SET location_id = 11 WHERE location_id = 12');
+
+        if (await tableExists('stock_movements')) {
+          await conn.query('UPDATE stock_movements SET location_id = 11 WHERE location_id = 12');
+        }
+        if (await tableExists('stock_inventories')) {
+          await conn.query('UPDATE stock_inventories SET location_id = 11 WHERE location_id = 12');
+        }
+        if (await tableExists('stock_transfers')) {
+          await conn.query('UPDATE stock_transfers SET source_location_id = 11 WHERE source_location_id = 12');
+          await conn.query('UPDATE stock_transfers SET destination_location_id = 11 WHERE destination_location_id = 12');
+        }
+        if (await tableExists('stock_transfer_requests')) {
+          await conn.query(`
+            UPDATE stock_transfer_requests
+               SET statut = 'REFUSE', reviewed_at = NOW(),
+                   review_comment = CONCAT(COALESCE(review_comment, ''), ' Emplacement Quintana fusionné avec Rooftop; transfert annulé.')
+             WHERE statut = 'EN_ATTENTE'
+               AND ((source_location_id = 12 AND destination_location_id = 11)
+                 OR (source_location_id = 11 AND destination_location_id = 12))
+          `);
+          await conn.query('UPDATE stock_transfer_requests SET source_location_id = 11 WHERE source_location_id = 12');
+          await conn.query('UPDATE stock_transfer_requests SET destination_location_id = 11 WHERE destination_location_id = 12');
+        }
+        if (await tableExists('restaurant_ingredient_stocks')) {
+          await conn.query(`
+            UPDATE restaurant_ingredient_stocks rooftop
+            JOIN restaurant_ingredient_stocks quintana
+              ON quintana.ingredient_id = rooftop.ingredient_id AND quintana.location_id = 12
+            SET rooftop.quantite = rooftop.quantite + quintana.quantite,
+                rooftop.seuil_minimum = COALESCE(rooftop.seuil_minimum, 0) + COALESCE(quintana.seuil_minimum, 0),
+                rooftop.seuil_maximum = CASE
+                  WHEN rooftop.seuil_maximum IS NULL AND quintana.seuil_maximum IS NULL THEN NULL
+                  ELSE COALESCE(rooftop.seuil_maximum, 0) + COALESCE(quintana.seuil_maximum, 0)
+                END,
+                rooftop.stock_initial = CASE
+                  WHEN rooftop.stock_initial IS NULL AND quintana.stock_initial IS NULL THEN NULL
+                  ELSE COALESCE(rooftop.stock_initial, 0) + COALESCE(quintana.stock_initial, 0)
+                END,
+                rooftop.stock_initial_date = CASE
+                  WHEN rooftop.stock_initial_date IS NULL THEN quintana.stock_initial_date
+                  WHEN quintana.stock_initial_date IS NULL THEN rooftop.stock_initial_date
+                  ELSE LEAST(rooftop.stock_initial_date, quintana.stock_initial_date)
+                END
+            WHERE rooftop.location_id = 11
+          `);
+          await conn.query(`
+            DELETE quintana FROM restaurant_ingredient_stocks quintana
+            JOIN restaurant_ingredient_stocks rooftop
+              ON rooftop.ingredient_id = quintana.ingredient_id AND rooftop.location_id = 11
+            WHERE quintana.location_id = 12
+          `);
+          await conn.query('UPDATE restaurant_ingredient_stocks SET location_id = 11 WHERE location_id = 12');
+        }
+        if (await tableExists('restaurant_ingredient_stock_movements')) {
+          await conn.query('UPDATE restaurant_ingredient_stock_movements SET location_id = 11 WHERE location_id = 12');
+        }
+        if (await tableExists('bar_order_items')) {
+          await conn.query('UPDATE bar_order_items SET fridge_stock_location_id = 11 WHERE fridge_stock_location_id = 12');
+        }
+        if (await tableExists('stock_central_item_exclusions')) {
+          await conn.query(`
+            INSERT IGNORE INTO stock_central_item_exclusions (item_type, item_id, depot_location_id)
+            SELECT item_type, item_id, 11 FROM stock_central_item_exclusions WHERE depot_location_id = 12
+          `);
+          await conn.query('DELETE FROM stock_central_item_exclusions WHERE depot_location_id = 12');
+        }
+        if (await tableExists('stock_central_receipts')) {
+          await conn.query('UPDATE stock_central_receipts SET depot_location_id = 11 WHERE depot_location_id = 12');
+        }
+        await conn.query("UPDATE stock_locations SET nom = 'Frigo Rooftop' WHERE id = 11");
+        await conn.query('DELETE FROM stock_locations WHERE id = 12');
+        await conn.commit();
+      } catch (error) {
+        await conn.rollback();
+        throw error;
+      } finally {
+        conn.release();
+      }
     },
   },
 ];

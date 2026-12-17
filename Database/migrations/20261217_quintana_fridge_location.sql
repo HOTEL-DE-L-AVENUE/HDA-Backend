@@ -1,0 +1,3 @@
+-- Frigo Quintana was merged into the shared Frigo Rooftop location (id 11).
+-- Do not recreate location 12. Existing databases are consolidated by
+-- 20261217_merge_quintana_fridge_into_rooftop.sql.
