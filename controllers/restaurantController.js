@@ -308,7 +308,7 @@ async function resolveRecipeStockItem(conn, stockKey) {
       `SELECT p.id, p.nom, COALESCE(NULLIF(p.unite, ''), 'unités') AS unite, s.location_id
          FROM products p
          JOIN stocks s ON s.product_id = p.id
-        WHERE p.id = ? AND p.actif = 1
+        WHERE p.id = ?
         ORDER BY (s.location_id = ?) DESC, (s.location_id = 12) DESC, s.id
         LIMIT 1`,
       [productId, requestedLocationId]
@@ -322,7 +322,7 @@ async function resolveRecipeStockItem(conn, stockKey) {
     const stockId = Number(match[1]);
     const [[row]] = await conn.query(
       `SELECT p.id, p.nom, COALESCE(NULLIF(p.unite, ''), 'unitÃ©s') AS unite, s.location_id
-         FROM stocks s JOIN products p ON p.id = s.product_id WHERE s.id = ? AND p.actif = 1`,
+         FROM stocks s JOIN products p ON p.id = s.product_id WHERE s.id = ?`,
       [stockId]
     );
     if (!row) throw ApiError.badRequest('Article introuvable dans le stock. Actualisez la liste.');
