@@ -77,6 +77,62 @@ async function syncRestaurantItems(conn, orderId, fromItems, toItems, motif) {
   });
 }
 
+async function syncBarProductionIngredients(conn, orderId, fromItems, toItems, motif) {
+  const requirementsFor = async (items) => {
+    const needs = new Map();
+    for (const item of items || []) {
+      if (isRestaurantItem(item)) continue;
+      const productId = Number(item.source_product_id ?? item.product_id ?? item.id);
+      const quantity = Number(item.quantite || 1);
+      if (!Number.isInteger(productId) || productId <= 0 || !(quantity > 0)) continue;
+      const [[product]] = await conn.query('SELECT ingredients FROM bar_products WHERE id = ? FOR UPDATE', [productId]);
+      if (!product?.ingredients) continue;
+      let recipe;
+      try { recipe = JSON.parse(product.ingredients); } catch { continue; }
+      if (!Array.isArray(recipe)) continue;
+      for (const ingredient of recipe) {
+        const match = /^STK-(\d+)$/.exec(String(ingredient?.stock_key || ''));
+        const ingredientQuantity = Number(ingredient?.quantite);
+        if (!match || !Number.isFinite(ingredientQuantity) || ingredientQuantity <= 0) continue;
+        const [[stock]] = await conn.query(
+          `SELECT s.product_id, s.location_id, p.nom
+             FROM stocks s JOIN products p ON p.id = s.product_id
+            WHERE s.id = ? AND s.location_id = 12 FOR UPDATE`,
+          [Number(match[1])]
+        );
+        if (!stock) continue;
+        const key = `${stock.product_id}:${stock.location_id}`;
+        const need = needs.get(key) || { productId: Number(stock.product_id), locationId: Number(stock.location_id), nom: stock.nom, quantity: 0 };
+        need.quantity += ingredientQuantity * quantity;
+        needs.set(key, need);
+      }
+    }
+    return needs;
+  };
+
+  const before = await requirementsFor(fromItems);
+  const after = await requirementsFor(toItems);
+  const keys = new Set([...before.keys(), ...after.keys()]);
+  for (const key of keys) {
+    const previous = before.get(key);
+    const next = after.get(key);
+    const detail = next || previous;
+    const delta = Number((Number(next?.quantity || 0) - Number(previous?.quantity || 0)).toFixed(3));
+    if (!delta) continue;
+    await stockModel.recordMovement({
+      productId: detail.productId,
+      locationId: detail.locationId,
+      type: delta > 0 ? 'SORTIE' : 'ENTREE',
+      quantite: Math.abs(delta),
+      sourceModule: 'VENTE_BAR_PRODUCTION',
+      referenceId: orderId,
+      motif,
+      allowNegative: false,
+      conn,
+    });
+  }
+}
+
 async function findOrCreateClient(name, connection) {
   const clientName = String(name || '').trim();
   if (!clientName) return null;
@@ -507,6 +563,7 @@ async function createBarOrder({ clientName, tableId, nombrePersonnes = 1, moyenP
 
     const orderId = result.insertId;
 
+    await syncBarProductionIngredients(conn, orderId, [], items || [], `Vente Bar #${orderId}`);
     await syncRestaurantItems(conn, orderId, [], items || [], `Vente restaurant via commande Bar #${orderId}`);
 
     for (const [productId, quantity] of requestedQuantities) {
@@ -835,6 +892,7 @@ async function updateBarOrder(id, { clientName, tableId, nombrePersonnes = 1, mo
     if (previousTableId && previousTableId !== nextTableId) await releaseBarTableIfFree(conn, previousTableId, id);
     if (nextTableId) await conn.query('UPDATE bar_tables SET statut = "OCCUPEE" WHERE id = ?', [nextTableId]);
 
+    await syncBarProductionIngredients(conn, id, [], additions, `Vente Bar #${id}`);
     await syncRestaurantItems(conn, id, [], additions, `Vente restaurant via commande Bar #${id}`);
     await stockModel.consumeBarFridgeSales(conn, id, fridgeAssignments);
 
@@ -945,11 +1003,12 @@ async function deleteBarOrder(id) {
       throw ApiError.conflict('Une commande payée ou ayant un historique de paiement ne peut pas être supprimée.');
     }
 
-    const [restaurantItems] = await conn.query(
-      "SELECT source_module, source_product_id, quantite FROM bar_order_items WHERE order_id = ? AND source_module = 'RESTAURANT'",
+    const [orderItems] = await conn.query(
+      'SELECT source_module, source_product_id, quantite FROM bar_order_items WHERE order_id = ?',
       [id]
     );
-    await syncRestaurantItems(conn, id, restaurantItems, [], `Annulation commande Bar #${id}`);
+    await syncBarProductionIngredients(conn, id, orderItems, [], `Annulation commande Bar #${id}`);
+    await syncRestaurantItems(conn, id, orderItems, [], `Annulation commande Bar #${id}`);
     await stockModel.restoreBarFridgeSales(conn, id);
 
     const [transactions] = await conn.query(
@@ -1007,6 +1066,7 @@ async function deleteBarOrderItem(orderId, itemId) {
     const [[item]] = await conn.query('SELECT * FROM bar_order_items WHERE id = ? AND order_id = ? FOR UPDATE', [itemId, orderId]);
     if (!item) throw ApiError.notFound('Article introuvable dans ce ticket.');
 
+    await syncBarProductionIngredients(conn, orderId, [item], [], `Article retiré de la commande Bar #${orderId}`);
     if (String(item.source_module || 'BAR').toUpperCase() === 'RESTAURANT') {
       await syncRestaurantItems(conn, orderId, [item], [], `Article retiré de la commande Bar #${orderId}`);
     } else if (item.fridge_stock_product_id) {
@@ -1409,6 +1469,7 @@ async function updateBarOrderStatus(id, statut, moyenPaiement, actor = null) {
         'SELECT source_module, source_product_id, quantite FROM bar_order_items WHERE order_id = ?',
         [id]
       );
+      await syncBarProductionIngredients(conn, id, orderItems, [], `Annulation commande Bar #${id}`);
       await syncRestaurantItems(conn, id, orderItems, [], `Annulation commande Bar #${id}`);
       await stockModel.restoreBarFridgeSales(conn, id);
 

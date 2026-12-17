@@ -222,14 +222,20 @@ async function saveRestaurantProductRecipe(conn, productId, productName, recipeI
     });
   }
 
-  const [[productStock]] = await conn.query(
-    'SELECT id FROM stocks WHERE product_id = ? AND location_id = 2 LIMIT 1',
+  const [[productCategory]] = await conn.query(
+    `SELECT LOWER(TRIM(COALESCE(c.nom, ''))) AS category_key
+       FROM products p LEFT JOIN categories c ON c.id = p.category_id WHERE p.id = ?`,
     [productId]
+  );
+  const productStockLocationId = productCategory?.category_key === 'production' ? 12 : 2;
+  const [[productStock]] = await conn.query(
+    'SELECT id FROM stocks WHERE product_id = ? AND location_id = ? LIMIT 1',
+    [productId, productStockLocationId]
   );
   if (!productStock) {
     await conn.query(
-      'INSERT INTO stocks (product_id, location_id, quantite) VALUES (?, 2, 0)',
-      [productId]
+      'INSERT INTO stocks (product_id, location_id, quantite) VALUES (?, ?, 0)',
+      [productId, productStockLocationId]
     );
   }
 
@@ -430,14 +436,15 @@ const productsCrud = {
         values
       );
       const productId = Number(result.insertId);
+      const productStockLocationId = normalizeRestaurantProductName(category?.nom) === 'production' ? 12 : 2;
       const [[productStock]] = await conn.query(
-        'SELECT id FROM stocks WHERE product_id = ? AND location_id = 2 LIMIT 1',
-        [productId]
+        'SELECT id FROM stocks WHERE product_id = ? AND location_id = ? LIMIT 1',
+        [productId, productStockLocationId]
       );
       if (!productStock) {
         await conn.query(
-          'INSERT INTO stocks (product_id, location_id, quantite) VALUES (?, 2, 0)',
-          [productId]
+          'INSERT INTO stocks (product_id, location_id, quantite) VALUES (?, ?, 0)',
+          [productId, productStockLocationId]
         );
       }
       if (Array.isArray(req.body?.ingredients)) {
