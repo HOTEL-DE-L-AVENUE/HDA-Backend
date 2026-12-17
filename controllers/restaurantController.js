@@ -327,7 +327,9 @@ async function resolveRecipeStockItem(conn, stockKey) {
     `INSERT INTO restaurant_ingredients
        (nom, unite, prix_achat, actif, stock_item_type, stock_item_id, stock_location_id)
      VALUES (?, ?, 0, 1, ?, ?, ?)
-     ON DUPLICATE KEY UPDATE nom = VALUES(nom), unite = VALUES(unite), actif = 1`,
+     ON DUPLICATE KEY UPDATE nom = VALUES(nom), unite = VALUES(unite), actif = 1,
+       stock_item_type = VALUES(stock_item_type), stock_item_id = VALUES(stock_item_id),
+       stock_location_id = VALUES(stock_location_id)`,
     [item.nom, item.unite, type, id, locationId]
   );
   const [[proxy]] = await conn.query(
@@ -823,11 +825,16 @@ async function getRestaurantProductRecipeHandler(req, res) {
   const [rows] = await pool.query(
     `SELECT ri.ingredient_id, ri.quantite, COALESCE(ri.unite, p.unite) AS unite,
             p.nom AS ingredient_nom, NULL AS ingredient_code, p.unite AS ingredient_unite,
-            p.stock_item_type, p.stock_item_id, p.stock_location_id, s.id AS source_stock_row_id
+            p.stock_item_type, p.stock_item_id, p.stock_location_id,
+            (SELECT source_stock.id
+               FROM stocks source_stock
+              WHERE source_stock.product_id = p.stock_item_id
+              ORDER BY (source_stock.location_id = p.stock_location_id) DESC,
+                       (source_stock.location_id = 12) DESC, source_stock.id
+              LIMIT 1) AS source_stock_row_id
        FROM recipes r
        JOIN recipe_items ri ON ri.recipe_id = r.id
        JOIN restaurant_ingredients p ON p.id = ri.ingredient_id
-       LEFT JOIN stocks s ON p.stock_item_type = 'PRODUCT' AND s.product_id = p.stock_item_id AND s.location_id = p.stock_location_id
       WHERE r.product_id = ?
       ORDER BY ri.id`,
     [req.params.id]
