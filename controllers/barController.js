@@ -15,6 +15,7 @@ const {
   appendItemsToActiveBarOrder,
   updateBarOrder,
   deleteBarOrder,
+  deleteBarOrderItem,
   mergeBarOrders,
   updateBarOrderStatus,
   updateBarOrderItemStatus,
@@ -511,6 +512,15 @@ async function deleteBarOrderHandler(req, res) {
   return ok(res, { message: 'Commande supprimée' });
 }
 
+async function deleteBarOrderItemHandler(req, res) {
+  const orderId = Number(req.params.id);
+  const itemId = Number(req.params.itemId);
+  if (!Number.isSafeInteger(orderId) || orderId <= 0 || !Number.isSafeInteger(itemId) || itemId <= 0) {
+    throw ApiError.badRequest('Identifiant de commande ou d’article invalide.');
+  }
+  return ok(res, await deleteBarOrderItem(orderId, itemId));
+}
+
 async function mergeBarOrdersHandler(req, res) {
   const result = await mergeBarOrders({
     sourceOrderId: req.body?.source_order_id,
@@ -606,7 +616,7 @@ module.exports = {
   addTransactionHandler, latestTransactionsByProductHandler, listTransactionsHandler,
   listBarOrdersHandler, listBarHistoryHandler, listBarHistoryExclusionsHandler, hideBarHistoryEntryHandler, getBarReportHandler, saveBarReportHandler,
   getProductHistoryHandler, deleteProductHistoryEntryHandler, getMonthlySalesReportHandler,
-  createBarOrderHandler, activeOrderByTableHandler, appendActiveTableItemsHandler, updateBarOrderHandler, deleteBarOrderHandler, mergeBarOrdersHandler, updateBarOrderStatusHandler, updateBarOrderItemStatusHandler,
+  createBarOrderHandler, activeOrderByTableHandler, appendActiveTableItemsHandler, updateBarOrderHandler, deleteBarOrderHandler, deleteBarOrderItemHandler, mergeBarOrdersHandler, updateBarOrderStatusHandler, updateBarOrderItemStatusHandler,
   getBarOrderPaymentsHandler, recordBarOrderPaymentsHandler, correctBarOrderPaymentHandler, closeAllBarOrdersHandler,
   normalizeBarOrderRequest,
 };

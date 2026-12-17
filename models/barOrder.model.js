@@ -983,6 +983,91 @@ async function deleteBarOrder(id) {
   });
 }
 
+async function deleteBarOrderItem(orderId, itemId) {
+  await ensureBarOrderTables();
+  await ensureBarTransactionsSchema();
+  await stockModel.ensureBarStockMovementsSchema();
+  await stockModel.ensureStockMovementsSchema();
+  await restaurantModel.ensureRestaurantSchema();
+
+  return withTransaction(async (conn) => {
+    const [[order]] = await conn.query('SELECT id, table_id, statut FROM bar_orders WHERE id = ? FOR UPDATE', [orderId]);
+    if (!order) throw ApiError.notFound(`Commande #${orderId} introuvable`);
+    if (!['EN_ATTENTE', 'EN_PREPARATION', 'PRETE', 'SERVIE'].includes(String(order.statut || '').toUpperCase())) {
+      throw ApiError.conflict('Les articles d’une commande encaissée ou annulée ne peuvent plus être supprimés.');
+    }
+    const [[payment]] = await conn.query(
+      `SELECT COUNT(*) AS total FROM bar_order_payments
+        WHERE order_id = ? AND montant > 0 AND reversal_of_payment_id IS NULL
+          AND NOT EXISTS (SELECT 1 FROM bar_order_payments reversal WHERE reversal.reversal_of_payment_id = bar_order_payments.id)`,
+      [orderId]
+    );
+    if (Number(payment.total) > 0) throw ApiError.conflict('Régularisez le paiement avant de retirer un article du ticket.');
+
+    const [[item]] = await conn.query('SELECT * FROM bar_order_items WHERE id = ? AND order_id = ? FOR UPDATE', [itemId, orderId]);
+    if (!item) throw ApiError.notFound('Article introuvable dans ce ticket.');
+
+    if (String(item.source_module || 'BAR').toUpperCase() === 'RESTAURANT') {
+      await syncRestaurantItems(conn, orderId, [item], [], `Article retiré de la commande Bar #${orderId}`);
+    } else if (item.fridge_stock_product_id) {
+      await stockModel.recordMovement({
+        productId: Number(item.fridge_stock_product_id), locationId: Number(item.fridge_stock_location_id),
+        type: 'ENTREE', quantite: Number(item.quantite), sourceModule: 'ANNULATION_VENTE_BAR_FRIGO',
+        referenceId: Number(orderId), motif: `Retour au frigo — article retiré de la commande Bar #${orderId}`, conn,
+      });
+    } else if (item.source_product_id) {
+      await stockModel.recordBarMovement({
+        productId: Number(item.source_product_id), locationId: 3, type: 'ENTREE', quantite: Number(item.quantite),
+        sourceModule: 'ANNULATION_VENTE_BAR', referenceId: Number(orderId),
+        motif: `Retour en stock — article retiré de la commande Bar #${orderId}`, conn,
+      });
+    }
+    if (String(item.source_module || 'BAR').toUpperCase() === 'BAR' && item.source_product_id) {
+      const [[transaction]] = await conn.query(
+        'SELECT id, quantite FROM bar_transactions WHERE order_id = ? AND product_id = ? ORDER BY id ASC LIMIT 1 FOR UPDATE',
+        [orderId, item.source_product_id]
+      );
+      if (transaction) {
+        if (Number(transaction.quantite) <= Number(item.quantite)) await conn.query('DELETE FROM bar_transactions WHERE id = ?', [transaction.id]);
+        else await conn.query('UPDATE bar_transactions SET quantite = quantite - ? WHERE id = ?', [item.quantite, transaction.id]);
+      }
+    }
+
+    await conn.query('DELETE FROM bar_order_items WHERE id = ?', [itemId]);
+    const [[totals]] = await conn.query(
+      `SELECT COUNT(*) AS item_count,
+              COALESCE(SUM(quantite * prix), 0) AS total,
+              COALESCE(SUM(CASE WHEN source_module = 'BAR' THEN quantite * prix ELSE 0 END), 0) AS bar_total
+         FROM bar_order_items WHERE order_id = ?`,
+      [orderId]
+    );
+    if (Number(totals.item_count) === 0) {
+      await conn.query("UPDATE bar_orders SET montant_total = 0, statut = 'ANNULEE' WHERE id = ?", [orderId]);
+      await conn.query("UPDATE bar_transactions SET statut = 'ANNULEE' WHERE order_id = ?", [orderId]);
+      if (order.table_id) await releaseBarTableIfFree(conn, Number(order.table_id), orderId);
+    } else {
+      await conn.query('UPDATE bar_orders SET montant_total = ? WHERE id = ?', [Number(totals.total), orderId]);
+    }
+
+    await stockModel.removeBarSaleMovements(conn, orderId);
+    const [remainingBarItems] = await conn.query(
+      "SELECT source_product_id AS product_id, SUM(quantite) AS quantite FROM bar_order_items WHERE order_id = ? AND source_module = 'BAR' AND fridge_stock_product_id IS NULL AND source_product_id IS NOT NULL GROUP BY source_product_id",
+      [orderId]
+    );
+    await stockModel.appendBarSaleMovements(conn, orderId, remainingBarItems);
+    const stockReference = `BAR-ORDER-${orderId}-STOCK`;
+    if (Number(totals.bar_total) > 0) {
+      await conn.query(
+        "UPDATE financial_transactions SET montant = ?, description = ? WHERE module = 'BAR' AND ref_flux_global = ?",
+        [Number(totals.bar_total), `Sortie de stock — commande bar #${orderId}`, stockReference]
+      );
+    } else {
+      await conn.query("DELETE FROM financial_transactions WHERE module = 'BAR' AND ref_flux_global = ?", [stockReference]);
+    }
+    return { orderId: Number(orderId), itemId: Number(itemId), total: Number(totals.total) };
+  });
+}
+
 async function mergeBarOrders({ sourceOrderId, targetOrderId, user } = {}) {
   await ensureBarOrderTables();
   await ensureBarTransactionsSchema();
@@ -1455,6 +1540,7 @@ module.exports = {
   appendItemsToActiveBarOrder,
   updateBarOrder,
   deleteBarOrder,
+  deleteBarOrderItem,
   mergeBarOrders,
   updateBarOrderStatus,
   updateBarOrderItemStatus,
