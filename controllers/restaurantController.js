@@ -862,6 +862,7 @@ async function activeOrderByTableHandler(req, res) {
         items: (order.items || []).map((item) => ({
           product_nom: item.product_nom || item.product?.nom || `Article #${item.product_id}`,
           quantite: Number(item.quantite) || 0,
+          consommation: item.consommation || null,
           cuisson: item.cuisson || null,
           statut_cuisine: item.statut_cuisine || null,
         })),
@@ -1532,7 +1533,7 @@ async function historyTotalHandler(req, res) {
   const [payments] = await pool.query(
     `SELECT p.id AS payment_id, p.order_id,
             COALESCE(p.date_paiement, o.created_at) AS date_paiement,
-            p.montant, p.moyen_paiement, t.numero AS table_numero,
+            p.montant, p.moyen_paiement, t.numero AS table_numero, o.location_type,
             p.payment_group_id, p.reversal_of_payment_id, p.correction_of_payment_id, p.correction_reason,
             p.created_by, p.cashier_session_id,
             EXISTS(SELECT 1 FROM payments reversed WHERE reversed.reversal_of_payment_id = p.id) AS is_reversed

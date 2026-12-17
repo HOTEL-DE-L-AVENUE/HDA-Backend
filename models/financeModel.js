@@ -211,67 +211,11 @@ async function financialSummary() {
     }
   });
 
-  // Bar : un encaissement n'est retenu que s'il correspond à une vente dans
-  // l'historique d'inventaire. Une ancienne commande PAYEE seule ne suffit pas.
-  const [[barHistoryTable]] = await pool.query("SHOW TABLES LIKE 'bar_history_exclusions'");
-  const [[barOrderPaymentsTable]] = await pool.query("SHOW TABLES LIKE 'bar_order_payments'");
-  const barHistoryNotHidden = barHistoryTable
-    ? `AND NOT EXISTS (
-         SELECT 1 FROM bar_history_exclusions deleted_sale
-          WHERE deleted_sale.entry_type = 'PRODUCT_SALE'
-            AND deleted_sale.entry_key = CONCAT(DATE(COALESCE(
-              (SELECT bo.created_at FROM bar_orders bo WHERE bo.id = bt.order_id LIMIT 1),
-              bt.created_at
-            )), ':', bt.product_id)
-       )`
-    : '';
-  const barReversedPaymentsExcluded = barOrderPaymentsTable
-    ? `AND NOT EXISTS (
-         SELECT 1
-           FROM bar_order_payments original_payment
-           JOIN bar_order_payments reversal_payment
-             ON reversal_payment.reversal_of_payment_id = original_payment.id
-          WHERE original_payment.order_id = ft.reference_id
-            AND ft.ref_flux_global = CONCAT(
-              'BAR-ORDER-', original_payment.order_id,
-              '-PAYMENT-', original_payment.id
-            )
-       )`
-    : '';
-  const [barTransactions] = await pool.query(
-    `SELECT COALESCE(SUM(ft.montant), 0) AS montant
-       FROM financial_transactions ft
-      WHERE UPPER(ft.module) = 'BAR'
-        AND UPPER(ft.type_flux) LIKE 'ENTREE%'
-        AND NOT EXISTS (
-          SELECT 1 FROM financial_transactions reversal
-           WHERE UPPER(reversal.module) = 'BAR'
-             AND reversal.reference_id = ft.reference_id
-             AND reversal.ref_flux_global = CONCAT(ft.ref_flux_global, '-REVERSAL')
-        )
-        ${barReversedPaymentsExcluded}
-        AND (
-          (ft.ref_flux_global LIKE 'BAR-ORDER-%-PAYMENT-%' AND EXISTS (
-            SELECT 1 FROM bar_transactions bt
-             WHERE bt.order_id = ft.reference_id AND UPPER(COALESCE(bt.statut, '')) = 'PAYEE'
-               ${barHistoryNotHidden}
-          ))
-          OR (ft.ref_flux_global REGEXP '^BAR-ORDER-[0-9]+$' AND EXISTS (
-            SELECT 1 FROM bar_transactions bt
-             WHERE bt.order_id = ft.reference_id AND UPPER(COALESCE(bt.statut, '')) = 'PAYEE'
-               ${barHistoryNotHidden}
-          ))
-          OR (ft.ref_flux_global LIKE 'BAR-TRANSACTION-%' AND EXISTS (
-            SELECT 1 FROM bar_transactions bt
-             WHERE bt.id = ft.reference_id AND UPPER(COALESCE(bt.statut, '')) = 'PAYEE'
-               ${barHistoryNotHidden}
-          ))
-        )`
-  );
-  const { getDeletedBarSalesRevenueByPeriod } = require('./barProductHistory.model');
-  const deletedBarSales = await getDeletedBarSalesRevenueByPeriod({ period: 'monthly' });
-  const deletedBarRevenue = deletedBarSales.reduce((sum, row) => sum + row.montant_supprime, 0);
-  add('bar', 'entrees', Math.max(0, Number(barTransactions[0]?.montant || 0) - deletedBarRevenue));
+  // Le CA Bar reprend exactement les ventes visibles dans l'inventaire.
+  // Les suppressions faites dans l'inventaire sont deja prises en compte.
+  const { getProductHistory } = require('./barProductHistory.model');
+  const barInventorySales = await getProductHistory();
+  add('bar', 'entrees', barInventorySales.reduce((sum, row) => sum + Number(row.montant_total || 0), 0));
 
   // Les sorties sont les montants d'achats fournisseur enregistrés, pas la
   // valeur du stock disponible ni les transferts internes entre services.

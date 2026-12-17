@@ -107,6 +107,9 @@ async function ensureRestaurantSchema() {
       if (!orderItemColumns.some((column) => column.Field === 'cuisson')) {
         await pool.query('ALTER TABLE order_items ADD COLUMN cuisson VARCHAR(50) NULL AFTER prix_unitaire');
       }
+      if (!orderItemColumns.some((column) => column.Field === 'consommation')) {
+        await pool.query('ALTER TABLE order_items ADD COLUMN consommation TEXT NULL AFTER cuisson');
+      }
       if (!orderItemColumns.some((column) => column.Field === 'source_module')) {
         await pool.query("ALTER TABLE order_items ADD COLUMN source_module VARCHAR(20) NOT NULL DEFAULT 'RESTAURANT' AFTER cuisson");
       }
@@ -340,7 +343,7 @@ function restaurantOrderScope(whereSql = '') {
 
 const OrderItems = createCrudModel({
   table: 'order_items', pk: 'id',
-  fields: ['order_id', 'product_id', 'quantite', 'prix_unitaire', 'cuisson', 'statut_cuisine'],
+  fields: ['order_id', 'product_id', 'quantite', 'prix_unitaire', 'cuisson', 'consommation', 'statut_cuisine'],
   sortable: ['id'],
 });
 
@@ -405,15 +408,16 @@ async function insertRestaurantOrderItems(conn, orderId, items, previousItems = 
     if (envoyerEnCuisine && statutCuisine !== 'PRETE') pendingKitchenItems += 1;
     await conn.query(
       `INSERT INTO order_items
-        (order_id, product_id, quantite, prix_unitaire, cuisson, source_module, source_product_id,
+        (order_id, product_id, quantite, prix_unitaire, cuisson, consommation, source_module, source_product_id,
          product_nom, statut_cuisine, is_addition, statut_service, requires_preparation)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       [
         orderId,
         sourceModule === 'BAR' ? null : item.product_id,
         item.quantite,
         item.prix_unitaire,
         item.cuisson || null,
+        item.consommation || null,
         sourceModule,
         sourceModule === 'BAR' ? item.source_product_id : null,
         item.nom || null,
@@ -1000,11 +1004,13 @@ async function updateOrderWithItems({ orderId, clientId, tableId, items, notes, 
     const [orders] = await conn.query('SELECT * FROM orders WHERE id = ?', [orderId]);
     const [orderItems] = await conn.query(
       `SELECT oi.*, COALESCE(oi.product_nom, p.nom, bp.nom) AS product_nom,
+              COALESCE(p.unite, bs.unite) AS unite_consommation,
               GREATEST(COALESCE(oi.requires_preparation, 0), COALESCE(p.envoyer_en_cuisine, 0)) AS envoyer_en_cuisine,
               COALESCE(oi.statut_cuisine, 'EN_ATTENTE') AS statut_cuisine
          FROM order_items oi
        LEFT JOIN products p ON p.id = oi.product_id
        LEFT JOIN bar_products bp ON bp.id = oi.source_product_id AND oi.source_module = 'BAR'
+       LEFT JOIN bar_stock bs ON bs.product_id = oi.source_product_id AND oi.source_module = 'BAR'
        WHERE oi.order_id = ?`,
       [orderId]
     );
@@ -1032,6 +1038,7 @@ async function orderWithItems(orderId) {
   if (!orderRows[0]) return null;
   const [items] = await pool.query(
     `SELECT oi.*, COALESCE(oi.product_nom, p.nom, bp.nom) AS product_nom,
+            COALESCE(p.unite, bs.unite) AS unite_consommation,
             ru.nom AS ready_by_nom, ru.prenom AS ready_by_prenom,
             vu.nom AS served_by_nom, vu.prenom AS served_by_prenom,
             GREATEST(COALESCE(oi.requires_preparation, 0), COALESCE(p.envoyer_en_cuisine, 0)) AS envoyer_en_cuisine,
@@ -1039,6 +1046,7 @@ async function orderWithItems(orderId) {
        FROM order_items oi
      LEFT JOIN products p ON p.id = oi.product_id
      LEFT JOIN bar_products bp ON bp.id = oi.source_product_id AND oi.source_module = 'BAR'
+     LEFT JOIN bar_stock bs ON bs.product_id = oi.source_product_id AND oi.source_module = 'BAR'
      LEFT JOIN users ru ON ru.id_admin = oi.ready_by
      LEFT JOIN users vu ON vu.id_admin = oi.served_by
      WHERE oi.order_id = ?`,
