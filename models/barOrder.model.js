@@ -3,6 +3,7 @@ const { createOrder, ensureBarTransactionsSchema } = require('./barTransaction.m
 const stockModel = require('./stockModel');
 const ApiError = require('../utils/ApiError');
 const restaurantModel = require('./restaurantModel');
+const { convertQuantity } = require('../utils/unitConversion');
 const {
   ensureBarOrderPaymentSchema,
   listBarOrderPayments,
@@ -91,19 +92,39 @@ async function syncBarProductionIngredients(conn, orderId, fromItems, toItems, m
       try { recipe = JSON.parse(product.ingredients); } catch { continue; }
       if (!Array.isArray(recipe)) continue;
       for (const ingredient of recipe) {
-        const match = /^STK-(\d+)$/.exec(String(ingredient?.stock_key || ''));
+        const stockKey = String(ingredient?.stock_key || '');
+        const stableMatch = /^PROD-(\d+)-(\d+)$/.exec(stockKey);
+        const legacyMatch = /^STK-(\d+)$/.exec(stockKey);
         const ingredientQuantity = Number(ingredient?.quantite);
-        if (!match || !Number.isFinite(ingredientQuantity) || ingredientQuantity <= 0) continue;
-        const [[stock]] = await conn.query(
-          `SELECT s.product_id, s.location_id, p.nom
-             FROM stocks s JOIN products p ON p.id = s.product_id
-            WHERE s.id = ? AND s.location_id = 12 FOR UPDATE`,
-          [Number(match[1])]
-        );
+        if ((!stableMatch && !legacyMatch) || !Number.isFinite(ingredientQuantity) || ingredientQuantity <= 0) continue;
+        let stock;
+        if (stableMatch && Number(stableMatch[2]) === 12) {
+          [[stock]] = await conn.query(
+            `SELECT s.product_id, s.location_id, p.nom, p.unite
+               FROM stocks s JOIN products p ON p.id = s.product_id
+              WHERE s.product_id = ? AND s.location_id = 12 FOR UPDATE`,
+            [Number(stableMatch[1])]
+          );
+        } else if (legacyMatch) {
+          [[stock]] = await conn.query(
+            `SELECT s.product_id, s.location_id, p.nom, p.unite
+               FROM stocks s JOIN products p ON p.id = s.product_id
+              WHERE s.id = ? AND s.location_id = 12 FOR UPDATE`,
+            [Number(legacyMatch[1])]
+          );
+        }
         if (!stock) continue;
+        const requiredQuantity = convertQuantity(
+          ingredientQuantity,
+          ingredient?.unite || stock.unite,
+          stock.unite
+        );
+        if (requiredQuantity === null) {
+          throw ApiError.badRequest(`Unité incompatible pour l'ingrédient ${stock.nom} dans la recette du Bar.`);
+        }
         const key = `${stock.product_id}:${stock.location_id}`;
         const need = needs.get(key) || { productId: Number(stock.product_id), locationId: Number(stock.location_id), nom: stock.nom, quantity: 0 };
-        need.quantity += ingredientQuantity * quantity;
+        need.quantity += requiredQuantity * quantity;
         needs.set(key, need);
       }
     }
