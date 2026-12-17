@@ -475,9 +475,9 @@ async function stockOverview(month = null) {
        JOIN stock_locations sl ON sl.id = s.location_id
        LEFT JOIN categories c ON c.id = p.category_id
       WHERE NOT (p.source_module = 'RESTAURANT' AND p.type_produit = 'PRODUIT_FINI' AND COALESCE(p.envoyer_en_cuisine, 0) = 1)
-        AND NOT EXISTS (
+        AND (s.location_id = 12 OR NOT EXISTS (
         SELECT 1 FROM restaurant_ingredients ri WHERE ri.legacy_product_id = p.id
-      )
+      ))
      UNION ALL
      SELECT CONCAT('ING-', i.id, '-', s.location_id), 'RESTAURANT', sl.nom,
             NULL, i.id, 'INGREDIENT', s.location_id, i.nom, NULL, 'Ingrédients de cuisine', i.prix_achat,
