@@ -29,7 +29,7 @@ const { ensureHotelHiddenSales } = require('./hotelSalesHistory.model');
 const { ensureRestaurantSaleHides } = require('./restaurantProductHistory.model');
 const {
   ensureProductHistoryExclusions: ensureBarProductHistoryExclusions,
-  getDeletedBarSalesRevenueByPeriod,
+  getProductHistory: getBarProductHistory,
 } = require('./barProductHistory.model');
 const { ensureBarOrderPaymentSchema } = require('./barOrderPayment.model');
 const stockModel = require('./stockModel');
@@ -122,7 +122,7 @@ async function buildMonthlyBuckets({ year } = {}) {
   const yearParams = Number.isInteger(year) ? [year] : [];
 
   // 1) CA des modules pilotés par la table `orders` (Restaurant, Casino, ...).
-  //    Le Bar est exclu ici : son CA transite par financial_transactions (cf. financialSummary()).
+  //    Le Bar est exclu ici : son CA provient de l'historique d'inventaire.
   const [orders] = await pool.query(
     `SELECT source_module AS module, YEAR(created_at) AS annee, MONTH(created_at) AS mois,
             COALESCE(SUM(montant_total), 0) AS montant
@@ -240,6 +240,7 @@ async function buildMonthlyBuckets({ year } = {}) {
     if (!department || department === 'casino') return;
     const flux = String(row.type_flux || '').toUpperCase();
     const bucket = getBucket(department, row.annee, row.mois);
+    if (department === 'bar' && flux.startsWith('ENTREE')) return;
     if (flux.startsWith('ENTREE')) {
       bucket.ca += Number(row.montant) || 0;
     } else if (department !== 'hotel' && department !== 'bar' && flux.startsWith('SORTIE')) {
@@ -248,10 +249,13 @@ async function buildMonthlyBuckets({ year } = {}) {
     }
   });
 
-  const deletedBarSalesByMonth = await getDeletedBarSalesRevenueByPeriod({ period: 'monthly', year });
-  deletedBarSalesByMonth.forEach((row) => {
-    const [saleYear, saleMonth] = row.period_start.split('-').map(Number);
-    getBucket('bar', saleYear, saleMonth).ca -= row.montant_supprime;
+  const barSales = await getBarProductHistory({
+    dateFrom: Number.isInteger(year) ? `${year}-01-01` : undefined,
+    dateTo: Number.isInteger(year) ? `${year}-12-31` : undefined,
+  });
+  barSales.forEach((row) => {
+    const [saleYear, saleMonth] = row.date_vente.split('-').map(Number);
+    getBucket('bar', saleYear, saleMonth).ca += Number(row.montant_total) || 0;
   });
 
   // Charges du Bar : valoriser les produits vendus au prix d'achat, jamais au
@@ -502,17 +506,21 @@ async function periodDepartmentBreakdown({ period, department, startDate, endDat
     if (!module || module === 'casino') return;
     const bucket = getBucket(module, row.period_start, row.period_end);
     const flux = String(row.type_flux || '').toUpperCase();
+    if (module === 'bar' && flux.startsWith('ENTREE')) return;
     if (flux.startsWith('ENTREE')) bucket.ca += Number(row.montant) || 0;
     else if (module !== 'hotel' && module !== 'bar' && flux.startsWith('SORTIE')) bucket.charges += Number(row.montant) || 0;
   });
 
-  const deletedBarSalesByPeriod = await getDeletedBarSalesRevenueByPeriod({
-    period,
-    startDate,
-    endDate,
-  });
-  deletedBarSalesByPeriod.forEach((row) => {
-    getBucket('bar', row.period_start, row.period_end).ca -= row.montant_supprime;
+  const barSales = await getBarProductHistory({ dateFrom: startDate, dateTo: endDate });
+  barSales.forEach((row) => {
+    const [year, month, day] = row.date_vente.split('-').map(Number);
+    const saleDate = new Date(Date.UTC(year, month - 1, day));
+    if (period === 'weekly') saleDate.setUTCDate(saleDate.getUTCDate() - ((saleDate.getUTCDay() + 6) % 7));
+    const periodStartDate = saleDate.toISOString().slice(0, 10);
+    const periodEndDate = period === 'daily'
+      ? periodStartDate
+      : new Date(saleDate.getTime() + 6 * 86400000).toISOString().slice(0, 10);
+    getBucket('bar', periodStartDate, periodEndDate).ca += Number(row.montant_total) || 0;
   });
 
   const [barStockCosts] = await pool.query(
