@@ -64,6 +64,7 @@ async function getBarProductsWithStock() {
 
 async function addBarProductWithStock(data) {
   await ensureConsumptionUnitColumn();
+  await stockModel.ensureBarStockMovementsSchema();
   const nom = String(data.nom || '').trim();
   const categorie = String(data.categorie ?? data.category ?? 'Bar').trim();
   const prix = Number(data.prix ?? data.prixUnitaire ?? data.prix_unitaire ?? data.price ?? 0);
@@ -77,6 +78,9 @@ async function addBarProductWithStock(data) {
   if (![prix, quantite, seuil_minimum].every((value) => Number.isFinite(value) && value >= 0)) {
     throw new Error('Le prix, la quantité et le seuil doivent être des nombres positifs');
   }
+  if (!Number.isInteger(quantite)) {
+    throw new Error('Le stock initial du Bar doit être un nombre entier');
+  }
 
   return withTransaction(async (conn) => {
     const [result] = await conn.query(
@@ -88,19 +92,19 @@ async function addBarProductWithStock(data) {
       'INSERT INTO bar_stock (product_id, quantite, seuil_minimum, unite) VALUES (?, 0, ?, ?)',
       [productId, Number.isFinite(seuil_minimum) ? seuil_minimum : 5, unite]
     );
+    await conn.query(
+      'INSERT INTO bar_central_stock (product_id, quantite) VALUES (?, ?)',
+      [productId, quantite]
+    );
     if (quantite > 0) {
-      await stockModel.recordBarMovement({
-        productId,
-        locationId: 3,
-        type: 'ENTREE',
-        quantite,
-        sourceModule: 'STOCK_MANUEL',
-        motif: 'Création produit bar',
-        allowNegative: false,
-        conn,
-      });
+      await conn.query(
+        `INSERT INTO bar_stock_movements
+          (product_id, location_id, type_mouvement, quantite, source_module, date_operation, stock_after, motif)
+         VALUES (?, 6, 'ENTREE', ?, 'STOCK_MANUEL', CURDATE(), ?, 'Stock initial au depot principal Bar')`,
+        [productId, quantite, quantite]
+      );
     }
-    return { id: productId, nom, categorie, prix: Number.isFinite(prix) ? prix : 0, quantite: Number.isFinite(quantite) ? quantite : 0, seuil_minimum: Number.isFinite(seuil_minimum) ? seuil_minimum : 5, unite, ingredients, alcool };
+    return { id: productId, nom, categorie, prix: Number.isFinite(prix) ? prix : 0, quantite: 0, seuil_minimum: Number.isFinite(seuil_minimum) ? seuil_minimum : 5, unite, ingredients, alcool };
   });
 }
 
