@@ -2,6 +2,32 @@
 const { pool, withTransaction } = require('../config/db');
 const ApiError = require('../utils/ApiError');
 
+const hasBarOrderReceipt = (orderId) => `EXISTS (
+  SELECT 1 FROM financial_transactions ft
+   WHERE UPPER(ft.module) = 'BAR'
+     AND UPPER(ft.type_flux) LIKE 'ENTREE%'
+     AND ft.reference_id = ${orderId}
+     AND (ft.ref_flux_global LIKE CONCAT('BAR-ORDER-', ${orderId}, '-PAYMENT-%')
+       OR ft.ref_flux_global = CONCAT('BAR-ORDER-', ${orderId}))
+     AND NOT EXISTS (
+       SELECT 1 FROM financial_transactions reversal
+        WHERE UPPER(reversal.module) = 'BAR'
+          AND reversal.ref_flux_global = CONCAT(ft.ref_flux_global, '-REVERSAL')
+     )
+)`;
+const hasBarTransactionReceipt = (transactionId) => `EXISTS (
+  SELECT 1 FROM financial_transactions ft
+   WHERE UPPER(ft.module) = 'BAR'
+     AND UPPER(ft.type_flux) LIKE 'ENTREE%'
+     AND ft.reference_id = ${transactionId}
+     AND ft.ref_flux_global = CONCAT('BAR-TRANSACTION-', ${transactionId})
+     AND NOT EXISTS (
+       SELECT 1 FROM financial_transactions reversal
+        WHERE UPPER(reversal.module) = 'BAR'
+          AND reversal.ref_flux_global = CONCAT(ft.ref_flux_global, '-REVERSAL')
+     )
+)`;
+
 // Inventory sales must match Bar income in Finance: include only paid orders,
 // including orders already closed at the cashier. Direct legacy sales remain
 // limited to paid transactions. Avoid counting order rows twice when an item
@@ -16,8 +42,8 @@ const barSalesUnionSql = `
     LEFT JOIN bar_orders bo ON bo.id = bt.order_id
     LEFT JOIN bar_products bp ON bp.id = bt.product_id
    WHERE (
-       (bt.order_id IS NULL AND bt.statut = 'PAYEE')
-       OR (bt.order_id IS NOT NULL AND UPPER(COALESCE(bo.statut, '')) IN ('ENCAISSEE', 'CLOTUREE', 'PAYEE'))
+       (bt.order_id IS NULL AND bt.statut = 'PAYEE' AND ${hasBarTransactionReceipt('bt.id')})
+       OR (bt.order_id IS NOT NULL AND UPPER(COALESCE(bo.statut, '')) IN ('ENCAISSEE', 'CLOTUREE', 'PAYEE') AND ${hasBarOrderReceipt('bt.order_id')})
      )
      AND (bt.order_id IS NULL OR NOT EXISTS (
        SELECT 1 FROM bar_order_items i
@@ -43,7 +69,8 @@ const barSalesUnionSql = `
     FROM bar_order_items i
     JOIN bar_orders bo ON bo.id = i.order_id
    WHERE COALESCE(i.source_module, 'BAR') = 'BAR'
-     AND UPPER(COALESCE(bo.statut, '')) IN ('ENCAISSEE', 'CLOTUREE', 'PAYEE')`;
+     AND UPPER(COALESCE(bo.statut, '')) IN ('ENCAISSEE', 'CLOTUREE', 'PAYEE')
+     AND ${hasBarOrderReceipt('bo.id')}`;
 
 async function ensureProductHistoryExclusions() {
   await pool.query(`CREATE TABLE IF NOT EXISTS bar_product_history_exclusions (
@@ -74,9 +101,6 @@ async function getProductHistory({ dateFrom, dateTo, productName } = {}) {
   await ensureProductHistoryExclusions();
   const params = [];
   const conditions = [`NOT EXISTS (
-    SELECT 1 FROM bar_product_history_exclusions hidden
-     WHERE hidden.product_id = s.product_id AND hidden.sale_date = DATE(s.sale_at)
-  )`, `NOT EXISTS (
     SELECT 1 FROM bar_history_exclusions deleted
      WHERE deleted.entry_type = 'PRODUCT_SALE'
        AND deleted.entry_key = CONCAT(DATE(s.sale_at), ':', s.product_id)
@@ -162,14 +186,6 @@ async function hideProductHistoryEntry({ productId, saleDate, userId } = {}) {
       [date, id, userId || null, id, date]
     );
     if (!deleted.affectedRows) return false;
-    if (id > 0) {
-      await conn.query(
-        `INSERT INTO bar_product_history_exclusions (product_id, sale_date, deleted_by)
-         VALUES (?, ?, ?)
-         ON DUPLICATE KEY UPDATE deleted_by = VALUES(deleted_by), deleted_at = CURRENT_TIMESTAMP`,
-        [id, date, userId || null]
-      );
-    }
     return true;
   });
   if (!result) {
@@ -197,10 +213,6 @@ async function getMonthlyProductSales(year) {
      INNER JOIN bar_products bp ON bp.id = s.product_id
      WHERE s.sale_at >= ? AND s.sale_at < ?
        AND NOT EXISTS (
-         SELECT 1 FROM bar_product_history_exclusions hidden
-          WHERE hidden.product_id = s.product_id AND hidden.sale_date = DATE(s.sale_at)
-       )
-       AND NOT EXISTS (
          SELECT 1 FROM bar_history_exclusions deleted
           WHERE deleted.entry_type = 'PRODUCT_SALE'
             AND deleted.entry_key = CONCAT(DATE(s.sale_at), ':', s.product_id)
@@ -220,4 +232,80 @@ async function getMonthlyProductSales(year) {
   }));
 }
 
-module.exports = { ensureProductHistoryExclusions, getProductHistory, getMonthlyProductSales, hideProductHistoryEntry };
+async function getDeletedBarSalesRevenueByPeriod({ period = 'daily', startDate, endDate, year } = {}) {
+  const { ensureBarOrderTables } = require('./barOrder.model');
+  const { ensureBarTransactionsSchema } = require('./barTransaction.model');
+  await ensureBarOrderTables();
+  await ensureBarTransactionsSchema();
+  await ensureProductHistoryExclusions();
+
+  let periodStart;
+  let periodEnd;
+  if (period === 'monthly') {
+    periodStart = 'DATE_FORMAT(s.sale_at, \'%Y-%m-01\')';
+    periodEnd = 'LAST_DAY(s.sale_at)';
+  } else if (period === 'weekly') {
+    periodStart = 'DATE_SUB(DATE(s.sale_at), INTERVAL WEEKDAY(s.sale_at) DAY)';
+    periodEnd = 'DATE_ADD(DATE_SUB(DATE(s.sale_at), INTERVAL WEEKDAY(s.sale_at) DAY), INTERVAL 6 DAY)';
+  } else {
+    periodStart = 'DATE(s.sale_at)';
+    periodEnd = 'DATE(s.sale_at)';
+  }
+
+  const conditions = [
+    's.order_id IS NOT NULL',
+    `EXISTS (
+      SELECT 1 FROM bar_history_exclusions deleted
+       WHERE deleted.entry_type = 'PRODUCT_SALE'
+         AND deleted.entry_key = CONCAT(DATE(s.sale_at), ':', s.product_id)
+    )`,
+    `EXISTS (
+      SELECT 1 FROM bar_transactions remaining
+       WHERE remaining.order_id = s.order_id
+         AND UPPER(COALESCE(remaining.statut, '')) = 'PAYEE'
+         AND NOT EXISTS (
+           SELECT 1 FROM bar_history_exclusions hidden_remaining
+            WHERE hidden_remaining.entry_type = 'PRODUCT_SALE'
+              AND hidden_remaining.entry_key = CONCAT(
+                DATE(COALESCE((SELECT bo.created_at FROM bar_orders bo WHERE bo.id = remaining.order_id LIMIT 1), remaining.created_at)),
+                ':', remaining.product_id
+              )
+         )
+    )`,
+  ];
+  const params = [];
+  if (startDate) {
+    conditions.push('DATE(s.sale_at) >= ?');
+    params.push(startDate);
+  }
+  if (endDate) {
+    conditions.push('DATE(s.sale_at) <= ?');
+    params.push(endDate);
+  }
+  if (Number.isInteger(year)) {
+    conditions.push('YEAR(s.sale_at) = ?');
+    params.push(year);
+  }
+
+  const [rows] = await pool.query(
+    `SELECT ${periodStart} AS period_start, ${periodEnd} AS period_end,
+            COALESCE(SUM(s.quantite * s.prix_unitaire), 0) AS montant_supprime
+       FROM (${barSalesUnionSql}) s
+      WHERE ${conditions.join(' AND ')}
+      GROUP BY ${periodStart}, ${periodEnd}`,
+    params
+  );
+  return rows.map((row) => ({
+    period_start: row.period_start instanceof Date ? row.period_start.toISOString().slice(0, 10) : String(row.period_start).slice(0, 10),
+    period_end: row.period_end instanceof Date ? row.period_end.toISOString().slice(0, 10) : String(row.period_end).slice(0, 10),
+    montant_supprime: Number(row.montant_supprime || 0),
+  }));
+}
+
+module.exports = {
+  ensureProductHistoryExclusions,
+  getProductHistory,
+  getMonthlyProductSales,
+  getDeletedBarSalesRevenueByPeriod,
+  hideProductHistoryEntry,
+};

@@ -225,6 +225,17 @@ async function listTransactionsHandler(req, res) {
        LEFT JOIN users u ON u.id_admin = bo.created_by
       WHERE UPPER(bo.statut) IN ('ENCAISSEE', 'PAYEE')
         AND NOT EXISTS (
+          SELECT 1 FROM bar_history_exclusions deleted_sale
+           WHERE deleted_sale.entry_type = 'PRODUCT_SALE'
+             AND deleted_sale.entry_key = CONCAT(
+               DATE(bo.created_at), ':', COALESCE(i.source_product_id, (
+                 SELECT MIN(product_match.id) FROM bar_products product_match
+                  WHERE CONVERT(TRIM(product_match.nom) USING utf8mb4) COLLATE utf8mb4_unicode_ci
+                      = CONVERT(TRIM(i.nom) USING utf8mb4) COLLATE utf8mb4_unicode_ci
+               ), -i.id)
+             )
+        )
+        AND NOT EXISTS (
           SELECT 1 FROM bar_history_exclusions hidden
            WHERE hidden.entry_type = 'cash_order'
              AND hidden.entry_key = CAST(bo.id AS CHAR)
@@ -274,6 +285,11 @@ async function listTransactionsHandler(req, res) {
         ))
       )
         AND (t.order_id IS NULL OR UPPER(bo.statut) IN ('ENCAISSEE', 'PAYEE'))
+        AND NOT EXISTS (
+          SELECT 1 FROM bar_history_exclusions deleted_sale
+           WHERE deleted_sale.entry_type = 'PRODUCT_SALE'
+             AND deleted_sale.entry_key = CONCAT(DATE(t.created_at), ':', t.product_id)
+        )
         AND (t.order_id IS NULL OR NOT EXISTS (
           SELECT 1 FROM bar_history_exclusions hidden
            WHERE hidden.entry_type = 'cash_order'

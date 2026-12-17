@@ -27,7 +27,11 @@
 const { pool } = require('../config/db');
 const { ensureHotelHiddenSales } = require('./hotelSalesHistory.model');
 const { ensureRestaurantSaleHides } = require('./restaurantProductHistory.model');
-const { ensureProductHistoryExclusions: ensureBarProductHistoryExclusions } = require('./barProductHistory.model');
+const {
+  ensureProductHistoryExclusions: ensureBarProductHistoryExclusions,
+  getDeletedBarSalesRevenueByPeriod,
+} = require('./barProductHistory.model');
+const { ensureBarOrderPaymentSchema } = require('./barOrderPayment.model');
 const stockModel = require('./stockModel');
 const { DEPARTMENTS, normaliseModule } = require('./financeModel');
 
@@ -105,6 +109,7 @@ async function buildMonthlyBuckets({ year } = {}) {
   await ensureHotelHiddenSales();
   await ensureRestaurantSaleHides();
   await ensureBarProductHistoryExclusions();
+  await ensureBarOrderPaymentSchema();
   await stockModel.ensureBarStockMovementsSchema();
   const buckets = new Map();
   const getBucket = (department, y, m) => {
@@ -150,6 +155,16 @@ async function buildMonthlyBuckets({ year } = {}) {
             COALESCE(SUM(montant), 0) AS montant
      FROM financial_transactions
      WHERE UPPER(module) IN ('HEBERGEMENT', 'HOTEL', 'CASINO', 'BAR')
+       AND NOT EXISTS (
+         SELECT 1 FROM bar_order_payments original_payment
+         JOIN bar_order_payments reversal_payment
+           ON reversal_payment.reversal_of_payment_id = original_payment.id
+          WHERE original_payment.order_id = financial_transactions.reference_id
+            AND financial_transactions.ref_flux_global = CONCAT(
+              'BAR-ORDER-', original_payment.order_id,
+              '-PAYMENT-', original_payment.id
+            )
+       )
        AND (UPPER(module) NOT IN ('HEBERGEMENT', 'HOTEL') OR UPPER(COALESCE(moyen_paiement, '')) NOT IN ('CREDIT', 'GRATUIT'))
        AND NOT EXISTS (
          SELECT 1 FROM hotel_hidden_sales hidden
@@ -169,17 +184,25 @@ async function buildMonthlyBuckets({ year } = {}) {
               WHERE bt.order_id = financial_transactions.reference_id
                 AND UPPER(COALESCE(bt.statut, '')) = 'PAYEE'
                 AND NOT EXISTS (
-                  SELECT 1 FROM bar_history_exclusions hidden_bar
-                   WHERE hidden_bar.entry_type = 'cash_order'
-                     AND hidden_bar.entry_key = CAST(bt.order_id AS CHAR)
-                )
-                AND NOT EXISTS (
-                  SELECT 1 FROM bar_product_history_exclusions hidden_product
-                   WHERE hidden_product.product_id = bt.product_id
-                     AND hidden_product.sale_date = DATE(COALESCE(
+                  SELECT 1 FROM bar_history_exclusions deleted_sale
+                   WHERE deleted_sale.entry_type = 'PRODUCT_SALE'
+                     AND deleted_sale.entry_key = CONCAT(DATE(COALESCE(
                        (SELECT bo.created_at FROM bar_orders bo WHERE bo.id = bt.order_id LIMIT 1),
                        bt.created_at
-                     ))
+                     )), ':', bt.product_id)
+                )
+           ))
+           OR (ref_flux_global REGEXP '^BAR-ORDER-[0-9]+$' AND EXISTS (
+             SELECT 1 FROM bar_transactions bt
+              WHERE bt.order_id = financial_transactions.reference_id
+                AND UPPER(COALESCE(bt.statut, '')) = 'PAYEE'
+                AND NOT EXISTS (
+                  SELECT 1 FROM bar_history_exclusions deleted_sale
+                   WHERE deleted_sale.entry_type = 'PRODUCT_SALE'
+                     AND deleted_sale.entry_key = CONCAT(DATE(COALESCE(
+                       (SELECT bo.created_at FROM bar_orders bo WHERE bo.id = bt.order_id LIMIT 1),
+                       bt.created_at
+                     )), ':', bt.product_id)
                 )
            ))
            OR (ref_flux_global LIKE 'BAR-TRANSACTION-%' AND EXISTS (
@@ -187,17 +210,12 @@ async function buildMonthlyBuckets({ year } = {}) {
               WHERE bt.id = financial_transactions.reference_id
                 AND UPPER(COALESCE(bt.statut, '')) = 'PAYEE'
                 AND NOT EXISTS (
-                  SELECT 1 FROM bar_history_exclusions hidden_bar
-                   WHERE hidden_bar.entry_type = 'cash_order'
-                     AND hidden_bar.entry_key = CAST(bt.order_id AS CHAR)
-                )
-                AND NOT EXISTS (
-                  SELECT 1 FROM bar_product_history_exclusions hidden_product
-                   WHERE hidden_product.product_id = bt.product_id
-                     AND hidden_product.sale_date = DATE(COALESCE(
+                  SELECT 1 FROM bar_history_exclusions deleted_sale
+                   WHERE deleted_sale.entry_type = 'PRODUCT_SALE'
+                     AND deleted_sale.entry_key = CONCAT(DATE(COALESCE(
                        (SELECT bo.created_at FROM bar_orders bo WHERE bo.id = bt.order_id LIMIT 1),
                        bt.created_at
-                     ))
+                     )), ':', bt.product_id)
                 )
            ))
          )
@@ -228,6 +246,12 @@ async function buildMonthlyBuckets({ year } = {}) {
       // Les sorties Hôtel ne sont pas tenues dans le grand livre (voir financialSummary()).
       bucket.charges += Number(row.montant) || 0;
     }
+  });
+
+  const deletedBarSalesByMonth = await getDeletedBarSalesRevenueByPeriod({ period: 'monthly', year });
+  deletedBarSalesByMonth.forEach((row) => {
+    const [saleYear, saleMonth] = row.period_start.split('-').map(Number);
+    getBucket('bar', saleYear, saleMonth).ca -= row.montant_supprime;
   });
 
   // Charges du Bar : valoriser les produits vendus au prix d'achat, jamais au
@@ -349,6 +373,7 @@ async function periodDepartmentBreakdown({ period, department, startDate, endDat
   await ensureHotelHiddenSales();
   await ensureRestaurantSaleHides();
   await ensureBarProductHistoryExclusions();
+  await ensureBarOrderPaymentSchema();
   await stockModel.ensureBarStockMovementsSchema();
   const normalisedDepartment = department ? normaliseModule(department) : undefined;
   if (department && !normalisedDepartment) {
@@ -393,6 +418,16 @@ async function periodDepartmentBreakdown({ period, department, startDate, endDat
             DATE_FORMAT(${periodEnd('created_at')}, '%Y-%m-%d') AS period_end, COALESCE(SUM(montant), 0) AS montant
      FROM financial_transactions
      WHERE UPPER(module) IN ('HEBERGEMENT', 'HOTEL', 'CASINO', 'BAR')
+       AND NOT EXISTS (
+         SELECT 1 FROM bar_order_payments original_payment
+         JOIN bar_order_payments reversal_payment
+           ON reversal_payment.reversal_of_payment_id = original_payment.id
+          WHERE original_payment.order_id = financial_transactions.reference_id
+            AND financial_transactions.ref_flux_global = CONCAT(
+              'BAR-ORDER-', original_payment.order_id,
+              '-PAYMENT-', original_payment.id
+            )
+       )
        AND (UPPER(module) NOT IN ('HEBERGEMENT', 'HOTEL') OR UPPER(COALESCE(moyen_paiement, '')) NOT IN ('CREDIT', 'GRATUIT'))
        AND NOT EXISTS (
          SELECT 1 FROM hotel_hidden_sales hidden
@@ -412,17 +447,25 @@ async function periodDepartmentBreakdown({ period, department, startDate, endDat
               WHERE bt.order_id = financial_transactions.reference_id
                 AND UPPER(COALESCE(bt.statut, '')) = 'PAYEE'
                 AND NOT EXISTS (
-                  SELECT 1 FROM bar_history_exclusions hidden_bar
-                   WHERE hidden_bar.entry_type = 'cash_order'
-                     AND hidden_bar.entry_key = CAST(bt.order_id AS CHAR)
-                )
-                AND NOT EXISTS (
-                  SELECT 1 FROM bar_product_history_exclusions hidden_product
-                   WHERE hidden_product.product_id = bt.product_id
-                     AND hidden_product.sale_date = DATE(COALESCE(
+                  SELECT 1 FROM bar_history_exclusions deleted_sale
+                   WHERE deleted_sale.entry_type = 'PRODUCT_SALE'
+                     AND deleted_sale.entry_key = CONCAT(DATE(COALESCE(
                        (SELECT bo.created_at FROM bar_orders bo WHERE bo.id = bt.order_id LIMIT 1),
                        bt.created_at
-                     ))
+                     )), ':', bt.product_id)
+                )
+           ))
+           OR (ref_flux_global REGEXP '^BAR-ORDER-[0-9]+$' AND EXISTS (
+             SELECT 1 FROM bar_transactions bt
+              WHERE bt.order_id = financial_transactions.reference_id
+                AND UPPER(COALESCE(bt.statut, '')) = 'PAYEE'
+                AND NOT EXISTS (
+                  SELECT 1 FROM bar_history_exclusions deleted_sale
+                   WHERE deleted_sale.entry_type = 'PRODUCT_SALE'
+                     AND deleted_sale.entry_key = CONCAT(DATE(COALESCE(
+                       (SELECT bo.created_at FROM bar_orders bo WHERE bo.id = bt.order_id LIMIT 1),
+                       bt.created_at
+                     )), ':', bt.product_id)
                 )
            ))
            OR (ref_flux_global LIKE 'BAR-TRANSACTION-%' AND EXISTS (
@@ -430,17 +473,12 @@ async function periodDepartmentBreakdown({ period, department, startDate, endDat
               WHERE bt.id = financial_transactions.reference_id
                 AND UPPER(COALESCE(bt.statut, '')) = 'PAYEE'
                 AND NOT EXISTS (
-                  SELECT 1 FROM bar_history_exclusions hidden_bar
-                   WHERE hidden_bar.entry_type = 'cash_order'
-                     AND hidden_bar.entry_key = CAST(bt.order_id AS CHAR)
-                )
-                AND NOT EXISTS (
-                  SELECT 1 FROM bar_product_history_exclusions hidden_product
-                   WHERE hidden_product.product_id = bt.product_id
-                     AND hidden_product.sale_date = DATE(COALESCE(
+                  SELECT 1 FROM bar_history_exclusions deleted_sale
+                   WHERE deleted_sale.entry_type = 'PRODUCT_SALE'
+                     AND deleted_sale.entry_key = CONCAT(DATE(COALESCE(
                        (SELECT bo.created_at FROM bar_orders bo WHERE bo.id = bt.order_id LIMIT 1),
                        bt.created_at
-                     ))
+                     )), ':', bt.product_id)
                 )
            ))
          )
@@ -466,6 +504,15 @@ async function periodDepartmentBreakdown({ period, department, startDate, endDat
     const flux = String(row.type_flux || '').toUpperCase();
     if (flux.startsWith('ENTREE')) bucket.ca += Number(row.montant) || 0;
     else if (module !== 'hotel' && module !== 'bar' && flux.startsWith('SORTIE')) bucket.charges += Number(row.montant) || 0;
+  });
+
+  const deletedBarSalesByPeriod = await getDeletedBarSalesRevenueByPeriod({
+    period,
+    startDate,
+    endDate,
+  });
+  deletedBarSalesByPeriod.forEach((row) => {
+    getBucket('bar', row.period_start, row.period_end).ca -= row.montant_supprime;
   });
 
   const [barStockCosts] = await pool.query(
