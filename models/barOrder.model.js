@@ -1013,6 +1013,10 @@ async function updateBarOrderItemStatus(itemId, statut, actor = null) {
 
 async function getBarKitchenOrders() {
   await ensureBarOrderTables();
+  // The kitchen queue joins Restaurant products to read their preparation flag.
+  // Ensure that schema before querying so the combined Restaurant/Bar endpoint
+  // cannot race its first-time Restaurant schema initialization.
+  await restaurantModel.ensureRestaurantSchema();
   const [rows] = await pool.query(
     `SELECT bo.id, bo.table_id, bo.client_name, bo.statut, bo.created_at,
             bo.observation, bo.created_by,
@@ -1062,6 +1066,7 @@ async function getBarKitchenOrders() {
 
 async function markBarKitchenItemReady(itemId, actor = null) {
   await ensureBarOrderTables();
+  await restaurantModel.ensureRestaurantSchema();
   return withTransaction(async (conn) => {
     const [[item]] = await conn.query(
       `SELECT i.id, i.order_id,
