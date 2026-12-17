@@ -196,6 +196,7 @@ async function applyBarOrderTablesSchema() {
 
 async function listBarOrders({ createdBy, user } = {}) {
   await ensureBarOrderTables();
+  await ensureBarHistoryExclusions();
   const hasCreatorFilter = createdBy !== undefined && createdBy !== null;
   const visibility = user ? getBarOrderVisibilityFilter(user) : { sql: '1 = 1', values: [] };
   const whereValues = [...visibility.values];
@@ -209,7 +210,10 @@ async function listBarOrders({ createdBy, user } = {}) {
        LEFT JOIN users u ON u.id_admin = bo.created_by
        LEFT JOIN users su ON su.id_admin = bo.started_by
        LEFT JOIN users pu ON pu.id_admin = bo.paid_by
-      WHERE bo.statut <> 'CLOTUREE' AND (${visibility.sql})${creatorPredicate}
+      LEFT JOIN bar_history_exclusions hidden
+        ON hidden.entry_type = 'cash_order' AND hidden.entry_key = CAST(bo.id AS CHAR)
+      WHERE bo.statut <> 'CLOTUREE' AND hidden.entry_key IS NULL
+        AND (${visibility.sql})${creatorPredicate}
       ORDER BY bo.created_at DESC`,
     whereValues
   );
@@ -302,28 +306,6 @@ async function listBarHistory({ includeClosed = false } = {}) {
         ON hidden.entry_type = 'cash_order' AND hidden.entry_key = CAST(bo.id AS CHAR)
       WHERE UPPER(bo.statut) ${statusFilter}
         AND hidden.entry_key IS NULL
-        AND (
-          NOT EXISTS (SELECT 1 FROM bar_order_items any_item WHERE any_item.order_id = bo.id)
-          OR EXISTS (
-            SELECT 1 FROM bar_order_items visible_item
-             WHERE visible_item.order_id = bo.id
-               AND (
-                 COALESCE(visible_item.source_module, 'BAR') <> 'BAR'
-                 OR NOT EXISTS (
-                   SELECT 1 FROM bar_history_exclusions deleted_sale
-                    WHERE deleted_sale.entry_type = 'PRODUCT_SALE'
-                      AND deleted_sale.entry_key = CONCAT(
-                        DATE(bo.created_at), ':',
-                        COALESCE(visible_item.source_product_id, (
-                          SELECT MIN(product_match.id) FROM bar_products product_match
-                           WHERE CONVERT(TRIM(product_match.nom) USING utf8mb4) COLLATE utf8mb4_unicode_ci
-                               = CONVERT(TRIM(visible_item.nom) USING utf8mb4) COLLATE utf8mb4_unicode_ci
-                        ), -visible_item.id)
-                      )
-                 )
-               )
-          )
-        )
       ORDER BY COALESCE(bo.cloture_at, bo.paid_at, bo.created_at) DESC, bo.created_at DESC`
   );
   const orderIds = orders.map((order) => order.id);
@@ -332,21 +314,6 @@ async function listBarHistory({ includeClosed = false } = {}) {
     `SELECT i.* FROM bar_order_items i
       JOIN bar_orders bo ON bo.id = i.order_id
      WHERE i.order_id IN (?)
-       AND (
-         COALESCE(i.source_module, 'BAR') <> 'BAR'
-         OR NOT EXISTS (
-           SELECT 1 FROM bar_history_exclusions deleted_sale
-            WHERE deleted_sale.entry_type = 'PRODUCT_SALE'
-              AND deleted_sale.entry_key = CONCAT(
-                DATE(bo.created_at), ':',
-                COALESCE(i.source_product_id, (
-                  SELECT MIN(product_match.id) FROM bar_products product_match
-                   WHERE CONVERT(TRIM(product_match.nom) USING utf8mb4) COLLATE utf8mb4_unicode_ci
-                       = CONVERT(TRIM(i.nom) USING utf8mb4) COLLATE utf8mb4_unicode_ci
-                ), -i.id)
-              )
-         )
-       )
      ORDER BY i.id ASC`,
     [orderIds]
   );

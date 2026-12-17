@@ -215,7 +215,7 @@ async function listTransactionsHandler(req, res) {
   // manquer sur d'anciennes données, même si la commande a bien été encaissée.
   const [orderItems] = await pool.query(
     `SELECT -i.id AS id, i.order_id, i.source_product_id AS product_id,
-            i.quantite, i.prix AS prix_unitaire, bo.created_at,
+            i.quantite, i.prix AS prix_unitaire, COALESCE(bo.paid_at, bo.created_at) AS created_at,
             i.nom, COALESCE(i.source_module, 'BAR') AS categorie,
             bo.client_name, bo.moyen_paiement, bt.numero AS table_numero,
             u.nom AS creator_nom, u.prenom AS creator_prenom
@@ -224,17 +224,6 @@ async function listTransactionsHandler(req, res) {
        LEFT JOIN bar_tables bt ON bt.id = bo.table_id
        LEFT JOIN users u ON u.id_admin = bo.created_by
       WHERE UPPER(bo.statut) IN ('ENCAISSEE', 'PAYEE')
-        AND NOT EXISTS (
-          SELECT 1 FROM bar_history_exclusions deleted_sale
-           WHERE deleted_sale.entry_type = 'PRODUCT_SALE'
-             AND deleted_sale.entry_key = CONCAT(
-               DATE(bo.created_at), ':', COALESCE(i.source_product_id, (
-                 SELECT MIN(product_match.id) FROM bar_products product_match
-                  WHERE CONVERT(TRIM(product_match.nom) USING utf8mb4) COLLATE utf8mb4_unicode_ci
-                      = CONVERT(TRIM(i.nom) USING utf8mb4) COLLATE utf8mb4_unicode_ci
-               ), -i.id)
-             )
-        )
         AND NOT EXISTS (
           SELECT 1 FROM bar_history_exclusions hidden
            WHERE hidden.entry_type = 'cash_order'
@@ -270,7 +259,8 @@ async function listTransactionsHandler(req, res) {
   // Conserver aussi les anciennes ventes qui n'ont pas de snapshot dans
   // bar_order_items, sans dupliquer celles qui en ont un.
   const [legacyRows] = await pool.query(
-    `SELECT t.*, bp.nom, bp.prix, bp.categorie,
+    `SELECT t.*, t.created_at AS transaction_created_at,
+            COALESCE(bo.paid_at, t.created_at) AS created_at, bp.nom, bp.prix, bp.categorie,
             bo.client_name, bo.moyen_paiement, bt.numero AS table_numero,
             u.nom AS creator_nom, u.prenom AS creator_prenom
        FROM bar_transactions t
@@ -285,11 +275,6 @@ async function listTransactionsHandler(req, res) {
         ))
       )
         AND (t.order_id IS NULL OR UPPER(bo.statut) IN ('ENCAISSEE', 'PAYEE'))
-        AND NOT EXISTS (
-          SELECT 1 FROM bar_history_exclusions deleted_sale
-           WHERE deleted_sale.entry_type = 'PRODUCT_SALE'
-             AND deleted_sale.entry_key = CONCAT(DATE(t.created_at), ':', t.product_id)
-        )
         AND (t.order_id IS NULL OR NOT EXISTS (
           SELECT 1 FROM bar_history_exclusions hidden
            WHERE hidden.entry_type = 'cash_order'
