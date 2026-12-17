@@ -301,6 +301,23 @@ async function resolveRecipeStockItem(conn, stockKey) {
       [id]
     );
     item = row;
+  } else if ((match = /^PROD-(\d+)-(\d+)$/.exec(stockKey))) {
+    const productId = Number(match[1]);
+    const requestedLocationId = Number(match[2]);
+    const [[row]] = await conn.query(
+      `SELECT p.id, p.nom, COALESCE(NULLIF(p.unite, ''), 'unités') AS unite, s.location_id
+         FROM products p
+         JOIN stocks s ON s.product_id = p.id
+        WHERE p.id = ? AND p.actif = 1
+        ORDER BY (s.location_id = ?) DESC, (s.location_id = 12) DESC, s.id
+        LIMIT 1`,
+      [productId, requestedLocationId]
+    );
+    if (!row) throw ApiError.badRequest('Article introuvable dans le stock. Actualisez la liste.');
+    type = 'PRODUCT';
+    id = Number(row.id);
+    locationId = Number(row.location_id);
+    item = row;
   } else if ((match = /^STK-(\d+)$/.exec(stockKey))) {
     const stockId = Number(match[1]);
     const [[row]] = await conn.query(
@@ -626,7 +643,9 @@ async function restaurantIngredientsHandler(req, res) {
   const rows = await stock.stockOverview();
   return ok(res, rows.map((item) => ({
     id: Number(item.ingredient_id || item.product_id || 0),
-    stock_key: item.cle,
+    stock_key: item.item_type === 'PRODUCT' && item.product_id && item.location_id
+      ? `PROD-${Number(item.product_id)}-${Number(item.location_id)}`
+      : item.cle,
     nom: item.nom,
     code: item.code || null,
     unite: item.unite || 'unitÃ©s',
@@ -826,12 +845,12 @@ async function getRestaurantProductRecipeHandler(req, res) {
     `SELECT ri.ingredient_id, ri.quantite, COALESCE(ri.unite, p.unite) AS unite,
             p.nom AS ingredient_nom, NULL AS ingredient_code, p.unite AS ingredient_unite,
             p.stock_item_type, p.stock_item_id, p.stock_location_id,
-            (SELECT source_stock.id
+            COALESCE((SELECT source_stock.location_id
                FROM stocks source_stock
               WHERE source_stock.product_id = p.stock_item_id
               ORDER BY (source_stock.location_id = p.stock_location_id) DESC,
                        (source_stock.location_id = 12) DESC, source_stock.id
-              LIMIT 1) AS source_stock_row_id
+              LIMIT 1), p.stock_location_id) AS source_stock_location_id
        FROM recipes r
        JOIN recipe_items ri ON ri.recipe_id = r.id
        JOIN restaurant_ingredients p ON p.id = ri.ingredient_id
@@ -844,7 +863,7 @@ async function getRestaurantProductRecipeHandler(req, res) {
     stock_key: row.stock_item_type === 'BAR_PRODUCT'
       ? `BAR-${row.stock_item_id}`
       : row.stock_item_type === 'PRODUCT'
-        ? `STK-${row.source_stock_row_id}`
+        ? `PROD-${row.stock_item_id}-${row.source_stock_location_id}`
         : row.stock_item_type === 'INGREDIENT'
           ? `ING-${row.stock_item_id}-${row.stock_location_id}`
           : `ING-${row.ingredient_id}-2`,
