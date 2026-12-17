@@ -466,7 +466,7 @@ async function stockOverview(month = null) {
        JOIN bar_stock s ON s.product_id = p.id
       WHERE p.archived_at IS NULL
      UNION ALL
-     SELECT CONCAT('STK-', s.id), CASE WHEN s.location_id = 6 THEN 'STOCK' WHEN s.location_id = 7 THEN 'RESTAURANT' WHEN s.location_id = 10 THEN 'BAR' WHEN s.location_id = 11 THEN 'FRIGO_ROOFTOP' ELSE UPPER(COALESCE(p.source_module, sl.nom)) END, sl.nom,
+     SELECT CONCAT('STK-', s.id), CASE WHEN s.location_id = 6 THEN 'STOCK' WHEN s.location_id = 7 THEN 'RESTAURANT' WHEN s.location_id = 10 THEN 'FRIGO_BAR' WHEN s.location_id = 11 THEN 'FRIGO_ROOFTOP' ELSE UPPER(COALESCE(p.source_module, sl.nom)) END, sl.nom,
             p.id, NULL, 'PRODUCT', s.location_id, p.nom, p.code, c.nom, p.prix_achat,
             s.quantite, s.seuil_minimum, s.seuil_maximum, s.stock_initial, p.unite, NULL, p.prix_vente, p.description
        FROM stocks s
@@ -713,7 +713,7 @@ async function stockItemDetails(cle, month = null) {
 
   const [[item]] = await pool.query(
     `SELECT CONCAT('STK-', s.id) AS cle,
-            CASE WHEN s.location_id = 6 THEN 'STOCK' WHEN s.location_id = 7 THEN 'RESTAURANT' WHEN s.location_id = 10 THEN 'BAR' WHEN s.location_id = 11 THEN 'FRIGO_ROOFTOP' ELSE UPPER(COALESCE(p.source_module, sl.nom)) END AS module,
+            CASE WHEN s.location_id = 6 THEN 'STOCK' WHEN s.location_id = 7 THEN 'RESTAURANT' WHEN s.location_id = 10 THEN 'FRIGO_BAR' WHEN s.location_id = 11 THEN 'FRIGO_ROOFTOP' ELSE UPPER(COALESCE(p.source_module, sl.nom)) END AS module,
             sl.nom AS emplacement,
             p.id AS product_id, NULL AS ingredient_id, 'PRODUCT' AS item_type,
             p.nom, p.code, c.nom AS categorie, p.prix_vente, p.prix_achat, p.type_produit,
