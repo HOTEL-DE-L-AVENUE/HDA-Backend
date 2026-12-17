@@ -464,7 +464,8 @@ async function stockOverview(month = null) {
             s.seuil_maximum, s.stock_initial, COALESCE(s.unite, 'unités') AS unite, s.updated_at, p.prix AS prix_vente, p.description
        FROM bar_products p
        LEFT JOIN bar_stock s ON s.product_id = p.id
-      WHERE p.archived_at IS NULL
+       WHERE p.archived_at IS NULL
+         AND LOWER(TRIM(COALESCE(p.categorie, ''))) NOT IN ('pizza', 'tapas', 'billard')
      UNION ALL
      SELECT CONCAT('STK-', s.id), CASE WHEN s.location_id = 6 THEN 'STOCK' WHEN s.location_id = 7 THEN 'RESTAURANT' WHEN s.location_id = 10 THEN 'FRIGO_BAR' WHEN s.location_id = 11 THEN 'FRIGO_ROOFTOP' ELSE UPPER(COALESCE(p.source_module, sl.nom)) END, sl.nom,
             p.id, NULL, 'PRODUCT', s.location_id, p.nom, p.code, c.nom, p.prix_achat,
@@ -473,7 +474,8 @@ async function stockOverview(month = null) {
        JOIN products p ON p.id = s.product_id
        JOIN stock_locations sl ON sl.id = s.location_id
        LEFT JOIN categories c ON c.id = p.category_id
-      WHERE NOT EXISTS (
+      WHERE NOT (p.source_module = 'RESTAURANT' AND p.type_produit = 'PRODUIT_FINI' AND COALESCE(p.envoyer_en_cuisine, 0) = 1)
+        AND NOT EXISTS (
         SELECT 1 FROM restaurant_ingredients ri WHERE ri.legacy_product_id = p.id
       )
      UNION ALL
@@ -1885,16 +1887,19 @@ async function listCentralDepotItems() {
        FROM stocks s JOIN products p ON p.id = s.product_id
        JOIN stock_locations sl ON sl.id = s.location_id
       WHERE s.location_id IN (1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11) AND p.actif = 1
+        AND NOT (p.source_module = 'RESTAURANT' AND p.type_produit = 'PRODUIT_FINI' AND COALESCE(p.envoyer_en_cuisine, 0) = 1)
         AND NOT EXISTS (SELECT 1 FROM stock_central_item_exclusions x WHERE x.item_type = 'PRODUCT' AND x.item_id = p.id AND x.depot_location_id = s.location_id)
       UNION ALL
      SELECT 'BAR_PRODUCT', p.id, p.nom, COALESCE(s.unite, 'unités'), 6, 'Dépôt central Bar',
             COALESCE(c.quantite, 0)
        FROM bar_products p LEFT JOIN bar_stock s ON s.product_id = p.id
        LEFT JOIN bar_central_stock c ON c.product_id = p.id
-      WHERE NOT EXISTS (SELECT 1 FROM stock_central_item_exclusions x WHERE x.item_type = 'BAR_PRODUCT' AND x.item_id = p.id AND x.depot_location_id = 6)
+       WHERE LOWER(TRIM(COALESCE(p.categorie, ''))) NOT IN ('pizza', 'tapas', 'billard')
+         AND NOT EXISTS (SELECT 1 FROM stock_central_item_exclusions x WHERE x.item_type = 'BAR_PRODUCT' AND x.item_id = p.id AND x.depot_location_id = 6)
       UNION ALL
      SELECT 'BAR_PRODUCT', p.id, p.nom, COALESCE(s.unite, 'unitÃ©s'), 3, 'Bar', COALESCE(s.quantite, 0)
-       FROM bar_products p JOIN bar_stock s ON s.product_id = p.id
+        FROM bar_products p JOIN bar_stock s ON s.product_id = p.id
+       WHERE LOWER(TRIM(COALESCE(p.categorie, ''))) NOT IN ('pizza', 'tapas', 'billard')
       UNION ALL
      SELECT 'INGREDIENT', i.id, i.nom, i.unite, 7, 'Dépôt central Cuisine', COALESCE(s.quantite, 0)
        FROM restaurant_ingredients i
