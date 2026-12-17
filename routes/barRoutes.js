@@ -134,6 +134,7 @@ router.post('/orders', createOrderRoles, ctrl.createBarOrderHandler);
 router.post('/orders/merge', mergeOrderRoles, ctrl.mergeBarOrdersHandler);
 router.post('/orders/active-table/:tableId/items', createOrderRoles, ctrl.appendActiveTableItemsHandler);
 router.put('/orders/:id', orderRoles, ctrl.updateBarOrderHandler);
+router.delete('/orders/:id/items/:itemId', requireRole('admin', 'manager'), ctrl.deleteBarOrderItemHandler);
 router.put('/orders/items/:itemId/status', requireRole('admin', 'caisse', 'caissier', 'barman'), ctrl.updateBarOrderItemStatusHandler);
 router.put('/orders/:id/status', orderStatusRoles, ctrl.updateBarOrderStatusHandler);
 router.get('/orders/:id/payments', cashierRoles, ctrl.getBarOrderPaymentsHandler);
