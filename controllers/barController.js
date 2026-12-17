@@ -215,7 +215,7 @@ async function listTransactionsHandler(req, res) {
   // manquer sur d'anciennes données, même si la commande a bien été encaissée.
   const [orderItems] = await pool.query(
     `SELECT -i.id AS id, i.order_id, i.source_product_id AS product_id,
-            i.quantite, i.prix AS prix_unitaire, bo.created_at,
+            i.quantite, i.prix AS prix_unitaire, COALESCE(bo.paid_at, bo.created_at) AS created_at,
             i.nom, COALESCE(i.source_module, 'BAR') AS categorie,
             bo.client_name, bo.moyen_paiement, bt.numero AS table_numero,
             u.nom AS creator_nom, u.prenom AS creator_prenom
@@ -259,7 +259,8 @@ async function listTransactionsHandler(req, res) {
   // Conserver aussi les anciennes ventes qui n'ont pas de snapshot dans
   // bar_order_items, sans dupliquer celles qui en ont un.
   const [legacyRows] = await pool.query(
-    `SELECT t.*, bp.nom, bp.prix, bp.categorie,
+    `SELECT t.*, t.created_at AS transaction_created_at,
+            COALESCE(bo.paid_at, t.created_at) AS created_at, bp.nom, bp.prix, bp.categorie,
             bo.client_name, bo.moyen_paiement, bt.numero AS table_numero,
             u.nom AS creator_nom, u.prenom AS creator_prenom
        FROM bar_transactions t

@@ -196,6 +196,7 @@ async function applyBarOrderTablesSchema() {
 
 async function listBarOrders({ createdBy, user } = {}) {
   await ensureBarOrderTables();
+  await ensureBarHistoryExclusions();
   const hasCreatorFilter = createdBy !== undefined && createdBy !== null;
   const visibility = user ? getBarOrderVisibilityFilter(user) : { sql: '1 = 1', values: [] };
   const whereValues = [...visibility.values];
@@ -209,7 +210,10 @@ async function listBarOrders({ createdBy, user } = {}) {
        LEFT JOIN users u ON u.id_admin = bo.created_by
        LEFT JOIN users su ON su.id_admin = bo.started_by
        LEFT JOIN users pu ON pu.id_admin = bo.paid_by
-      WHERE bo.statut <> 'CLOTUREE' AND (${visibility.sql})${creatorPredicate}
+      LEFT JOIN bar_history_exclusions hidden
+        ON hidden.entry_type = 'cash_order' AND hidden.entry_key = CAST(bo.id AS CHAR)
+      WHERE bo.statut <> 'CLOTUREE' AND hidden.entry_key IS NULL
+        AND (${visibility.sql})${creatorPredicate}
       ORDER BY bo.created_at DESC`,
     whereValues
   );
@@ -306,7 +310,13 @@ async function listBarHistory({ includeClosed = false } = {}) {
   );
   const orderIds = orders.map((order) => order.id);
   if (!orderIds.length) return [];
-  const [items] = await pool.query('SELECT * FROM bar_order_items WHERE order_id IN (?) ORDER BY id ASC', [orderIds]);
+  const [items] = await pool.query(
+    `SELECT i.* FROM bar_order_items i
+      JOIN bar_orders bo ON bo.id = i.order_id
+     WHERE i.order_id IN (?)
+     ORDER BY i.id ASC`,
+    [orderIds]
+  );
   const grouped = {};
   for (const item of items) (grouped[item.order_id] ||= []).push(item);
   const paymentMap = await listBarOrderPayments(orderIds);

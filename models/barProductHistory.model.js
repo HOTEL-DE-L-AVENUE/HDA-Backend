@@ -2,14 +2,13 @@
 const { pool, withTransaction } = require('../config/db');
 const ApiError = require('../utils/ApiError');
 
-// Inventory sales must match Bar income in Finance: include only paid orders,
-// including orders already closed at the cashier. Direct legacy sales remain
-// limited to paid transactions. Avoid counting order rows twice when an item
-// snapshot exists.
+// Like Restaurant inventory, paid Bar orders are the source of truth. Finance
+// ledger rows are not required: some valid cashier methods do not create one.
+// Avoid counting order rows twice when an item snapshot exists.
 const barSalesUnionSql = `
   SELECT bt.id AS sale_id, bt.order_id, bt.product_id,
          bt.quantite, bt.prix_unitaire,
-         bt.created_at AS sale_at,
+         COALESCE(bo.paid_at, bt.created_at) AS sale_at,
          bp.nom COLLATE utf8mb4_unicode_ci AS snapshot_nom,
          bp.categorie COLLATE utf8mb4_unicode_ci AS snapshot_categorie
     FROM bar_transactions bt
@@ -37,7 +36,7 @@ const barSalesUnionSql = `
                 = CONVERT(TRIM(i.nom) USING utf8mb4) COLLATE utf8mb4_unicode_ci
          ), -i.id) AS product_id,
          i.quantite, i.prix AS prix_unitaire,
-         bo.created_at AS sale_at,
+         COALESCE(bo.paid_at, bo.cloture_at, bo.created_at) AS sale_at,
          i.nom COLLATE utf8mb4_unicode_ci AS snapshot_nom,
          'Bar' COLLATE utf8mb4_unicode_ci AS snapshot_categorie
     FROM bar_order_items i
@@ -74,12 +73,15 @@ async function getProductHistory({ dateFrom, dateTo, productName } = {}) {
   await ensureProductHistoryExclusions();
   const params = [];
   const conditions = [`NOT EXISTS (
-    SELECT 1 FROM bar_product_history_exclusions hidden
-     WHERE hidden.product_id = s.product_id AND hidden.sale_date = DATE(s.sale_at)
-  )`, `NOT EXISTS (
     SELECT 1 FROM bar_history_exclusions deleted
      WHERE deleted.entry_type = 'PRODUCT_SALE'
-       AND deleted.entry_key = CONCAT(DATE(s.sale_at), ':', s.product_id)
+       AND deleted.entry_key = CONCAT(DATE(s.sale_at), ':', s.product_id, ':', s.sale_id)
+  )`, `(
+    s.order_id IS NULL OR NOT EXISTS (
+      SELECT 1 FROM bar_history_exclusions hidden_order
+       WHERE hidden_order.entry_type = 'cash_order'
+         AND hidden_order.entry_key = CAST(s.order_id AS CHAR)
+    )
   )`];
 
   if (dateFrom) {
@@ -152,24 +154,26 @@ async function hideProductHistoryEntry({ productId, saleDate, userId } = {}) {
   }
   await ensureProductHistoryExclusions();
   const result = await withTransaction(async (conn) => {
-    const [deleted] = await conn.query(
-      `INSERT INTO bar_history_exclusions (entry_type, entry_key, deleted_by)
-       SELECT 'PRODUCT_SALE', CONCAT(?, ':', ?), ? WHERE EXISTS (
-         SELECT 1 FROM (${barSalesUnionSql}) sale
-          WHERE sale.product_id = ? AND DATE(sale.sale_at) = ?
-       )
-       ON DUPLICATE KEY UPDATE deleted_by = VALUES(deleted_by), deleted_at = CURRENT_TIMESTAMP`,
-      [date, id, userId || null, id, date]
+    const [[matching]] = await conn.query(
+      `SELECT COUNT(*) AS total FROM (${barSalesUnionSql}) sale
+        WHERE sale.product_id = ? AND DATE(sale.sale_at) = ?`,
+      [id, date]
     );
-    if (!deleted.affectedRows) return false;
-    if (id > 0) {
-      await conn.query(
-        `INSERT INTO bar_product_history_exclusions (product_id, sale_date, deleted_by)
-         VALUES (?, ?, ?)
-         ON DUPLICATE KEY UPDATE deleted_by = VALUES(deleted_by), deleted_at = CURRENT_TIMESTAMP`,
-        [id, date, userId || null]
-      );
-    }
+    if (!Number(matching.total)) return false;
+    await conn.query(
+      `INSERT IGNORE INTO bar_history_exclusions (entry_type, entry_key, deleted_by)
+       SELECT 'PRODUCT_SALE', CONCAT(DATE(sale.sale_at), ':', sale.product_id, ':', sale.sale_id), ?
+         FROM (${barSalesUnionSql}) sale
+        WHERE sale.product_id = ? AND DATE(sale.sale_at) = ?`,
+      [userId || null, id, date]
+    );
+    await conn.query(
+      `INSERT IGNORE INTO bar_history_exclusions (entry_type, entry_key, deleted_by)
+       SELECT 'cash_order', CAST(sale.order_id AS CHAR), ?
+         FROM (${barSalesUnionSql}) sale
+        WHERE sale.product_id = ? AND DATE(sale.sale_at) = ? AND sale.order_id IS NOT NULL`,
+      [userId || null, id, date]
+    );
     return true;
   });
   if (!result) {
@@ -197,13 +201,16 @@ async function getMonthlyProductSales(year) {
      INNER JOIN bar_products bp ON bp.id = s.product_id
      WHERE s.sale_at >= ? AND s.sale_at < ?
        AND NOT EXISTS (
-         SELECT 1 FROM bar_product_history_exclusions hidden
-          WHERE hidden.product_id = s.product_id AND hidden.sale_date = DATE(s.sale_at)
-       )
-       AND NOT EXISTS (
          SELECT 1 FROM bar_history_exclusions deleted
           WHERE deleted.entry_type = 'PRODUCT_SALE'
-            AND deleted.entry_key = CONCAT(DATE(s.sale_at), ':', s.product_id)
+            AND deleted.entry_key = CONCAT(DATE(s.sale_at), ':', s.product_id, ':', s.sale_id)
+       )
+       AND (
+         s.order_id IS NULL OR NOT EXISTS (
+           SELECT 1 FROM bar_history_exclusions hidden_order
+            WHERE hidden_order.entry_type = 'cash_order'
+              AND hidden_order.entry_key = CAST(s.order_id AS CHAR)
+         )
        )
      GROUP BY s.product_id, bp.nom, COALESCE(bp.categorie, 'Autre'), MONTH(s.sale_at)
      ORDER BY bp.nom, mois`,
@@ -220,4 +227,72 @@ async function getMonthlyProductSales(year) {
   }));
 }
 
-module.exports = { ensureProductHistoryExclusions, getProductHistory, getMonthlyProductSales, hideProductHistoryEntry };
+async function getDeletedBarSalesRevenueByPeriod({ period = 'daily', startDate, endDate, year } = {}) {
+  const { ensureBarOrderTables } = require('./barOrder.model');
+  const { ensureBarTransactionsSchema } = require('./barTransaction.model');
+  await ensureBarOrderTables();
+  await ensureBarTransactionsSchema();
+  await ensureProductHistoryExclusions();
+
+  let periodStart;
+  let periodEnd;
+  if (period === 'monthly') {
+    periodStart = 'DATE_FORMAT(s.sale_at, \'%Y-%m-01\')';
+    periodEnd = 'LAST_DAY(s.sale_at)';
+  } else if (period === 'weekly') {
+    periodStart = 'DATE_SUB(DATE(s.sale_at), INTERVAL WEEKDAY(s.sale_at) DAY)';
+    periodEnd = 'DATE_ADD(DATE_SUB(DATE(s.sale_at), INTERVAL WEEKDAY(s.sale_at) DAY), INTERVAL 6 DAY)';
+  } else {
+    periodStart = 'DATE(s.sale_at)';
+    periodEnd = 'DATE(s.sale_at)';
+  }
+
+  const conditions = [
+    `EXISTS (
+      SELECT 1 FROM bar_history_exclusions deleted
+       WHERE deleted.entry_type = 'PRODUCT_SALE'
+         AND deleted.entry_key = CONCAT(DATE(s.sale_at), ':', s.product_id, ':', s.sale_id)
+    ) OR (
+      s.order_id IS NOT NULL AND EXISTS (
+        SELECT 1 FROM bar_history_exclusions hidden_order
+         WHERE hidden_order.entry_type = 'cash_order'
+           AND hidden_order.entry_key = CAST(s.order_id AS CHAR)
+      )
+    )`,
+  ];
+  const params = [];
+  if (startDate) {
+    conditions.push('DATE(s.sale_at) >= ?');
+    params.push(startDate);
+  }
+  if (endDate) {
+    conditions.push('DATE(s.sale_at) <= ?');
+    params.push(endDate);
+  }
+  if (Number.isInteger(year)) {
+    conditions.push('YEAR(s.sale_at) = ?');
+    params.push(year);
+  }
+
+  const [rows] = await pool.query(
+    `SELECT ${periodStart} AS period_start, ${periodEnd} AS period_end,
+            COALESCE(SUM(s.quantite * s.prix_unitaire), 0) AS montant_supprime
+       FROM (${barSalesUnionSql}) s
+      WHERE ${conditions.join(' AND ')}
+      GROUP BY ${periodStart}, ${periodEnd}`,
+    params
+  );
+  return rows.map((row) => ({
+    period_start: row.period_start instanceof Date ? row.period_start.toISOString().slice(0, 10) : String(row.period_start).slice(0, 10),
+    period_end: row.period_end instanceof Date ? row.period_end.toISOString().slice(0, 10) : String(row.period_end).slice(0, 10),
+    montant_supprime: Number(row.montant_supprime || 0),
+  }));
+}
+
+module.exports = {
+  ensureProductHistoryExclusions,
+  getProductHistory,
+  getMonthlyProductSales,
+  getDeletedBarSalesRevenueByPeriod,
+  hideProductHistoryEntry,
+};
