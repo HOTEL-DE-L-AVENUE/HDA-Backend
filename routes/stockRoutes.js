@@ -27,6 +27,7 @@ router.post('/overview/:cle/movements', managementRoles, ctrl.createItemMovement
 router.post('/overview/:cle/inventories', managementRoles, ctrl.createInventoryHandler);  // inventaire physique
 router.get('/inventories', managementRoles, ctrl.listInventoriesHandler);        // GET /api/stock/inventories
 router.get('/central-depots/items', ctrl.listCentralDepotItemsHandler);
+router.post('/production/:productId/batches', managementRoles, ctrl.produceRestaurantProductHandler);
 router.put('/central-depots/items/:itemType/:itemId', managementRoles, ctrl.updateCentralDepotItemHandler);
 router.delete('/central-depots/items/:itemType/:itemId', managementRoles, ctrl.deleteCentralDepotItemHandler);
 router.post('/central-depots/receipts', managementRoles, ctrl.receiveCentralStockHandler);

@@ -191,7 +191,9 @@ async function saveRestaurantProductRecipe(conn, productId, productName, recipeI
       throw ApiError.badRequest('Chaque ingrédient doit avoir une quantité positive');
     }
 
-    const ingredientId = Number(item?.ingredient_id);
+    const ingredientId = item?.stock_key
+      ? await resolveRecipeStockItem(conn, String(item.stock_key))
+      : Number(item?.ingredient_id);
     if (!ingredientId || !Number.isInteger(ingredientId)) {
       throw ApiError.badRequest('ingredient_id est requis et doit être un entier valide');
     }
@@ -252,11 +254,14 @@ async function saveRestaurantProductRecipe(conn, productId, productName, recipeI
       'INSERT INTO recipe_items (recipe_id, ingredient_id, quantite, unite) VALUES (?, ?, ?, ?)',
       [recipeId, ingredient.ingredientId, ingredient.quantity, ingredient.unit]
     );
-    const [[stockRow]] = await conn.query(
-      'SELECT id FROM restaurant_ingredient_stocks WHERE ingredient_id = ? AND location_id = 2 LIMIT 1',
-      [ingredient.ingredientId]
-    );
-    if (!stockRow) {
+    const [[stockSource]] = await conn.query('SELECT stock_item_type FROM restaurant_ingredients WHERE id = ?', [ingredient.ingredientId]);
+    const stockRow = stockSource?.stock_item_type
+      ? null
+      : (await conn.query(
+        'SELECT id FROM restaurant_ingredient_stocks WHERE ingredient_id = ? AND location_id = 2 LIMIT 1',
+        [ingredient.ingredientId]
+      ))[0][0];
+    if (!stockSource?.stock_item_type && !stockRow) {
       await conn.query(
         'INSERT INTO restaurant_ingredient_stocks (ingredient_id, location_id, quantite) VALUES (?, 2, 0)',
         [ingredient.ingredientId]
@@ -272,6 +277,58 @@ async function saveRestaurantProductRecipe(conn, productId, productName, recipeI
       userId,
     });
   }
+}
+
+async function resolveRecipeStockItem(conn, stockKey) {
+  let type;
+  let id;
+  let locationId;
+  let item;
+  let match = /^BAR-(\d+)$/.exec(stockKey);
+  if (match) {
+    type = 'BAR_PRODUCT';
+    id = Number(match[1]);
+    locationId = 3;
+    const [[row]] = await conn.query(
+      `SELECT bp.nom, COALESCE(bs.unite, 'unitÃ©s') AS unite FROM bar_products bp
+         LEFT JOIN bar_stock bs ON bs.product_id = bp.id WHERE bp.id = ? AND bp.archived_at IS NULL`,
+      [id]
+    );
+    item = row;
+  } else if ((match = /^STK-(\d+)$/.exec(stockKey))) {
+    const stockId = Number(match[1]);
+    const [[row]] = await conn.query(
+      `SELECT p.id, p.nom, COALESCE(NULLIF(p.unite, ''), 'unitÃ©s') AS unite, s.location_id
+         FROM stocks s JOIN products p ON p.id = s.product_id WHERE s.id = ? AND p.actif = 1`,
+      [stockId]
+    );
+    if (!row) throw ApiError.badRequest('Article introuvable dans le stock. Actualisez la liste.');
+    type = 'PRODUCT';
+    id = Number(row.id);
+    locationId = Number(row.location_id);
+    item = row;
+  } else if ((match = /^ING-(\d+)-(\d+)$/.exec(stockKey))) {
+    type = 'INGREDIENT';
+    id = Number(match[1]);
+    locationId = Number(match[2]);
+    const [[row]] = await conn.query(
+      'SELECT nom, unite FROM restaurant_ingredients WHERE id = ? AND actif = 1', [id]
+    );
+    item = row;
+  }
+  if (!type || !id || !locationId || !item) throw ApiError.badRequest('Article de stock invalide. Actualisez la liste.');
+  await conn.query(
+    `INSERT INTO restaurant_ingredients
+       (nom, unite, prix_achat, actif, stock_item_type, stock_item_id, stock_location_id)
+     VALUES (?, ?, 0, 1, ?, ?, ?)
+     ON DUPLICATE KEY UPDATE nom = VALUES(nom), unite = VALUES(unite), actif = 1`,
+    [item.nom, item.unite, type, id, locationId]
+  );
+  const [[proxy]] = await conn.query(
+    'SELECT id FROM restaurant_ingredients WHERE stock_item_type = ? AND stock_item_id = ? AND stock_location_id = ?',
+    [type, id, locationId]
+  );
+  return Number(proxy.id);
 }
 
 async function nextRestaurantProductCode() {
@@ -557,16 +614,19 @@ const productsCrud = {
 
 async function restaurantIngredientsHandler(req, res) {
   await resto.ensureRestaurantSchema();
-  const [rows] = await pool.query(
-    `SELECT i.id, i.nom, NULL AS code, i.unite, i.prix_achat,
-            COALESCE(s.quantite, 0) AS quantite_stock
-       FROM restaurant_ingredients i
-       LEFT JOIN restaurant_ingredient_stocks s
-         ON s.ingredient_id = i.id AND s.location_id = 2
-      WHERE i.actif = 1
-      ORDER BY i.nom`
-  );
-  return ok(res, rows);
+  const rows = await stock.stockOverview();
+  return ok(res, rows.map((item) => ({
+    id: Number(item.ingredient_id || item.product_id || 0),
+    stock_key: item.cle,
+    nom: item.nom,
+    code: item.code || null,
+    unite: item.unite || 'unitÃ©s',
+    prix_achat: Number(item.prix_achat || 0),
+    quantite_stock: Number(item.quantite || 0),
+    emplacement: item.emplacement,
+    location_id: item.location_id ?? null,
+    categorie: item.categorie || null,
+  })));
 }
 
 async function createRestaurantIngredientHandler(req, res) {
@@ -755,15 +815,26 @@ async function getRestaurantProductRecipeHandler(req, res) {
 
   const [rows] = await pool.query(
     `SELECT ri.ingredient_id, ri.quantite, COALESCE(ri.unite, p.unite) AS unite,
-            p.nom AS ingredient_nom, NULL AS ingredient_code, p.unite AS ingredient_unite
+            p.nom AS ingredient_nom, NULL AS ingredient_code, p.unite AS ingredient_unite,
+            p.stock_item_type, p.stock_item_id, p.stock_location_id, s.id AS source_stock_row_id
        FROM recipes r
        JOIN recipe_items ri ON ri.recipe_id = r.id
        JOIN restaurant_ingredients p ON p.id = ri.ingredient_id
+       LEFT JOIN stocks s ON p.stock_item_type = 'PRODUCT' AND s.product_id = p.stock_item_id AND s.location_id = p.stock_location_id
       WHERE r.product_id = ?
       ORDER BY ri.id`,
     [req.params.id]
   );
-  return ok(res, rows);
+  return ok(res, rows.map((row) => ({
+    ...row,
+    stock_key: row.stock_item_type === 'BAR_PRODUCT'
+      ? `BAR-${row.stock_item_id}`
+      : row.stock_item_type === 'PRODUCT'
+        ? `STK-${row.source_stock_row_id}`
+        : row.stock_item_type === 'INGREDIENT'
+          ? `ING-${row.stock_item_id}-${row.stock_location_id}`
+          : `ING-${row.ingredient_id}-2`,
+  })));
 }
 
 async function saveRestaurantProductRecipeHandler(req, res) {
@@ -1370,7 +1441,7 @@ async function menuHandler(req, res) {
           SELECT 1
             FROM stocks s
            WHERE s.product_id = p.id
-             AND s.location_id IN (2, 11)
+             AND s.location_id IN (2, 11, 12)
              AND s.quantite > 0
         )
       ORDER BY c.nom, p.nom`

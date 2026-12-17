@@ -1886,7 +1886,7 @@ async function listCentralDepotItems() {
             s.location_id AS depot_location_id, sl.nom AS depot_nom, s.quantite
        FROM stocks s JOIN products p ON p.id = s.product_id
        JOIN stock_locations sl ON sl.id = s.location_id
-      WHERE s.location_id IN (1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11) AND p.actif = 1
+      WHERE s.location_id IN (1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12) AND p.actif = 1
         AND NOT (p.source_module = 'RESTAURANT' AND p.type_produit = 'PRODUIT_FINI' AND COALESCE(p.envoyer_en_cuisine, 0) = 1)
         AND NOT EXISTS (SELECT 1 FROM stock_central_item_exclusions x WHERE x.item_type = 'PRODUCT' AND x.item_id = p.id AND x.depot_location_id = s.location_id)
       UNION ALL
@@ -2132,10 +2132,10 @@ async function createStockTransferRequest(payload = {}, userId = null) {
   if (!['PRODUCT', 'BAR_PRODUCT', 'INGREDIENT'].includes(itemType) || !Number.isInteger(itemId) || itemId <= 0) throw ApiError.badRequest('Article invalide');
   if (!Number.isFinite(quantity) || quantity <= 0) throw ApiError.badRequest('La quantité doit être strictement positive');
   const requestedSource = Number(payload.depot_location_id);
-  const validSources = itemType === 'BAR_PRODUCT' ? [3, 6] : itemType === 'INGREDIENT' ? [2, 7, 8, 9, 11] : [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11];
+  const validSources = itemType === 'BAR_PRODUCT' ? [3, 6] : itemType === 'INGREDIENT' ? [2, 7, 8, 9, 11] : [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12];
   if (!validSources.includes(requestedSource)) throw ApiError.badRequest('Cet article ne peut pas être transféré depuis ce dépôt');
   const sourceId = requestedSource;
-  const defaultDestination = ({ 2: 7, 3: 6, 6: 3, 7: 2, 8: 7, 9: 7, 10: 6, 11: 3 })[sourceId];
+  const defaultDestination = ({ 2: 7, 3: 6, 6: 3, 7: 2, 8: 7, 9: 7, 10: 6, 11: 3, 12: 7 })[sourceId];
   const destinationId = Number(payload.destination_location_id || defaultDestination);
   if (!STOCK_TRANSFER_LOCATION_IDS.has(sourceId) || !STOCK_TRANSFER_LOCATION_IDS.has(destinationId) || sourceId === destinationId) {
     throw ApiError.badRequest('Choisissez deux emplacements différents parmi les services et dépôts disponibles');
@@ -2302,7 +2302,7 @@ async function reviewStockTransferRequest(requestId, approve, reviewerId, commen
         await recordMovement({ productId: request.item_id, locationId: sourceId, ...opts });
       }
       if (request.item_type === 'PRODUCT' && !destinationIsBar
-        && (!destinationIsKitchen || sourceItem.type_produit === 'PRODUIT_FINI')) {
+        && (!destinationIsKitchen || (sourceId !== 12 && sourceItem.type_produit === 'PRODUIT_FINI'))) {
         await conn.query('INSERT IGNORE INTO stocks (product_id, location_id, quantite, seuil_minimum) VALUES (?, ?, 0, 0)', [request.item_id, destinationId]);
         await recordMovement({ productId: request.item_id, locationId: destinationId, ...destinationOpts });
       } else if (destinationIsBar) {
@@ -2350,7 +2350,7 @@ async function deleteStockTransferRequest(requestId) {
   });
 }
 
-const STOCK_TRANSFER_LOCATION_IDS = new Set([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]);
+const STOCK_TRANSFER_LOCATION_IDS = new Set([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]);
 
 async function listStockTransfers({ limit = 100, offset = 0 } = {}) {
   const safeLimit = Math.min(500, Math.max(1, Number.parseInt(limit, 10) || 100));
