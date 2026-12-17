@@ -45,8 +45,8 @@ function canAppendToBarOrderByUser(order, user) {
 function canModifyBarOrderMetadata(order, actorRole, actorUserId, updates) {
   const role = String(actorRole || '').toLowerCase();
   if (['caisse', 'caissier'].includes(role)) {
-    const userId = Number(actorUserId);
-    return Number.isSafeInteger(userId) && userId > 0 && Number(order?.created_by) === userId;
+    // Cashiers manage service regardless of who opened the order/table.
+    return true;
   }
   if (!ORDER_OWNER_ROLES.has(role)) return true;
 

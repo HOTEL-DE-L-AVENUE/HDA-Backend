@@ -608,7 +608,7 @@ async function updateBarOrder(id, { clientName, tableId, nombrePersonnes = 1, mo
     const isOrderOwner = Number.isSafeInteger(Number(actorUserId)) && Number(actorUserId) > 0
       && Number(orders[0].created_by) === Number(actorUserId);
     const isCashier = ['caisse', 'caissier'].includes(normalizedActorRole);
-    if (Number(orders[0].table_id) > 0 && normalizedActorRole !== 'admin' && !isOrderOwner) {
+    if (Number(orders[0].table_id) > 0 && normalizedActorRole !== 'admin' && !isCashier && !isOrderOwner) {
       throw ApiError.forbidden('La modification d’une commande sur une table occupée est réservée à son responsable ou à l’administrateur.');
     }
     if (!canModifyBarOrderMetadata(orders[0], actorRole, actorUserId, {
@@ -647,7 +647,7 @@ async function updateBarOrder(id, { clientName, tableId, nombrePersonnes = 1, mo
       [id]
     );
 
-    const addOnlyRoles = ['caisse', 'caissier', 'hotesse', 'barman', 'water'];
+    const addOnlyRoles = ['hotesse', 'barman', 'water'];
     const isAddOnlyRole = appendOnly || (addOnlyRoles.includes(String(actorRole || '').toLowerCase())
       && !(isCashier && isOrderOwner));
     if (isAddOnlyRole && (items || []).some((item) => !Number.isFinite(Number(item.quantite ?? 1)) || Number(item.quantite ?? 1) <= 0)) {

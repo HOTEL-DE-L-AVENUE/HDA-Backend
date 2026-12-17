@@ -584,7 +584,7 @@ async function createRestaurantIngredientHandler(req, res) {
     throw ApiError.badRequest('Le prix d’achat doit être un nombre positif ou nul');
   }
   
-  const locationId = Number(location_id) || 2;
+  const locationId = Number(location_id) || 7;
   
   const ingredient = await withTransaction(async (conn) => {
     const [existingRows] = await conn.query(
