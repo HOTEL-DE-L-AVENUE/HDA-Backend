@@ -141,6 +141,9 @@ async function applyBarOrderTablesSchema() {
   if (!existingItemColumns.has('source_product_id')) {
     await pool.query('ALTER TABLE bar_order_items ADD COLUMN source_product_id BIGINT UNSIGNED DEFAULT NULL AFTER source_module');
   }
+  if (!existingItemColumns.has('consommation')) {
+    await pool.query('ALTER TABLE bar_order_items ADD COLUMN consommation TEXT NULL AFTER source_product_id');
+  }
   if (!existingItemColumns.has('is_addition')) {
     await pool.query('ALTER TABLE bar_order_items ADD COLUMN is_addition TINYINT(1) NOT NULL DEFAULT 0 AFTER source_product_id');
   }
@@ -221,11 +224,13 @@ async function listBarOrders({ createdBy, user } = {}) {
   if (!orderIds.length) return [];
 
   const [items] = await pool.query(
-    `SELECT i.*, ru.nom AS ready_by_nom, ru.prenom AS ready_by_prenom,
+    `SELECT i.*, COALESCE(p.unite, bs.unite) AS unite_consommation,
+            ru.nom AS ready_by_nom, ru.prenom AS ready_by_prenom,
             vu.nom AS served_by_nom, vu.prenom AS served_by_prenom,
             GREATEST(COALESCE(i.requires_preparation, 0), COALESCE(p.envoyer_en_cuisine, 0)) AS kitchen_required
        FROM bar_order_items i
        LEFT JOIN products p ON p.id = i.source_product_id AND i.source_module = 'RESTAURANT'
+       LEFT JOIN bar_stock bs ON bs.product_id = i.source_product_id AND i.source_module = 'BAR'
        LEFT JOIN users ru ON ru.id_admin = i.ready_by
        LEFT JOIN users vu ON vu.id_admin = i.served_by
       WHERE i.order_id IN (?) ORDER BY i.id ASC`,
@@ -277,6 +282,8 @@ async function listBarOrders({ createdBy, user } = {}) {
         source_module: item.source_module || 'BAR',
         nom: item.nom,
         quantite: Number(item.quantite || 1),
+        consommation: item.consommation || null,
+        unite_consommation: item.unite_consommation || null,
         prix: Number(item.prix || 0),
         is_addition: Boolean(Number(item.is_addition)),
         requires_preparation: Boolean(Number(item.kitchen_required ?? item.requires_preparation)),
@@ -311,8 +318,10 @@ async function listBarHistory({ includeClosed = false } = {}) {
   const orderIds = orders.map((order) => order.id);
   if (!orderIds.length) return [];
   const [items] = await pool.query(
-    `SELECT i.* FROM bar_order_items i
+    `SELECT i.*, COALESCE(p.unite, bs.unite) AS unite_consommation FROM bar_order_items i
       JOIN bar_orders bo ON bo.id = i.order_id
+      LEFT JOIN products p ON p.id = i.source_product_id AND i.source_module = 'RESTAURANT'
+      LEFT JOIN bar_stock bs ON bs.product_id = i.source_product_id AND i.source_module = 'BAR'
      WHERE i.order_id IN (?)
      ORDER BY i.id ASC`,
     [orderIds]
@@ -345,6 +354,8 @@ async function listBarHistory({ includeClosed = false } = {}) {
       source_module: item.source_module || 'BAR',
       nom: item.nom,
       quantite: Number(item.quantite || 1),
+      consommation: item.consommation || null,
+      unite_consommation: item.unite_consommation || null,
       prix: Number(item.prix || 0),
     })),
   }));
@@ -533,8 +544,8 @@ async function createBarOrder({ clientName, tableId, nombrePersonnes = 1, moyenP
         }
       }
       await conn.query(
-        'INSERT INTO bar_order_items (order_id, nom, quantite, prix, source_module, source_product_id, requires_preparation, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, NOW())',
-        [orderId, item.nom || null, Number(item.quantite || 1), Number(item.prix || 0), isRestaurantItem(item) ? 'RESTAURANT' : 'BAR', Number(item.product_id ?? item.source_product_id ?? item.id) || null, requiresPreparation]
+        'INSERT INTO bar_order_items (order_id, nom, quantite, prix, source_module, source_product_id, consommation, requires_preparation, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, NOW())',
+        [orderId, item.nom || null, Number(item.quantite || 1), Number(item.prix || 0), isRestaurantItem(item) ? 'RESTAURANT' : 'BAR', Number(item.product_id ?? item.source_product_id ?? item.id) || null, item.consommation || null, requiresPreparation]
       );
     }
 
@@ -552,6 +563,7 @@ async function createBarOrder({ clientName, tableId, nombrePersonnes = 1, moyenP
         source_module: isRestaurantItem(item) ? 'RESTAURANT' : 'BAR',
         nom: item.nom,
         quantite: Number(item.quantite || 1),
+        consommation: item.consommation || null,
         prix: Number(item.prix || 0),
       })),
       transaction_ids: transactionResult.ids,
@@ -628,6 +640,7 @@ async function updateBarOrder(id, { clientName, tableId, nombrePersonnes = 1, mo
         nom: item.nom,
         quantite: Number(item.quantite || 1),
         prix: Number(item.prix_unitaire ?? item.prix ?? 0),
+        consommation: String(item.consommation || '').trim() || null,
       }))
       .filter((item) => item.nom && item.quantite > 0);
 
@@ -707,6 +720,16 @@ async function updateBarOrder(id, { clientName, tableId, nombrePersonnes = 1, mo
       })
       .filter(Boolean);
 
+    for (const item of normalizedItems) {
+      const existingRows = (existingOrderItems || []).filter((row) => (
+        String(row.source_module || 'BAR').toUpperCase() === item.source_module
+        && Number(row.source_product_id || 0) === item.product_id
+      ));
+      for (const row of existingRows) {
+        await conn.query('UPDATE bar_order_items SET consommation = ? WHERE id = ?', [item.consommation, row.id]);
+      }
+    }
+
     await validateRestaurantMenuItems(conn, additions);
 
     if (!additions.length) {
@@ -739,7 +762,7 @@ async function updateBarOrder(id, { clientName, tableId, nombrePersonnes = 1, mo
         statut: currentOrder.statut,
         total: Number(currentOrder.montant_total || 0),
         created_at: currentOrder.created_at,
-        items: normalizedItems.map((item) => ({ nom: item.nom, quantite: item.quantite, prix: item.prix })),
+        items: normalizedItems.map((item) => ({ nom: item.nom, quantite: item.quantite, prix: item.prix, consommation: item.consommation })),
       };
     }
 
@@ -797,8 +820,8 @@ async function updateBarOrder(id, { clientName, tableId, nombrePersonnes = 1, mo
         requiresPreparation = Number(product?.envoyer_en_cuisine) === 1 ? 1 : 0;
       }
       await conn.query(
-        'INSERT INTO bar_order_items (order_id, nom, quantite, prix, source_module, source_product_id, is_addition, requires_preparation, created_at) VALUES (?, ?, ?, ?, ?, ?, 1, ?, NOW())',
-        [id, item.nom || null, item.quantite, item.prix, item.source_module, item.product_id, requiresPreparation]
+        'INSERT INTO bar_order_items (order_id, nom, quantite, prix, source_module, source_product_id, consommation, is_addition, requires_preparation, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?, NOW())',
+        [id, item.nom || null, item.quantite, item.prix, item.source_module, item.product_id, item.consommation || null, requiresPreparation]
       );
     }
 

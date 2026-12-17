@@ -862,6 +862,7 @@ async function activeOrderByTableHandler(req, res) {
         items: (order.items || []).map((item) => ({
           product_nom: item.product_nom || item.product?.nom || `Article #${item.product_id}`,
           quantite: Number(item.quantite) || 0,
+          consommation: item.consommation || null,
           cuisson: item.cuisson || null,
           statut_cuisine: item.statut_cuisine || null,
         })),

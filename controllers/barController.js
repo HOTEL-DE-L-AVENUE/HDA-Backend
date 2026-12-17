@@ -467,6 +467,8 @@ async function activeOrderByTableHandler(req, res) {
         product_nom: item.nom || `Article #${item.product_id}`,
         quantite: Number(item.quantite) || 0,
         prix: Number(item.prix) || 0,
+        consommation: item.consommation || null,
+        unite_consommation: item.unite_consommation || null,
       })),
     } : detailsAvailable ? {
       created_at: order.created_at,
@@ -474,6 +476,8 @@ async function activeOrderByTableHandler(req, res) {
       items: (order.items || []).map((item) => ({
         product_nom: item.nom || `Article #${item.product_id}`,
         quantite: Number(item.quantite) || 0,
+        consommation: item.consommation || null,
+        unite_consommation: item.unite_consommation || null,
       })),
     } : {}),
   });
