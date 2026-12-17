@@ -6,7 +6,7 @@ const { requireAuth, requireRole } = require('../middlewares/auth');
 
 const router = express.Router();
 router.use(requireAuth);
-const managementRoles = requireRole('admin', 'manager', 'stock_manager');
+const managementRoles = requireRole('admin', 'super_admin', 'superadmin', 'super admin', 'manager', 'stock_manager');
 
 router.delete('/stocks/:id', managementRoles, ctrl.stocksCrud.remove);  // DELETE /api/stock/stocks/:id
 router.use('/categories', managementRoles, createCrudRouter(ctrl.categoriesCrud));
@@ -32,9 +32,9 @@ router.delete('/central-depots/items/:itemType/:itemId', managementRoles, ctrl.d
 router.post('/central-depots/receipts', managementRoles, ctrl.receiveCentralStockHandler);
 router.get('/transfers', ctrl.listStockTransferRequestsHandler);
 router.post('/transfers', ctrl.createStockTransferHandler);
-router.put('/transfers/:id', requireRole('admin'), ctrl.updateStockTransferRequestHandler);
+router.put('/transfers/:id', requireRole('admin', 'super_admin', 'superadmin', 'super admin'), ctrl.updateStockTransferRequestHandler);
 router.put('/transfers/:id/review', managementRoles, ctrl.reviewStockTransferRequestHandler);
-router.delete('/transfers/:id', requireRole('admin'), ctrl.deleteStockTransferRequestHandler);
+router.delete('/transfers/:id', requireRole('admin', 'super_admin', 'superadmin', 'super admin'), ctrl.deleteStockTransferRequestHandler);
 router.get('/history', managementRoles, ctrl.listHistoryHandler);                // GET /api/stock/history
 router.get('/alerts/low-stock', ctrl.lowStockHandler);           // GET /api/stock/alerts/low-stock?threshold=
 router.get('/products/:id/stock', ctrl.stockByProductHandler);    // GET /api/stock/products/:id/stock
