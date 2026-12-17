@@ -17,6 +17,7 @@ router.use('/products', managementRoles, createCrudRouter(ctrl.productsCrud));
 router.use('/locations', createCrudRouter(ctrl.stockLocationsCrud)); // Read-only access to locations for all authenticated users
 
 router.get('/overview', managementRoles, ctrl.stockOverviewHandler);  // GET /api/stock/overview?month=AAAA-MM
+router.get('/fridge-inventory/daily', managementRoles, ctrl.dailyFridgeInventoryHandler);
 router.delete('/overview/department-stocks', managementRoles, ctrl.clearDepartmentStocksHandler);
 router.post('/overview/articles', managementRoles, ctrl.createArticleHandler);   // nouvel article
 router.get('/overview/:cle', managementRoles, ctrl.stockItemDetailsHandler);     // détail + historique

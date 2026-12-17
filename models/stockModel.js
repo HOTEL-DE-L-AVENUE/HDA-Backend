@@ -1560,6 +1560,59 @@ async function createInventory(cle, payload = {}, userId = null) {
   });
 }
 
+async function getDailyFridgeInventory(date) {
+  const [rows] = await pool.query(
+    `SELECT CONCAT('STK-', s.id) AS cle, s.product_id, s.location_id,
+            p.nom, p.unite, s.quantite AS stock_actuel,
+            COALESCE(SUM(CASE
+              WHEN DATE(COALESCE(m.date_operation, m.created_at)) >= ? THEN
+                CASE WHEN m.type_mouvement = 'ENTREE' THEN m.quantite
+                     WHEN m.type_mouvement = 'SORTIE' THEN -m.quantite
+                     WHEN m.type_mouvement = 'AJUSTEMENT' THEN m.quantite
+                     ELSE 0 END
+              ELSE 0
+            END), 0) AS mouvements_depuis_debut,
+            COALESCE(SUM(CASE
+              WHEN DATE(COALESCE(m.date_operation, m.created_at)) = ? THEN
+                CASE WHEN m.type_mouvement = 'ENTREE' THEN m.quantite
+                     WHEN m.type_mouvement = 'SORTIE' THEN -m.quantite
+                     WHEN m.type_mouvement = 'AJUSTEMENT' THEN m.quantite
+                     ELSE 0 END
+              ELSE 0
+            END), 0) AS mouvements_jour,
+            COALESCE(SUM(CASE
+              WHEN m.source_module = 'VENTE_BAR_FRIGO'
+                AND DATE(COALESCE(m.date_operation, m.created_at)) = ?
+                AND m.type_mouvement = 'SORTIE' THEN m.quantite
+              ELSE 0
+            END), 0) AS ventes_jour
+       FROM stocks s
+       JOIN products p ON p.id = s.product_id
+       LEFT JOIN stock_movements m
+         ON m.product_id = s.product_id
+        AND m.location_id = s.location_id
+      WHERE s.location_id IN (10, 11) AND p.actif = 1
+      GROUP BY s.id, s.product_id, s.location_id, p.nom, p.unite, s.quantite
+      ORDER BY s.location_id, p.nom`,
+    [date, date, date]
+  );
+  return rows.map((row) => {
+    const current = Number(row.stock_actuel || 0);
+    const sales = Number(row.ventes_jour || 0);
+    const opening = current - Number(row.mouvements_depuis_debut || 0);
+    return {
+      cle: row.cle,
+      product_id: Number(row.product_id),
+      location_id: Number(row.location_id),
+      nom: row.nom,
+      unite: row.unite,
+      stock_theorique: opening,
+      ventes_jour: sales,
+      reste_prevu: opening + Number(row.mouvements_jour || 0),
+    };
+  });
+}
+
 async function listInventories({ month = null, cle = null, limit = 100, offset = 0 } = {}) {
   const { start, endExclusive } = monthBounds(month);
   const params = [start, endExclusive];
@@ -2430,6 +2483,6 @@ module.exports = {
   updateCentralDepotItem, deleteCentralDepotItem,
   appendBarSaleMovements, removeBarSaleMovements, resolveBarFridgeSales, consumeBarFridgeSales, restoreBarFridgeSales,
   ensureBarStockMovementsSchema, ensureStockMovementsSchema,
-  createInventory, listInventories, createArticle, listStockHistory,
+  createInventory, getDailyFridgeInventory, listInventories, createArticle, listStockHistory,
   listStockTransfers, createStockTransfer,
 };

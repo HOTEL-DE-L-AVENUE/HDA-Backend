@@ -322,6 +322,14 @@ async function createInventoryHandler(req, res) {
   return created(res, await stock.createInventory(req.params.cle, req.body || {}, userId));
 }
 
+async function dailyFridgeInventoryHandler(req, res) {
+  const date = String(req.query.date || '');
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) {
+    throw ApiError.badRequest('La date de l’inventaire est invalide');
+  }
+  return ok(res, await stock.getDailyFridgeInventory(date));
+}
+
 async function listInventoriesHandler(req, res) {
   const rows = await stock.listInventories({
     month: req.query.month || null,
@@ -686,6 +694,7 @@ module.exports = {
   clearDepartmentStocksHandler,
   createItemMovementHandler,
   createInventoryHandler,
+  dailyFridgeInventoryHandler,
   listInventoriesHandler,
   listStockTransfersHandler,
   createStockTransferHandler,
