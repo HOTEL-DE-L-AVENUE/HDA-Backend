@@ -32,11 +32,30 @@ async function getBarProductsWithStock() {
   // been applied yet. The archive filter is only available after that column
   // exists; without this check the whole list request fails with SQL error 1054.
   const [archiveColumn] = await pool.query("SHOW COLUMNS FROM bar_products LIKE 'archived_at'");
-  const archiveFilter = archiveColumn.length ? 'WHERE bp.archived_at IS NULL' : '';
+  const filters = [
+    // The Bar sees products only after stock has actually been transferred
+    // to the Bar counter or one of its fridges. Central depot quantities are
+    // kept out of this module.
+    '(COALESCE(bs.quantite, 0) > 0 OR COALESCE(fridge.fridge_quantite, 0) > 0)',
+  ];
+  if (archiveColumn.length) filters.unshift('bp.archived_at IS NULL');
+  const archiveFilter = `WHERE ${filters.join(' AND ')}`;
   const [rows] = await pool.query(`
-    SELECT bp.*, bs.product_id, bs.quantite, bs.seuil_minimum, bs.unite
+    SELECT bp.*, bp.id AS product_id,
+           GREATEST(COALESCE(bs.quantite, 0), COALESCE(fridge.fridge_quantite, 0)) AS quantite,
+           bs.quantite AS stock_bar_quantite, COALESCE(fridge.fridge_quantite, 0) AS stock_frigo_quantite,
+           bs.seuil_minimum, bs.unite
     FROM bar_products bp
     LEFT JOIN bar_stock bs ON bs.product_id = bp.id
+    LEFT JOIN (
+      SELECT bp2.id AS bar_product_id, MAX(s.quantite) AS fridge_quantite
+        FROM bar_products bp2
+        LEFT JOIN bar_stock bs2 ON bs2.product_id = bp2.id
+        JOIN products p ON LOWER(TRIM(p.nom)) = LOWER(TRIM(bp2.nom))
+          AND COALESCE(p.unite, '') = COALESCE(bs2.unite, 'unités') AND p.actif = 1
+        JOIN stocks s ON s.product_id = p.id AND s.location_id IN (10, 11)
+       GROUP BY bp2.id
+    ) fridge ON fridge.bar_product_id = bp.id
     ${archiveFilter}
     ORDER BY bp.id DESC
   `);

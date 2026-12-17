@@ -1363,7 +1363,16 @@ async function menuHandler(req, res) {
     `SELECT p.*, c.nom AS category_nom
        FROM products p
        LEFT JOIN categories c ON c.id = p.category_id
-      WHERE p.source_module = 'RESTAURANT' AND p.type_produit = 'PRODUIT_FINI' AND p.actif = 1
+      WHERE p.source_module = 'RESTAURANT'
+        AND p.type_produit = 'PRODUIT_FINI'
+        AND p.actif = 1
+        AND EXISTS (
+          SELECT 1
+            FROM stocks s
+           WHERE s.product_id = p.id
+             AND s.location_id IN (2, 11)
+             AND s.quantite > 0
+        )
       ORDER BY c.nom, p.nom`
   );
   return ok(res, rows);

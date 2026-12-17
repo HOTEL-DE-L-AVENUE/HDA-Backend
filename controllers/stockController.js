@@ -307,6 +307,11 @@ async function deleteStockItemHandler(req, res) {
   return ok(res, await stock.deleteStockItem(req.params.cle, userId));
 }
 
+async function clearDepartmentStocksHandler(req, res) {
+  const userId = req.user?.id_admin || req.user?.id || null;
+  return ok(res, await stock.clearDepartmentStocks(userId));
+}
+
 async function createItemMovementHandler(req, res) {
   const userId = req.user?.id_admin || req.user?.id || null;
   return created(res, await stock.recordItemMovement(req.params.cle, req.body || {}, userId));
@@ -678,6 +683,7 @@ module.exports = {
   stockItemDetailsHandler,
   updateStockItemHandler,
   deleteStockItemHandler,
+  clearDepartmentStocksHandler,
   createItemMovementHandler,
   createInventoryHandler,
   listInventoriesHandler,

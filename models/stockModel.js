@@ -463,9 +463,10 @@ async function stockOverview(month = null) {
             COALESCE(s.quantite, 0) AS quantite, COALESCE(s.seuil_minimum, 0) AS seuil_minimum,
             s.seuil_maximum, s.stock_initial, COALESCE(s.unite, 'unités') AS unite, s.updated_at, p.prix AS prix_vente, p.description
        FROM bar_products p
-       LEFT JOIN bar_stock s ON s.product_id = p.id
+       JOIN bar_stock s ON s.product_id = p.id
+      WHERE p.archived_at IS NULL
      UNION ALL
-     SELECT CONCAT('STK-', s.id), CASE WHEN s.location_id = 6 THEN 'STOCK' WHEN s.location_id = 7 THEN 'RESTAURANT' ELSE UPPER(COALESCE(p.source_module, sl.nom)) END, sl.nom,
+     SELECT CONCAT('STK-', s.id), CASE WHEN s.location_id = 6 THEN 'STOCK' WHEN s.location_id = 7 THEN 'RESTAURANT' WHEN s.location_id = 10 THEN 'BAR' WHEN s.location_id = 11 THEN 'FRIGO_ROOFTOP' ELSE UPPER(COALESCE(p.source_module, sl.nom)) END, sl.nom,
             p.id, NULL, 'PRODUCT', s.location_id, p.nom, p.code, c.nom, p.prix_achat,
             s.quantite, s.seuil_minimum, s.seuil_maximum, s.stock_initial, p.unite, NULL, p.prix_vente, p.description
        FROM stocks s
@@ -487,6 +488,116 @@ async function stockOverview(month = null) {
   );
   const maps = await monthlyMaps(month);
   return applyMonthly(rows, maps);
+}
+
+// Supprime les lignes de stock des services après mise en place des transferts.
+// Les catalogues (y compris les plats), recettes, dépôts centraux et historiques restent.
+async function clearDepartmentStocks(userId = null) {
+  return withTransaction(async (conn) => {
+    const [[pending]] = await conn.query(
+      `SELECT COUNT(*) AS total FROM stock_transfer_requests
+        WHERE statut = 'EN_ATTENTE' AND source_location_id NOT IN (6, 7)`
+    );
+    if (Number(pending.total) > 0) {
+      throw ApiError.conflict('Traitez d’abord les demandes de transfert en attente depuis les services, puis relancez le nettoyage.');
+    }
+
+    const [barRows] = await conn.query(
+      'SELECT product_id, quantite FROM bar_stock FOR UPDATE'
+    );
+    for (const row of barRows) {
+      const quantity = Number(row.quantite) || 0;
+      await conn.query('INSERT IGNORE INTO bar_central_stock (product_id, quantite) VALUES (?, 0)', [row.product_id]);
+      if (quantity <= 0) continue;
+      await recordBarMovement({
+        productId: row.product_id, locationId: 3, type: 'SORTIE', quantite: quantity,
+        sourceModule: 'RETOUR_DEPOT_CENTRAL', motif: 'Retour au dépôt central avant redistribution',
+        userId, allowNegative: false, conn,
+      });
+      await conn.query('UPDATE bar_central_stock SET quantite = quantite + ? WHERE product_id = ?', [quantity, row.product_id]);
+      const [[central]] = await conn.query('SELECT quantite FROM bar_central_stock WHERE product_id = ? FOR UPDATE', [row.product_id]);
+      await conn.query(
+        `INSERT INTO bar_stock_movements
+           (product_id, location_id, type_mouvement, quantite, source_module, created_at, date_operation, stock_after, motif, user_id)
+         VALUES (?, 6, 'ENTREE', ?, 'RETOUR_DEPOT_CENTRAL', NOW(), CURDATE(), ?, 'Retour au dépôt central avant redistribution', ?)`,
+        [row.product_id, quantity, Number(central.quantite), userId]
+      );
+    }
+    await conn.query('DELETE FROM bar_stock');
+    const [stockRows] = await conn.query(
+      `SELECT s.id, s.product_id, s.location_id, s.quantite, p.type_produit, p.source_module
+         FROM stocks s JOIN products p ON p.id = s.product_id
+        WHERE s.location_id NOT IN (6, 7) FOR UPDATE`
+    );
+    let stocksProduitsSupprimes = 0;
+    let stocksProduitsMenusConserves = 0;
+    let stocksSansDepotPrincipal = 0;
+    for (const row of stockRows) {
+      const locationId = Number(row.location_id);
+      const sourceModule = String(row.source_module || '').toUpperCase();
+      const centralLocationId = [3, 10].includes(locationId) || sourceModule === 'BAR'
+        ? 6
+        : [2, 8, 9].includes(locationId) || sourceModule === 'RESTAURANT'
+          ? 7
+          : locationId === 11 && sourceModule === 'BAR' ? 6
+            : locationId === 11 && sourceModule === 'RESTAURANT' ? 7
+              : null;
+      if (!centralLocationId) {
+        stocksSansDepotPrincipal += 1;
+        continue;
+      }
+      await conn.query(
+        'INSERT IGNORE INTO stocks (product_id, location_id, quantite, seuil_minimum) VALUES (?, ?, 0, 0)',
+        [row.product_id, centralLocationId]
+      );
+      if (Number(row.quantite) > 0) {
+        await recordMovement({
+          productId: row.product_id, locationId: row.location_id, type: 'SORTIE', quantite: Number(row.quantite),
+          sourceModule: 'RETOUR_DEPOT_CENTRAL', motif: 'Retour au dépôt principal avant redistribution',
+          userId, allowNegative: false, conn,
+        });
+        await recordMovement({
+          productId: row.product_id, locationId: centralLocationId, type: 'ENTREE', quantite: Number(row.quantite),
+          sourceModule: 'RETOUR_DEPOT_CENTRAL', motif: 'Retour du service avant redistribution',
+          userId, allowNegative: false, conn,
+        });
+      }
+      if (row.type_produit === 'PRODUIT_FINI') stocksProduitsMenusConserves += 1;
+      await conn.query('DELETE FROM stocks WHERE id = ?', [row.id]);
+      stocksProduitsSupprimes += 1;
+    }
+
+    const [ingredientRows] = await conn.query(
+      'SELECT ingredient_id, location_id, quantite FROM restaurant_ingredient_stocks WHERE location_id IN (2, 8, 9, 11) FOR UPDATE'
+    );
+    for (const row of ingredientRows) {
+      if (Number(row.quantite) > 0) {
+        await recordIngredientMovement({
+          ingredientId: row.ingredient_id, locationId: row.location_id, type: 'SORTIE', quantite: Number(row.quantite),
+          sourceModule: 'RETOUR_DEPOT_CENTRAL', motif: 'Retour au dépôt principal avant redistribution',
+          userId, allowNegative: false, conn,
+        });
+        await recordIngredientMovement({
+          ingredientId: row.ingredient_id, locationId: 7, type: 'ENTREE', quantite: Number(row.quantite),
+          sourceModule: 'RETOUR_DEPOT_CENTRAL', motif: 'Retour du service avant redistribution',
+          userId, allowNegative: false, conn,
+        });
+      } else {
+        await conn.query(
+          'INSERT IGNORE INTO restaurant_ingredient_stocks (ingredient_id, location_id, quantite, seuil_minimum, stock_initial, stock_initial_date) VALUES (?, 7, 0, 0, 0, CURDATE())',
+          [row.ingredient_id]
+        );
+      }
+    }
+    await conn.query('DELETE FROM restaurant_ingredient_stocks WHERE location_id IN (2, 8, 9, 11)');
+    return {
+      stocksBarSupprimes: barRows.length,
+      stocksProduitsSupprimes,
+      stocksProduitsMenusConserves,
+      stocksIngredientsSupprimes: ingredientRows.length,
+      stocksSansDepotPrincipal,
+    };
+  });
 }
 
 // Clés : 'BAR-<id>', 'STK-<id>' ou 'ING-<ingredient_id>-<location_id>'.
@@ -601,7 +712,9 @@ async function stockItemDetails(cle, month = null) {
   }
 
   const [[item]] = await pool.query(
-    `SELECT CONCAT('STK-', s.id) AS cle, UPPER(COALESCE(p.source_module, sl.nom)) AS module, sl.nom AS emplacement,
+    `SELECT CONCAT('STK-', s.id) AS cle,
+            CASE WHEN s.location_id = 6 THEN 'STOCK' WHEN s.location_id = 7 THEN 'RESTAURANT' WHEN s.location_id = 10 THEN 'BAR' WHEN s.location_id = 11 THEN 'FRIGO_ROOFTOP' ELSE UPPER(COALESCE(p.source_module, sl.nom)) END AS module,
+            sl.nom AS emplacement,
             p.id AS product_id, NULL AS ingredient_id, 'PRODUCT' AS item_type,
             p.nom, p.code, c.nom AS categorie, p.prix_vente, p.prix_achat, p.type_produit,
             s.quantite, s.seuil_minimum, s.seuil_maximum, s.stock_initial, p.unite, s.location_id,
@@ -1184,6 +1297,78 @@ async function appendBarSaleMovements(conn, orderId, items) {
   }
 }
 
+// Resolve a sold Bar product to a matching product row stored in a fridge.
+// Use Frigo Bar first, then Rooftop and Quintana. A single sale is deducted
+// from one location only; if no fridge can cover it, validate normal Bar stock.
+async function resolveBarFridgeSales(conn, items) {
+  const totals = new Map();
+  for (const item of items || []) {
+    if (String(item.source_module || 'BAR').toUpperCase() !== 'BAR') continue;
+    const barProductId = Number(item.product_id ?? item.id);
+    const quantity = Number(item.quantite || 0);
+    if (!Number.isInteger(barProductId) || barProductId <= 0 || !Number.isInteger(quantity) || quantity <= 0) {
+      throw ApiError.badRequest('Article ou quantité invalide pour la vente.');
+    }
+    totals.set(barProductId, (totals.get(barProductId) || 0) + quantity);
+  }
+
+  const assignments = new Map();
+  for (const [barProductId, quantity] of totals) {
+    const [products] = await conn.query(
+      `SELECT p.id AS stock_product_id, p.nom, s.location_id, s.quantite
+         FROM bar_products bp
+         LEFT JOIN bar_stock bs ON bs.product_id = bp.id
+         JOIN products p ON LOWER(TRIM(p.nom)) = LOWER(TRIM(bp.nom))
+           AND COALESCE(p.unite, '') = COALESCE(bs.unite, 'unités') AND p.actif = 1
+         JOIN stocks s ON s.product_id = p.id AND s.location_id IN (10, 11)
+        WHERE bp.id = ? ORDER BY s.location_id, p.id FOR UPDATE`,
+      [barProductId]
+    );
+    if (!products.length) continue;
+    const candidate = products.find((product) => Number(product.quantite) >= quantity);
+    if (!candidate) continue;
+    assignments.set(barProductId, {
+      locationId: Number(candidate.location_id),
+      stockProductId: Number(candidate.stock_product_id),
+      quantity,
+      available: Number(candidate.quantite),
+      name: candidate.nom,
+    });
+  }
+  return assignments;
+}
+
+async function consumeBarFridgeSales(conn, orderId, assignments) {
+  for (const assignment of assignments?.values?.() || []) {
+    await recordMovement({
+      productId: assignment.stockProductId,
+      locationId: assignment.locationId,
+      type: 'SORTIE', quantite: assignment.quantity,
+      sourceModule: 'VENTE_BAR_FRIGO', referenceId: orderId,
+      motif: `Vente Bar — commande #${orderId}`, conn, allowNegative: false,
+    });
+  }
+  return assignments;
+}
+
+async function restoreBarFridgeSales(conn, orderId) {
+  const [items] = await conn.query(
+    `SELECT fridge_stock_product_id AS product_id, fridge_stock_location_id AS location_id,
+            SUM(quantite) AS quantite
+       FROM bar_order_items
+      WHERE order_id = ? AND fridge_stock_product_id IS NOT NULL
+      GROUP BY fridge_stock_product_id, fridge_stock_location_id`,
+    [orderId]
+  );
+  for (const item of items) {
+    await recordMovement({
+      productId: Number(item.product_id), locationId: Number(item.location_id),
+      type: 'ENTREE', quantite: Number(item.quantite), sourceModule: 'ANNULATION_VENTE_BAR_FRIGO',
+      referenceId: orderId, motif: `Retour au frigo — commande Bar #${orderId}`, conn,
+    });
+  }
+}
+
 async function removeBarSaleMovements(conn, orderId) {
   await conn.query(
     "DELETE FROM bar_stock_movements WHERE source_module = 'VENTE_BAR' AND reference_id = ?",
@@ -1261,7 +1446,7 @@ async function createInventory(cle, payload = {}, userId = null) {
   if (!Number.isFinite(stockReel) || stockReel < 0) {
     throw ApiError.badRequest('Le stock réel doit être un nombre positif ou nul');
   }
-  if ((kind === 'BAR' || (kind === 'STK' && locationId === HOTEL_LOCATION_ID))
+  if ((kind === 'BAR' || (kind === 'STK' && [HOTEL_LOCATION_ID, 10, 11].includes(locationId)))
     && !Number.isInteger(stockReel)) {
     throw ApiError.badRequest('Le stock réel doit être un nombre entier pour cet emplacement');
   }
@@ -1639,7 +1824,7 @@ async function listCentralDepotItems() {
             s.location_id AS depot_location_id, sl.nom AS depot_nom, s.quantite
        FROM stocks s JOIN products p ON p.id = s.product_id
        JOIN stock_locations sl ON sl.id = s.location_id
-      WHERE s.location_id IN (1, 2, 3, 4, 5, 6, 7, 8, 9) AND p.actif = 1
+      WHERE s.location_id IN (1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11) AND p.actif = 1
         AND NOT EXISTS (SELECT 1 FROM stock_central_item_exclusions x WHERE x.item_type = 'PRODUCT' AND x.item_id = p.id AND x.depot_location_id = s.location_id)
       UNION ALL
      SELECT 'BAR_PRODUCT', p.id, p.nom, COALESCE(s.unite, 'unités'), 6, 'Dépôt central Bar',
@@ -1659,7 +1844,7 @@ async function listCentralDepotItems() {
       UNION ALL
      SELECT 'INGREDIENT', i.id, i.nom, i.unite, s.location_id, sl.nom, COALESCE(s.quantite, 0)
        FROM restaurant_ingredients i
-       JOIN restaurant_ingredient_stocks s ON s.ingredient_id = i.id AND s.location_id IN (2, 8, 9)
+       JOIN restaurant_ingredient_stocks s ON s.ingredient_id = i.id AND s.location_id IN (2, 8, 9, 11)
        JOIN stock_locations sl ON sl.id = s.location_id
       WHERE i.actif = 1
       ORDER BY depot_location_id, nom`
@@ -1882,15 +2067,15 @@ async function createStockTransferRequest(payload = {}, userId = null) {
   if (!['PRODUCT', 'BAR_PRODUCT', 'INGREDIENT'].includes(itemType) || !Number.isInteger(itemId) || itemId <= 0) throw ApiError.badRequest('Article invalide');
   if (!Number.isFinite(quantity) || quantity <= 0) throw ApiError.badRequest('La quantité doit être strictement positive');
   const requestedSource = Number(payload.depot_location_id);
-  const validSources = itemType === 'BAR_PRODUCT' ? [3, 6] : itemType === 'INGREDIENT' ? [2, 7, 8, 9] : [1, 2, 3, 4, 5, 6, 7, 8, 9];
+  const validSources = itemType === 'BAR_PRODUCT' ? [3, 6] : itemType === 'INGREDIENT' ? [2, 7, 8, 9, 11] : [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11];
   if (!validSources.includes(requestedSource)) throw ApiError.badRequest('Cet article ne peut pas être transféré depuis ce dépôt');
   const sourceId = requestedSource;
-  const defaultDestination = ({ 2: 7, 3: 6, 6: 3, 7: 2, 8: 7, 9: 7 })[sourceId];
+  const defaultDestination = ({ 2: 7, 3: 6, 6: 3, 7: 2, 8: 7, 9: 7, 10: 6, 11: 3 })[sourceId];
   const destinationId = Number(payload.destination_location_id || defaultDestination);
   if (!STOCK_TRANSFER_LOCATION_IDS.has(sourceId) || !STOCK_TRANSFER_LOCATION_IDS.has(destinationId) || sourceId === destinationId) {
     throw ApiError.badRequest('Choisissez deux emplacements différents parmi les services et dépôts disponibles');
   }
-  const usesBarUnits = itemType === 'BAR_PRODUCT' || [3, 6].includes(sourceId) || [3, 6].includes(destinationId);
+  const usesBarUnits = itemType === 'BAR_PRODUCT' || [3, 6, 10, 11].includes(sourceId) || [3, 6, 10, 11].includes(destinationId);
   if ((usesBarUnits || sourceId === HOTEL_LOCATION_ID || destinationId === HOTEL_LOCATION_ID) && !Number.isInteger(quantity)) {
     throw ApiError.badRequest('Les quantités du dépôt central Bar doivent être des nombres entiers');
   }
@@ -1941,7 +2126,10 @@ async function findOrCreateTransferBarProduct(conn, item) {
       WHERE LOWER(TRIM(bp.nom)) = LOWER(TRIM(?)) AND COALESCE(bs.unite, 'unités') = ? ORDER BY bp.id LIMIT 1 FOR UPDATE`,
     [item.nom, item.unite || 'unités']
   );
-  if (row) return Number(row.id);
+  if (row) {
+    await conn.query('UPDATE bar_products SET archived_at = NULL WHERE id = ?', [row.id]);
+    return Number(row.id);
+  }
   const [created] = await conn.query(
     `INSERT INTO bar_products (nom, ingredients, prix, prix_achat, categorie, alcool, type_produit, source_module, description)
      VALUES (?, '', ?, ?, ?, 0, 'PRODUIT_FINI', 'BAR', ?)`,
@@ -1983,11 +2171,11 @@ async function updateStockTransferRequest(requestId, payload = {}) {
       throw ApiError.badRequest('Article de transfert invalide');
     }
     const validSource = itemType === 'BAR_PRODUCT' ? [3, 6].includes(sourceId)
-      : itemType === 'INGREDIENT' ? [2, 7, 8, 9].includes(sourceId) : STOCK_TRANSFER_LOCATION_IDS.has(sourceId);
+      : itemType === 'INGREDIENT' ? [2, 7, 8, 9, 11].includes(sourceId) : STOCK_TRANSFER_LOCATION_IDS.has(sourceId);
     if (!validSource) throw ApiError.badRequest('Cet article ne peut pas être transféré depuis ce dépôt');
     if (!STOCK_TRANSFER_LOCATION_IDS.has(sourceId)) throw ApiError.badRequest('Dépôt de départ invalide');
     if (destinationId === sourceId) throw ApiError.badRequest('La destination doit être différente du dépôt de départ');
-    if ((itemType === 'BAR_PRODUCT' || [3, 5, 6].includes(sourceId) || [3, 5, 6].includes(destinationId)) && !Number.isInteger(quantity)) {
+    if ((itemType === 'BAR_PRODUCT' || [3, 5, 6, 10, 11].includes(sourceId) || [3, 5, 6, 10, 11].includes(destinationId)) && !Number.isInteger(quantity)) {
       throw ApiError.badRequest('La quantité doit être un nombre entier pour le Bar et l’Hôtel');
     }
     let available = 0;
@@ -2022,7 +2210,7 @@ async function reviewStockTransferRequest(requestId, approve, reviewerId, commen
       const destinationOpts = { ...opts, type: 'ENTREE', sourceModule: 'TRANSFERT_APPROUVE', motif: 'Réception au dépôt de service' };
       const sourceId = Number(request.source_location_id);
       const destinationId = Number(request.destination_location_id);
-      const kitchenLocations = [2, 7, 8, 9];
+      const kitchenLocations = [2, 7, 8, 9, 11];
       const destinationIsKitchen = kitchenLocations.includes(destinationId);
       const destinationIsBar = [3, 6].includes(destinationId);
       let sourceItem;
@@ -2043,16 +2231,18 @@ async function reviewStockTransferRequest(requestId, approve, reviewerId, commen
         sourceItem = row;
         await recordIngredientMovement({ ingredientId: request.item_id, locationId: sourceId, ...opts });
       } else {
-        const [[row]] = await conn.query(`SELECT p.id, p.nom, p.unite, p.prix_achat, p.prix_vente, p.description, c.nom AS categorie FROM products p LEFT JOIN categories c ON c.id = p.category_id WHERE p.id = ? FOR UPDATE`, [request.item_id]);
+        const [[row]] = await conn.query(`SELECT p.id, p.nom, p.unite, p.prix_achat, p.prix_vente, p.type_produit, p.description, c.nom AS categorie FROM products p LEFT JOIN categories c ON c.id = p.category_id WHERE p.id = ? FOR UPDATE`, [request.item_id]);
         if (!row) throw ApiError.notFound('Article introuvable');
         sourceItem = row;
         await recordMovement({ productId: request.item_id, locationId: sourceId, ...opts });
       }
-      if (request.item_type === 'PRODUCT' && !destinationIsBar && !destinationIsKitchen) {
+      if (request.item_type === 'PRODUCT' && !destinationIsBar
+        && (!destinationIsKitchen || sourceItem.type_produit === 'PRODUIT_FINI')) {
         await conn.query('INSERT IGNORE INTO stocks (product_id, location_id, quantite, seuil_minimum) VALUES (?, ?, 0, 0)', [request.item_id, destinationId]);
         await recordMovement({ productId: request.item_id, locationId: destinationId, ...destinationOpts });
       } else if (destinationIsBar) {
         const barProductId = request.item_type === 'BAR_PRODUCT' ? Number(request.item_id) : await findOrCreateTransferBarProduct(conn, sourceItem);
+        await conn.query('UPDATE bar_products SET archived_at = NULL WHERE id = ?', [barProductId]);
         await conn.query('INSERT IGNORE INTO bar_stock (product_id, quantite, seuil_minimum, stock_initial, stock_initial_date, unite) VALUES (?, 0, 5, 0, CURDATE(), ?)', [barProductId, sourceItem.unite || 'unités']);
         if (destinationId === 3) await recordBarMovement({ productId: barProductId, locationId: 3, ...destinationOpts });
         else {
@@ -2095,7 +2285,7 @@ async function deleteStockTransferRequest(requestId) {
   });
 }
 
-const STOCK_TRANSFER_LOCATION_IDS = new Set([1, 2, 3, 4, 5, 6, 7, 8, 9]);
+const STOCK_TRANSFER_LOCATION_IDS = new Set([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]);
 
 async function listStockTransfers({ limit = 100, offset = 0 } = {}) {
   const safeLimit = Math.min(500, Math.max(1, Number.parseInt(limit, 10) || 100));
@@ -2234,11 +2424,12 @@ module.exports = {
   Categories, Subcategories, ProductTypes, Units, Products, StockLocations, Stocks, StockMovements,
   Suppliers, Purchases, PurchaseItems,
   recordMovement, createPurchaseWithItems, lowStock, stockByProduct, stockOverview, stockItemDetails,
-  updateStockItem, deleteStockItem, getProductsWithStock, consumePortion, getStockQuantity,
+  updateStockItem, deleteStockItem, clearDepartmentStocks, getProductsWithStock, consumePortion, getStockQuantity,
   recordBarMovement, recordIngredientMovement, recordItemMovement,
   listCentralDepotItems, receiveCentralStock, listStockTransferRequests, createStockTransferRequest, updateStockTransferRequest, reviewStockTransferRequest, deleteStockTransferRequest,
   updateCentralDepotItem, deleteCentralDepotItem,
-  appendBarSaleMovements, removeBarSaleMovements, ensureBarStockMovementsSchema, ensureStockMovementsSchema,
+  appendBarSaleMovements, removeBarSaleMovements, resolveBarFridgeSales, consumeBarFridgeSales, restoreBarFridgeSales,
+  ensureBarStockMovementsSchema, ensureStockMovementsSchema,
   createInventory, listInventories, createArticle, listStockHistory,
   listStockTransfers, createStockTransfer,
 };

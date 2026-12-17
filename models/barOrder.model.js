@@ -146,6 +146,12 @@ async function applyBarOrderTablesSchema() {
   if (!existingItemColumns.has('source_product_id')) {
     await pool.query('ALTER TABLE bar_order_items ADD COLUMN source_product_id BIGINT UNSIGNED DEFAULT NULL AFTER source_module');
   }
+  if (!existingItemColumns.has('fridge_stock_location_id')) {
+    await pool.query('ALTER TABLE bar_order_items ADD COLUMN fridge_stock_location_id BIGINT UNSIGNED DEFAULT NULL AFTER source_product_id');
+  }
+  if (!existingItemColumns.has('fridge_stock_product_id')) {
+    await pool.query('ALTER TABLE bar_order_items ADD COLUMN fridge_stock_product_id BIGINT UNSIGNED DEFAULT NULL AFTER fridge_stock_location_id');
+  }
   if (!existingItemColumns.has('consommation')) {
     await pool.query('ALTER TABLE bar_order_items ADD COLUMN consommation TEXT NULL AFTER source_product_id');
   }
@@ -438,6 +444,7 @@ async function createBarOrder({ clientName, tableId, nombrePersonnes = 1, moyenP
   await ensureBarOrderTables();
   await ensureBarTransactionsSchema();
   await stockModel.ensureBarStockMovementsSchema();
+  await stockModel.ensureStockMovementsSchema();
 
   return withTransaction(async (conn) => {
     if (tableId) {
@@ -470,6 +477,8 @@ async function createBarOrder({ clientName, tableId, nombrePersonnes = 1, moyenP
     }
 
     await validateRestaurantMenuItems(conn, items || []);
+    const fridgeAssignments = await stockModel.resolveBarFridgeSales(conn, items || []);
+    for (const [productId] of fridgeAssignments) requestedQuantities.delete(productId);
 
     for (const [productId, quantity] of requestedQuantities) {
       const [stocks] = await conn.query(
@@ -539,7 +548,11 @@ async function createBarOrder({ clientName, tableId, nombrePersonnes = 1, moyenP
 
     // Copie historisÃ©e de la vente dans le journal du stock Bar (le stock a
     // dÃ©jÃ  Ã©tÃ© dÃ©crÃ©mentÃ© ci-dessus : aucune double dÃ©crÃ©mentation).
-    await stockModel.appendBarSaleMovements(conn, orderId, transactionItems);
+    await stockModel.appendBarSaleMovements(conn, orderId, transactionItems.filter((transaction) => (
+      !fridgeAssignments.has(Number(transaction.product_id))
+    )));
+
+    await stockModel.consumeBarFridgeSales(conn, orderId, fridgeAssignments);
 
     for (const item of items || []) {
       let requiresPreparation = 0;
@@ -551,8 +564,8 @@ async function createBarOrder({ clientName, tableId, nombrePersonnes = 1, moyenP
         }
       }
       await conn.query(
-        'INSERT INTO bar_order_items (order_id, nom, quantite, prix, source_module, source_product_id, consommation, requires_preparation, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, NOW())',
-        [orderId, item.nom || null, Number(item.quantite || 1), Number(item.prix || 0), isRestaurantItem(item) ? 'RESTAURANT' : 'BAR', Number(item.product_id ?? item.source_product_id ?? item.id) || null, item.consommation || null, requiresPreparation]
+        'INSERT INTO bar_order_items (order_id, nom, quantite, prix, source_module, source_product_id, fridge_stock_location_id, fridge_stock_product_id, consommation, requires_preparation, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NOW())',
+        [orderId, item.nom || null, Number(item.quantite || 1), Number(item.prix || 0), isRestaurantItem(item) ? 'RESTAURANT' : 'BAR', Number(item.product_id ?? item.source_product_id ?? item.id) || null, fridgeAssignments.get(Number(item.product_id ?? item.source_product_id ?? item.id))?.locationId || null, fridgeAssignments.get(Number(item.product_id ?? item.source_product_id ?? item.id))?.stockProductId || null, item.consommation || null, requiresPreparation]
       );
     }
 
@@ -583,6 +596,7 @@ async function updateBarOrder(id, { clientName, tableId, nombrePersonnes = 1, mo
   await ensureBarOrderTables();
   await ensureBarTransactionsSchema();
   await stockModel.ensureBarStockMovementsSchema();
+  await stockModel.ensureStockMovementsSchema();
 
   return withTransaction(async (conn) => {
     const [orders] = await conn.query('SELECT * FROM bar_orders WHERE id = ? FOR UPDATE', [id]);
@@ -780,6 +794,9 @@ async function updateBarOrder(id, { clientName, tableId, nombrePersonnes = 1, mo
       }
     }
 
+    const fridgeAssignments = await stockModel.resolveBarFridgeSales(conn, additions);
+    for (const [productId] of fridgeAssignments) requestedQuantities.delete(productId);
+
     for (const [productId, quantity] of requestedQuantities) {
       const [stocks] = await conn.query(
         `SELECT bs.quantite, bp.nom
@@ -819,6 +836,7 @@ async function updateBarOrder(id, { clientName, tableId, nombrePersonnes = 1, mo
     if (nextTableId) await conn.query('UPDATE bar_tables SET statut = "OCCUPEE" WHERE id = ?', [nextTableId]);
 
     await syncRestaurantItems(conn, id, [], additions, `Vente restaurant via commande Bar #${id}`);
+    await stockModel.consumeBarFridgeSales(conn, id, fridgeAssignments);
 
     for (const item of additions) {
       let requiresPreparation = 0;
@@ -827,8 +845,8 @@ async function updateBarOrder(id, { clientName, tableId, nombrePersonnes = 1, mo
         requiresPreparation = Number(product?.envoyer_en_cuisine) === 1 ? 1 : 0;
       }
       await conn.query(
-        'INSERT INTO bar_order_items (order_id, nom, quantite, prix, source_module, source_product_id, consommation, is_addition, requires_preparation, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?, NOW())',
-        [id, item.nom || null, item.quantite, item.prix, item.source_module, item.product_id, item.consommation || null, requiresPreparation]
+        'INSERT INTO bar_order_items (order_id, nom, quantite, prix, source_module, source_product_id, fridge_stock_location_id, fridge_stock_product_id, consommation, is_addition, requires_preparation, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, NOW())',
+        [id, item.nom || null, item.quantite, item.prix, item.source_module, item.product_id, fridgeAssignments.get(item.product_id)?.locationId || null, fridgeAssignments.get(item.product_id)?.stockProductId || null, item.consommation || null, requiresPreparation]
       );
     }
 
@@ -881,7 +899,9 @@ async function updateBarOrder(id, { clientName, tableId, nombrePersonnes = 1, mo
       connection: conn,
     });
 
-    await stockModel.appendBarSaleMovements(conn, id, transactionItems);
+    await stockModel.appendBarSaleMovements(conn, id, transactionItems.filter((transaction) => (
+      !fridgeAssignments.has(Number(transaction.product_id))
+    )));
 
     return {
       id: Number(id),
@@ -908,6 +928,7 @@ async function deleteBarOrder(id) {
   await ensureBarOrderTables();
   await ensureBarTransactionsSchema();
   await ensureBarOrderPaymentSchema();
+  await stockModel.ensureStockMovementsSchema();
 
   return withTransaction(async (conn) => {
     const [orders] = await conn.query('SELECT id, table_id, statut FROM bar_orders WHERE id = ? FOR UPDATE', [id]);
@@ -929,9 +950,15 @@ async function deleteBarOrder(id) {
       [id]
     );
     await syncRestaurantItems(conn, id, restaurantItems, [], `Annulation commande Bar #${id}`);
+    await stockModel.restoreBarFridgeSales(conn, id);
 
     const [transactions] = await conn.query(
-      'SELECT product_id, quantite FROM bar_transactions WHERE order_id = ?',
+      `SELECT t.product_id, t.quantite FROM bar_transactions t
+        WHERE t.order_id = ? AND NOT EXISTS (
+          SELECT 1 FROM bar_order_items i WHERE i.order_id = t.order_id
+            AND i.source_module = 'BAR' AND i.source_product_id = t.product_id
+            AND i.fridge_stock_product_id IS NOT NULL
+        )`,
       [id]
     );
     for (const transaction of transactions) {
@@ -1106,6 +1133,7 @@ async function updateBarOrderStatus(id, statut, moyenPaiement, actor = null) {
   await ensureBarOrderTables();
   if (statut === 'ANNULEE') {
     await stockModel.ensureBarStockMovementsSchema();
+    await stockModel.ensureStockMovementsSchema();
     await ensureBarOrderPaymentSchema();
   }
   if (statut === 'ENCAISSEE') {
@@ -1179,9 +1207,15 @@ async function updateBarOrderStatus(id, statut, moyenPaiement, actor = null) {
         [id]
       );
       await syncRestaurantItems(conn, id, orderItems, [], `Annulation commande Bar #${id}`);
+      await stockModel.restoreBarFridgeSales(conn, id);
 
       const [transactions] = await conn.query(
-        'SELECT product_id, quantite FROM bar_transactions WHERE order_id = ?',
+        `SELECT t.product_id, t.quantite FROM bar_transactions t
+          WHERE t.order_id = ? AND NOT EXISTS (
+            SELECT 1 FROM bar_order_items i WHERE i.order_id = t.order_id
+              AND i.source_module = 'BAR' AND i.source_product_id = t.product_id
+              AND i.fridge_stock_product_id IS NOT NULL
+          )`,
         [id]
       );
       for (const transaction of transactions) {
