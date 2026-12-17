@@ -286,6 +286,18 @@ const migrations = [
       }
     },
   },
+  {
+    id: '20261217_stock_kitchen_service_locations',
+    up: async () => {
+      await pool.query("UPDATE stock_locations SET nom = 'Quintana SKY' WHERE id = 2");
+      await pool.query(`
+        INSERT INTO stock_locations (id, nom) VALUES
+          (8, 'Cuisine RDC'),
+          (9, 'Cuisine rooftop')
+        ON DUPLICATE KEY UPDATE nom = VALUES(nom)
+      `);
+    },
+  },
 ];
 
 async function runDatabaseMigrations() {

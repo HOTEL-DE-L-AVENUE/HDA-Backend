@@ -1639,7 +1639,7 @@ async function listCentralDepotItems() {
             s.location_id AS depot_location_id, sl.nom AS depot_nom, s.quantite
        FROM stocks s JOIN products p ON p.id = s.product_id
        JOIN stock_locations sl ON sl.id = s.location_id
-      WHERE s.location_id IN (6, 7) AND p.actif = 1
+      WHERE s.location_id IN (1, 2, 3, 4, 5, 6, 7, 8, 9) AND p.actif = 1
         AND NOT EXISTS (SELECT 1 FROM stock_central_item_exclusions x WHERE x.item_type = 'PRODUCT' AND x.item_id = p.id AND x.depot_location_id = s.location_id)
       UNION ALL
      SELECT 'BAR_PRODUCT', p.id, p.nom, COALESCE(s.unite, 'unités'), 6, 'Dépôt central Bar',
@@ -1657,8 +1657,10 @@ async function listCentralDepotItems() {
       WHERE i.actif = 1
         AND NOT EXISTS (SELECT 1 FROM stock_central_item_exclusions x WHERE x.item_type = 'INGREDIENT' AND x.item_id = i.id AND x.depot_location_id = 7)
       UNION ALL
-     SELECT 'INGREDIENT', i.id, i.nom, i.unite, 2, 'Restaurant', COALESCE(s.quantite, 0)
-       FROM restaurant_ingredients i JOIN restaurant_ingredient_stocks s ON s.ingredient_id = i.id AND s.location_id = 2
+     SELECT 'INGREDIENT', i.id, i.nom, i.unite, s.location_id, sl.nom, COALESCE(s.quantite, 0)
+       FROM restaurant_ingredients i
+       JOIN restaurant_ingredient_stocks s ON s.ingredient_id = i.id AND s.location_id IN (2, 8, 9)
+       JOIN stock_locations sl ON sl.id = s.location_id
       WHERE i.actif = 1
       ORDER BY depot_location_id, nom`
   );
@@ -1880,11 +1882,16 @@ async function createStockTransferRequest(payload = {}, userId = null) {
   if (!['PRODUCT', 'BAR_PRODUCT', 'INGREDIENT'].includes(itemType) || !Number.isInteger(itemId) || itemId <= 0) throw ApiError.badRequest('Article invalide');
   if (!Number.isFinite(quantity) || quantity <= 0) throw ApiError.badRequest('La quantité doit être strictement positive');
   const requestedSource = Number(payload.depot_location_id);
-  const validSources = itemType === 'BAR_PRODUCT' ? [3, 6] : itemType === 'INGREDIENT' ? [2, 7] : [6, 7];
+  const validSources = itemType === 'BAR_PRODUCT' ? [3, 6] : itemType === 'INGREDIENT' ? [2, 7, 8, 9] : [1, 2, 3, 4, 5, 6, 7, 8, 9];
   if (!validSources.includes(requestedSource)) throw ApiError.badRequest('Cet article ne peut pas être transféré depuis ce dépôt');
   const sourceId = requestedSource;
-  const destinationId = ({ 2: 7, 3: 6, 6: 3, 7: 2 })[sourceId];
-  if ((itemType === 'BAR_PRODUCT' || (itemType === 'PRODUCT' && sourceId === 6)) && !Number.isInteger(quantity)) {
+  const defaultDestination = ({ 2: 7, 3: 6, 6: 3, 7: 2, 8: 7, 9: 7 })[sourceId];
+  const destinationId = Number(payload.destination_location_id || defaultDestination);
+  if (!STOCK_TRANSFER_LOCATION_IDS.has(sourceId) || !STOCK_TRANSFER_LOCATION_IDS.has(destinationId) || sourceId === destinationId) {
+    throw ApiError.badRequest('Choisissez deux emplacements différents parmi les services et dépôts disponibles');
+  }
+  const usesBarUnits = itemType === 'BAR_PRODUCT' || [3, 6].includes(sourceId) || [3, 6].includes(destinationId);
+  if ((usesBarUnits || sourceId === HOTEL_LOCATION_ID || destinationId === HOTEL_LOCATION_ID) && !Number.isInteger(quantity)) {
     throw ApiError.badRequest('Les quantités du dépôt central Bar doivent être des nombres entiers');
   }
   return withTransaction(async (conn) => {
@@ -1915,6 +1922,94 @@ async function createStockTransferRequest(payload = {}, userId = null) {
   });
 }
 
+async function findOrCreateTransferIngredient(conn, item) {
+  const [[row]] = await conn.query(
+    `SELECT id FROM restaurant_ingredients WHERE LOWER(TRIM(nom)) = LOWER(TRIM(?)) AND unite = ? AND actif = 1 ORDER BY id LIMIT 1 FOR UPDATE`,
+    [item.nom, item.unite || 'unités']
+  );
+  if (row) return Number(row.id);
+  const [created] = await conn.query(
+    `INSERT INTO restaurant_ingredients (nom, unite, prix_achat, actif, description) VALUES (?, ?, ?, 1, ?)`,
+    [item.nom, item.unite || 'unités', item.prix_achat || 0, item.description || null]
+  );
+  return Number(created.insertId);
+}
+
+async function findOrCreateTransferBarProduct(conn, item) {
+  const [[row]] = await conn.query(
+    `SELECT bp.id FROM bar_products bp LEFT JOIN bar_stock bs ON bs.product_id = bp.id
+      WHERE LOWER(TRIM(bp.nom)) = LOWER(TRIM(?)) AND COALESCE(bs.unite, 'unités') = ? ORDER BY bp.id LIMIT 1 FOR UPDATE`,
+    [item.nom, item.unite || 'unités']
+  );
+  if (row) return Number(row.id);
+  const [created] = await conn.query(
+    `INSERT INTO bar_products (nom, ingredients, prix, prix_achat, categorie, alcool, type_produit, source_module, description)
+     VALUES (?, '', ?, ?, ?, 0, 'PRODUIT_FINI', 'BAR', ?)`,
+    [item.nom, item.prix_vente || 0, item.prix_achat || 0, item.categorie || 'Stock transféré', item.description || null]
+  );
+  return Number(created.insertId);
+}
+
+async function findOrCreateTransferProduct(conn, item) {
+  const [[row]] = await conn.query(
+    `SELECT id FROM products WHERE LOWER(TRIM(nom)) = LOWER(TRIM(?)) AND COALESCE(unite, '') = COALESCE(?, '') AND actif = 1 ORDER BY id LIMIT 1 FOR UPDATE`,
+    [item.nom, item.unite || null]
+  );
+  if (row) return Number(row.id);
+  const code = `TRF-${Date.now()}-${Math.floor(Math.random() * 100000)}`;
+  const [created] = await conn.query(
+    `INSERT INTO products (category_id, code, nom, unite, prix_achat, prix_vente, actif, type_produit, source_module, description)
+     VALUES (NULL, ?, ?, ?, ?, ?, 1, 'CONSOMMABLE', 'STOCK', ?)`,
+    [code, item.nom, item.unite || 'unités', item.prix_achat || 0, item.prix_vente || 0, item.description || null]
+  );
+  return Number(created.insertId);
+}
+
+async function updateStockTransferRequest(requestId, payload = {}) {
+  const id = Number(requestId);
+  const quantity = Number(payload.quantite);
+  const destinationId = Number(payload.destination_location_id);
+  if (!Number.isInteger(id) || id <= 0) throw ApiError.badRequest('Demande de transfert invalide');
+  if (!Number.isFinite(quantity) || quantity <= 0) throw ApiError.badRequest('La quantité doit être strictement positive');
+  if (!STOCK_TRANSFER_LOCATION_IDS.has(destinationId)) throw ApiError.badRequest('Destination de transfert invalide');
+  return withTransaction(async (conn) => {
+    const [[request]] = await conn.query('SELECT * FROM stock_transfer_requests WHERE id = ? FOR UPDATE', [id]);
+    if (!request) throw ApiError.notFound('Demande de transfert introuvable');
+    if (request.statut !== 'EN_ATTENTE') throw ApiError.conflict('Seules les demandes en attente peuvent être modifiées');
+    const itemType = String(payload.item_type || request.item_type).toUpperCase();
+    const itemId = Number(payload.item_id || request.item_id);
+    const sourceId = Number(payload.source_location_id || request.source_location_id);
+    if (!['PRODUCT', 'BAR_PRODUCT', 'INGREDIENT'].includes(itemType) || !Number.isInteger(itemId) || itemId <= 0) {
+      throw ApiError.badRequest('Article de transfert invalide');
+    }
+    const validSource = itemType === 'BAR_PRODUCT' ? [3, 6].includes(sourceId)
+      : itemType === 'INGREDIENT' ? [2, 7, 8, 9].includes(sourceId) : STOCK_TRANSFER_LOCATION_IDS.has(sourceId);
+    if (!validSource) throw ApiError.badRequest('Cet article ne peut pas être transféré depuis ce dépôt');
+    if (!STOCK_TRANSFER_LOCATION_IDS.has(sourceId)) throw ApiError.badRequest('Dépôt de départ invalide');
+    if (destinationId === sourceId) throw ApiError.badRequest('La destination doit être différente du dépôt de départ');
+    if ((itemType === 'BAR_PRODUCT' || [3, 5, 6].includes(sourceId) || [3, 5, 6].includes(destinationId)) && !Number.isInteger(quantity)) {
+      throw ApiError.badRequest('La quantité doit être un nombre entier pour le Bar et l’Hôtel');
+    }
+    let available = 0;
+    if (itemType === 'BAR_PRODUCT') {
+      const [[stock]] = sourceId === 6
+        ? await conn.query('SELECT quantite FROM bar_central_stock WHERE product_id = ? FOR UPDATE', [itemId])
+        : await conn.query('SELECT quantite FROM bar_stock WHERE product_id = ? FOR UPDATE', [itemId]);
+      available = Number(stock?.quantite || 0);
+    } else if (itemType === 'INGREDIENT') {
+      const [[stock]] = await conn.query('SELECT quantite FROM restaurant_ingredient_stocks WHERE ingredient_id = ? AND location_id = ? FOR UPDATE', [itemId, sourceId]);
+      available = Number(stock?.quantite || 0);
+    } else {
+      const [[stock]] = await conn.query('SELECT quantite FROM stocks WHERE product_id = ? AND location_id = ? FOR UPDATE', [itemId, sourceId]);
+      available = Number(stock?.quantite || 0);
+    }
+    if (quantity > available) throw ApiError.badRequest(`Quantité supérieure au stock disponible (${available}).`);
+    const motif = payload.motif == null ? request.motif : String(payload.motif).trim().slice(0, 255) || null;
+    await conn.query('UPDATE stock_transfer_requests SET item_type = ?, item_id = ?, source_location_id = ?, quantite = ?, destination_location_id = ?, motif = ? WHERE id = ?', [itemType, itemId, sourceId, quantity, destinationId, motif, id]);
+    return { id, item_type: itemType, item_id: itemId, source_location_id: sourceId, quantite: quantity, destination_location_id: destinationId, motif };
+  });
+}
+
 async function reviewStockTransferRequest(requestId, approve, reviewerId, comment = null) {
   return withTransaction(async (conn) => {
     const [[request]] = await conn.query('SELECT * FROM stock_transfer_requests WHERE id = ? FOR UPDATE', [requestId]);
@@ -1925,93 +2020,56 @@ async function reviewStockTransferRequest(requestId, approve, reviewerId, commen
       const opts = { type: 'SORTIE', quantite: qty, sourceModule: 'TRANSFERT_APPROUVE', referenceId: request.id,
         motif: request.motif || 'Sortie du dépôt central après validation', commentaire: request.commentaire, userId: reviewerId, allowNegative: false, conn };
       const destinationOpts = { ...opts, type: 'ENTREE', sourceModule: 'TRANSFERT_APPROUVE', motif: 'Réception au dépôt de service' };
+      const sourceId = Number(request.source_location_id);
+      const destinationId = Number(request.destination_location_id);
+      const kitchenLocations = [2, 7, 8, 9];
+      const destinationIsKitchen = kitchenLocations.includes(destinationId);
+      const destinationIsBar = [3, 6].includes(destinationId);
+      let sourceItem;
       if (request.item_type === 'BAR_PRODUCT') {
-        if (Number(request.source_location_id) === 6) {
+        const [[row]] = await conn.query(`SELECT bp.id, bp.nom, bp.prix_achat, bp.prix AS prix_vente, bp.categorie, bp.description, COALESCE(bs.unite, 'unités') AS unite FROM bar_products bp LEFT JOIN bar_stock bs ON bs.product_id = bp.id WHERE bp.id = ? FOR UPDATE`, [request.item_id]);
+        if (!row) throw ApiError.notFound('Article Bar introuvable');
+        sourceItem = row;
+        if (sourceId === 6) {
           const [[balance]] = await conn.query('SELECT quantite FROM bar_central_stock WHERE product_id = ? FOR UPDATE', [request.item_id]);
           const current = Number(balance?.quantite || 0);
           if (current < qty) throw ApiError.conflict(`Stock central insuffisant au moment de valider (${current} disponible).`);
           await conn.query('UPDATE bar_central_stock SET quantite = quantite - ? WHERE product_id = ?', [qty, request.item_id]);
-          await conn.query(`INSERT INTO bar_stock_movements (product_id, location_id, type_mouvement, quantite, source_module, reference_id, created_at, stock_after, motif, user_id)
-            VALUES (?, 6, 'SORTIE', ?, 'TRANSFERT_APPROUVE', ?, NOW(), ?, ?, ?)`,
-            [request.item_id, qty, request.id, current - qty, opts.motif, reviewerId]);
-          await recordBarMovement({ productId: request.item_id, locationId: 3, ...destinationOpts });
-        } else {
-          await recordBarMovement({ productId: request.item_id, locationId: 3, ...opts });
-          await conn.query('INSERT IGNORE INTO bar_central_stock (product_id, quantite) VALUES (?, 0)', [request.item_id]);
-          const [[balance]] = await conn.query('SELECT quantite FROM bar_central_stock WHERE product_id = ? FOR UPDATE', [request.item_id]);
-          const next = Number(balance?.quantite || 0) + qty;
-          await conn.query('UPDATE bar_central_stock SET quantite = ? WHERE product_id = ?', [next, request.item_id]);
-          await conn.query(`INSERT INTO bar_stock_movements (product_id, location_id, type_mouvement, quantite, source_module, reference_id, created_at, stock_after, motif, user_id)
-            VALUES (?, 6, 'ENTREE', ?, 'TRANSFERT_APPROUVE', ?, NOW(), ?, ?, ?)`,
-            [request.item_id, qty, request.id, next, destinationOpts.motif, reviewerId]);
-        }
+          await conn.query(`INSERT INTO bar_stock_movements (product_id, location_id, type_mouvement, quantite, source_module, reference_id, created_at, stock_after, motif, user_id) VALUES (?, 6, 'SORTIE', ?, 'TRANSFERT_APPROUVE', ?, NOW(), ?, ?, ?)`, [request.item_id, qty, request.id, current - qty, opts.motif, reviewerId]);
+        } else await recordBarMovement({ productId: request.item_id, locationId: 3, ...opts });
       } else if (request.item_type === 'INGREDIENT') {
-        await recordIngredientMovement({ ingredientId: request.item_id, locationId: request.source_location_id, ...opts });
-        await recordIngredientMovement({ ingredientId: request.item_id, locationId: request.destination_location_id, ...destinationOpts });
+        const [[row]] = await conn.query('SELECT id, nom, unite, prix_achat, description FROM restaurant_ingredients WHERE id = ? AND actif = 1 FOR UPDATE', [request.item_id]);
+        if (!row) throw ApiError.notFound('Ingrédient introuvable');
+        sourceItem = row;
+        await recordIngredientMovement({ ingredientId: request.item_id, locationId: sourceId, ...opts });
       } else {
-        const destinationModule = Number(request.destination_location_id) === 3 ? 'BAR' : 'RESTAURANT';
-        const [[product]] = await conn.query(
-          `SELECT p.id, p.nom, p.unite, p.prix_achat, p.prix_vente, p.description, c.nom AS categorie
-             FROM products p LEFT JOIN categories c ON c.id = p.category_id
-            WHERE p.id = ? FOR UPDATE`, [request.item_id]
-        );
-        if (!product) throw ApiError.notFound('Article central introuvable');
-        let [[link]] = await conn.query(
-          'SELECT destination_item_id FROM stock_central_item_links WHERE product_id = ? AND destination_module = ? FOR UPDATE',
-          [product.id, destinationModule]
-        );
-        let destinationItemId = link?.destination_item_id;
-        if (!destinationItemId && destinationModule === 'BAR') {
-          const [[existing]] = await conn.query(
-            `SELECT bp.id FROM bar_products bp JOIN bar_stock bs ON bs.product_id = bp.id
-              WHERE LOWER(TRIM(bp.nom)) = LOWER(TRIM(?)) AND COALESCE(bs.unite, 'unités') = ?
-              ORDER BY bp.id LIMIT 1 FOR UPDATE`, [product.nom, product.unite || 'unités']
-          );
-          if (existing) destinationItemId = existing.id;
-          else {
-            const [createdBarProduct] = await conn.query(
-              `INSERT INTO bar_products (nom, ingredients, prix, prix_achat, categorie, alcool, type_produit, source_module, description)
-               VALUES (?, '', ?, ?, ?, 0, 'PRODUIT_FINI', 'BAR', ?)`,
-              [product.nom, product.prix_vente || 0, product.prix_achat || 0, product.categorie || 'Bar', product.description || null]
-            );
-            destinationItemId = createdBarProduct.insertId;
-          }
-          await conn.query(
-            `INSERT IGNORE INTO bar_stock (product_id, quantite, seuil_minimum, stock_initial, stock_initial_date, unite)
-             VALUES (?, 0, 5, 0, CURDATE(), ?)`, [destinationItemId, product.unite || 'unités']
-          );
-        } else if (!destinationItemId) {
-          const [[existing]] = await conn.query(
-            `SELECT id FROM restaurant_ingredients
-              WHERE LOWER(TRIM(nom)) = LOWER(TRIM(?)) AND unite = ? AND actif = 1
-              ORDER BY id LIMIT 1 FOR UPDATE`, [product.nom, product.unite || 'unités']
-          );
-          if (existing) destinationItemId = existing.id;
-          else {
-            const [createdIngredient] = await conn.query(
-              `INSERT INTO restaurant_ingredients (nom, unite, prix_achat, actif, description)
-               VALUES (?, ?, ?, 1, ?)`,
-              [product.nom, product.unite || 'unités', product.prix_achat || 0, product.description || null]
-            );
-            destinationItemId = createdIngredient.insertId;
-          }
-          await conn.query(
-            `INSERT IGNORE INTO restaurant_ingredient_stocks (ingredient_id, location_id, quantite, seuil_minimum, stock_initial, stock_initial_date)
-             VALUES (?, 2, 0, 0, 0, CURDATE())`, [destinationItemId]
-          );
+        const [[row]] = await conn.query(`SELECT p.id, p.nom, p.unite, p.prix_achat, p.prix_vente, p.description, c.nom AS categorie FROM products p LEFT JOIN categories c ON c.id = p.category_id WHERE p.id = ? FOR UPDATE`, [request.item_id]);
+        if (!row) throw ApiError.notFound('Article introuvable');
+        sourceItem = row;
+        await recordMovement({ productId: request.item_id, locationId: sourceId, ...opts });
+      }
+      if (request.item_type === 'PRODUCT' && !destinationIsBar && !destinationIsKitchen) {
+        await conn.query('INSERT IGNORE INTO stocks (product_id, location_id, quantite, seuil_minimum) VALUES (?, ?, 0, 0)', [request.item_id, destinationId]);
+        await recordMovement({ productId: request.item_id, locationId: destinationId, ...destinationOpts });
+      } else if (destinationIsBar) {
+        const barProductId = request.item_type === 'BAR_PRODUCT' ? Number(request.item_id) : await findOrCreateTransferBarProduct(conn, sourceItem);
+        await conn.query('INSERT IGNORE INTO bar_stock (product_id, quantite, seuil_minimum, stock_initial, stock_initial_date, unite) VALUES (?, 0, 5, 0, CURDATE(), ?)', [barProductId, sourceItem.unite || 'unités']);
+        if (destinationId === 3) await recordBarMovement({ productId: barProductId, locationId: 3, ...destinationOpts });
+        else {
+          await conn.query('INSERT IGNORE INTO bar_central_stock (product_id, quantite) VALUES (?, 0)', [barProductId]);
+          const [[balance]] = await conn.query('SELECT quantite FROM bar_central_stock WHERE product_id = ? FOR UPDATE', [barProductId]);
+          const next = Number(balance?.quantite || 0) + qty;
+          await conn.query('UPDATE bar_central_stock SET quantite = ? WHERE product_id = ?', [next, barProductId]);
+          await conn.query(`INSERT INTO bar_stock_movements (product_id, location_id, type_mouvement, quantite, source_module, reference_id, created_at, stock_after, motif, user_id) VALUES (?, 6, 'ENTREE', ?, 'TRANSFERT_APPROUVE', ?, NOW(), ?, ?, ?)`, [barProductId, qty, request.id, next, destinationOpts.motif, reviewerId]);
         }
-        if (!link) {
-          await conn.query(
-            'INSERT INTO stock_central_item_links (product_id, destination_module, destination_item_id) VALUES (?, ?, ?)',
-            [product.id, destinationModule, destinationItemId]
-          );
-        }
-        await recordMovement({ productId: request.item_id, locationId: request.source_location_id, ...opts });
-        if (destinationModule === 'BAR') {
-          await recordBarMovement({ productId: destinationItemId, locationId: 3, ...destinationOpts });
-        } else {
-          await recordIngredientMovement({ ingredientId: destinationItemId, locationId: 2, ...destinationOpts });
-        }
+      } else if (destinationIsKitchen) {
+        const ingredientId = request.item_type === 'INGREDIENT' ? Number(request.item_id) : await findOrCreateTransferIngredient(conn, sourceItem);
+        await conn.query('INSERT IGNORE INTO restaurant_ingredient_stocks (ingredient_id, location_id, quantite, seuil_minimum, stock_initial, stock_initial_date) VALUES (?, ?, 0, 0, 0, CURDATE())', [ingredientId, destinationId]);
+        await recordIngredientMovement({ ingredientId, locationId: destinationId, ...destinationOpts });
+      } else {
+        const productId = await findOrCreateTransferProduct(conn, sourceItem);
+        await conn.query('INSERT IGNORE INTO stocks (product_id, location_id, quantite, seuil_minimum) VALUES (?, ?, 0, 0)', [productId, destinationId]);
+        await recordMovement({ productId, locationId: destinationId, ...destinationOpts });
       }
     }
     const status = approve ? 'APPROUVE' : 'REFUSE';
@@ -2037,12 +2095,12 @@ async function deleteStockTransferRequest(requestId) {
   });
 }
 
-const STOCK_TRANSFER_LOCATION_IDS = new Set([1, 2, 4, 5, 6, 7]);
+const STOCK_TRANSFER_LOCATION_IDS = new Set([1, 2, 3, 4, 5, 6, 7, 8, 9]);
 
 async function listStockTransfers({ limit = 100, offset = 0 } = {}) {
   const safeLimit = Math.min(500, Math.max(1, Number.parseInt(limit, 10) || 100));
   const safeOffset = Math.max(0, Number.parseInt(offset, 10) || 0);
-  const [rows] = await pool.query(
+      const [rows] = await pool.query(
     `SELECT t.id, t.product_id, p.nom AS article_nom, p.unite,
             t.source_location_id, src.nom AS source_nom,
             t.destination_location_id, dst.nom AS destination_nom,
@@ -2178,7 +2236,7 @@ module.exports = {
   recordMovement, createPurchaseWithItems, lowStock, stockByProduct, stockOverview, stockItemDetails,
   updateStockItem, deleteStockItem, getProductsWithStock, consumePortion, getStockQuantity,
   recordBarMovement, recordIngredientMovement, recordItemMovement,
-  listCentralDepotItems, receiveCentralStock, listStockTransferRequests, createStockTransferRequest, reviewStockTransferRequest, deleteStockTransferRequest,
+  listCentralDepotItems, receiveCentralStock, listStockTransferRequests, createStockTransferRequest, updateStockTransferRequest, reviewStockTransferRequest, deleteStockTransferRequest,
   updateCentralDepotItem, deleteCentralDepotItem,
   appendBarSaleMovements, removeBarSaleMovements, ensureBarStockMovementsSchema, ensureStockMovementsSchema,
   createInventory, listInventories, createArticle, listStockHistory,

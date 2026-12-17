@@ -30,6 +30,7 @@ router.delete('/central-depots/items/:itemType/:itemId', managementRoles, ctrl.d
 router.post('/central-depots/receipts', managementRoles, ctrl.receiveCentralStockHandler);
 router.get('/transfers', ctrl.listStockTransferRequestsHandler);
 router.post('/transfers', ctrl.createStockTransferHandler);
+router.put('/transfers/:id', requireRole('admin'), ctrl.updateStockTransferRequestHandler);
 router.put('/transfers/:id/review', managementRoles, ctrl.reviewStockTransferRequestHandler);
 router.delete('/transfers/:id', requireRole('admin'), ctrl.deleteStockTransferRequestHandler);
 router.get('/history', managementRoles, ctrl.listHistoryHandler);                // GET /api/stock/history

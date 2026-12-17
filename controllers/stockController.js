@@ -379,6 +379,11 @@ async function reviewStockTransferRequestHandler(req, res) {
   return ok(res, await stock.reviewStockTransferRequest(req.params.id, approve, reviewerId, req.body?.commentaire));
 }
 
+async function updateStockTransferRequestHandler(req, res) {
+  await restaurant.ensureRestaurantSchema();
+  return ok(res, await stock.updateStockTransferRequest(req.params.id, req.body || {}));
+}
+
 async function deleteStockTransferRequestHandler(req, res) {
   await restaurant.ensureRestaurantSchema();
   return ok(res, await stock.deleteStockTransferRequest(req.params.id));
@@ -684,6 +689,7 @@ module.exports = {
   receiveCentralStockHandler,
   listStockTransferRequestsHandler,
   reviewStockTransferRequestHandler,
+  updateStockTransferRequestHandler,
   deleteStockTransferRequestHandler,
   listHistoryHandler,
   createArticleHandler,
