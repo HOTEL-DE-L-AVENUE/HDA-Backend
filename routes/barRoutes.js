@@ -3,12 +3,19 @@ const express = require('express');
 const ctrl = require('../controllers/barController');
 const { createCrudRouter } = require('./routeFactory');
 const { requireAuth, requireRole } = require('../middlewares/auth');
+const ApiError = require('../utils/ApiError');
 
 const router = express.Router();
 const managementRoles = requireRole('admin', 'manager');
 const adminOnly = requireRole('admin');
 const cashierRoles = requireRole('admin', 'manager', 'caisse', 'caissier');
 const paymentCorrectionRoles = requireRole('admin', 'caisse', 'caissier');
+
+const mergeOrderRoles = (req, res, next) => {
+	const role = String(req.user?.role || '').trim().toLowerCase();
+	if (['caisse', 'caissier', 'super_admin', 'superadmin', 'super admin'].includes(role)) return next();
+	return next(ApiError.forbidden('Seuls la caisse et le super administrateur peuvent fusionner deux factures.'));
+};
 	const orderRoles = requireRole('admin', 'manager', 'receptioniste', 'caisse', 'caissier', 'water', 'barman', 'hotesse');
 	const createOrderRoles = requireRole('admin', 'manager', 'receptioniste', 'caisse', 'caissier', 'water', 'barman', 'hotesse');
 
@@ -56,6 +63,7 @@ router.use(requireAuth, (req, res, next) => {
 		if (method === 'POST' && /^\/orders\/\d+\/payments$/.test(path)) return next();
 		if (method === 'POST' && /^\/orders\/\d+\/payments\/\d+\/correct$/.test(path)) return next();
 		if (method === 'PUT' && /^\/orders\/\d+$/.test(path)) return next();
+		if (method === 'POST' && path === '/orders/merge') return next();
 		if (method === 'PUT' && /^\/orders\/items\/\d+\/status$/.test(path)) return next();
 		if (method === 'PUT' && /^\/orders\/\d+\/status$/.test(path)) return next();
 		if (method === 'POST' && ['/orders/close-all', '/sessions/open', '/sessions/close'].includes(path)) return next();
@@ -123,6 +131,7 @@ router.delete('/product-history', managementRoles, ctrl.deleteProductHistoryEntr
 router.get('/orders', ctrl.listBarOrdersHandler);
 router.get('/orders/active-by-table/:tableId', ctrl.activeOrderByTableHandler);
 router.post('/orders', createOrderRoles, ctrl.createBarOrderHandler);
+router.post('/orders/merge', mergeOrderRoles, ctrl.mergeBarOrdersHandler);
 router.post('/orders/active-table/:tableId/items', createOrderRoles, ctrl.appendActiveTableItemsHandler);
 router.put('/orders/:id', orderRoles, ctrl.updateBarOrderHandler);
 router.put('/orders/items/:itemId/status', requireRole('admin', 'caisse', 'caissier', 'barman'), ctrl.updateBarOrderItemStatusHandler);

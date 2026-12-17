@@ -983,6 +983,127 @@ async function deleteBarOrder(id) {
   });
 }
 
+async function mergeBarOrders({ sourceOrderId, targetOrderId, user } = {}) {
+  await ensureBarOrderTables();
+  await ensureBarTransactionsSchema();
+  await ensureBarOrderPaymentSchema();
+  await stockModel.ensureBarStockMovementsSchema();
+  await stockModel.ensureStockMovementsSchema();
+  await restaurantModel.ensureRestaurantSchema();
+
+  const role = String(user?.role || '').trim().toLowerCase();
+  if (!['caisse', 'caissier', 'super_admin', 'superadmin', 'super admin'].includes(role)) {
+    throw ApiError.forbidden('Seuls la caisse et le super administrateur peuvent fusionner deux factures.');
+  }
+  const sourceId = Number(sourceOrderId);
+  const targetId = Number(targetOrderId);
+  if (!Number.isSafeInteger(sourceId) || sourceId <= 0 || !Number.isSafeInteger(targetId) || targetId <= 0 || sourceId === targetId) {
+    throw ApiError.badRequest('Sélectionnez deux commandes différentes.');
+  }
+
+  return withTransaction(async (conn) => {
+    const [orders] = await conn.query('SELECT * FROM bar_orders WHERE id IN (?, ?) ORDER BY id FOR UPDATE', [sourceId, targetId]);
+    if (orders.length !== 2) throw ApiError.notFound('Une des deux commandes est introuvable.');
+    const source = orders.find((order) => Number(order.id) === sourceId);
+    const target = orders.find((order) => Number(order.id) === targetId);
+    const activeStatuses = new Set(['EN_ATTENTE', 'EN_PREPARATION', 'PRETE', 'SERVIE']);
+    if (![source, target].every((order) => activeStatuses.has(String(order.statut || '').toUpperCase()))) {
+      throw ApiError.conflict('Seules deux factures actives et non encaissées peuvent être fusionnées.');
+    }
+    const sourceTableId = Number(source.table_id || 0);
+    const targetTableId = Number(target.table_id || 0);
+    if (!sourceTableId || !targetTableId || sourceTableId === targetTableId) {
+      throw ApiError.badRequest('Les deux factures doivent appartenir à deux tables différentes.');
+    }
+
+    const [payments] = await conn.query(
+      'SELECT order_id, COUNT(*) AS total FROM bar_order_payments WHERE order_id IN (?, ?) GROUP BY order_id',
+      [sourceId, targetId]
+    );
+    if (payments.length || Number(source.montant_paye || 0) > 0 || Number(target.montant_paye || 0) > 0) {
+      throw ApiError.conflict('Une facture avec un paiement enregistré ne peut pas être fusionnée.');
+    }
+
+    const [tables] = await conn.query(
+      'SELECT id FROM bar_tables WHERE id IN (?, ?) ORDER BY id FOR UPDATE',
+      [sourceTableId, targetTableId]
+    );
+    if (tables.length !== 2) throw ApiError.badRequest('Une des tables sélectionnées n’existe plus.');
+
+    const [sourceStockTransaction] = await conn.query(
+      "SELECT id, montant FROM financial_transactions WHERE module = 'BAR' AND ref_flux_global = ? FOR UPDATE",
+      [`BAR-ORDER-${sourceId}-STOCK`]
+    );
+    const [targetStockTransaction] = await conn.query(
+      "SELECT id, montant FROM financial_transactions WHERE module = 'BAR' AND ref_flux_global = ? FOR UPDATE",
+      [`BAR-ORDER-${targetId}-STOCK`]
+    );
+
+    await conn.query('UPDATE bar_order_items SET order_id = ? WHERE order_id = ?', [targetId, sourceId]);
+    await conn.query('UPDATE bar_transactions SET order_id = ?, table_id = ? WHERE order_id = ?', [targetId, targetTableId, sourceId]);
+    await conn.query(
+      "UPDATE bar_stock_movements SET reference_id = ? WHERE source_module = 'VENTE_BAR' AND reference_id = ?",
+      [targetId, sourceId]
+    );
+    await conn.query(
+      "UPDATE stock_movements SET reference_id = ? WHERE source_module IN ('VENTE_BAR_FRIGO', 'RESTAURANT') AND reference_id = ?",
+      [targetId, sourceId]
+    );
+    await conn.query(
+      "UPDATE restaurant_ingredient_stock_movements SET reference_id = ? WHERE source_module = 'RESTAURANT' AND reference_id = ?",
+      [targetId, sourceId]
+    );
+
+    if (sourceStockTransaction.length) {
+      if (targetStockTransaction.length) {
+        await conn.query('UPDATE financial_transactions SET montant = montant + ? WHERE id = ?', [sourceStockTransaction[0].montant, targetStockTransaction[0].id]);
+        await conn.query('DELETE FROM financial_transactions WHERE id = ?', [sourceStockTransaction[0].id]);
+      } else {
+        await conn.query(
+          "UPDATE financial_transactions SET reference_id = ?, ref_flux_global = ?, description = ? WHERE id = ?",
+          [targetId, `BAR-ORDER-${targetId}-STOCK`, `Sortie de stock — commande bar #${targetId}`, sourceStockTransaction[0].id]
+        );
+      }
+    }
+
+    const statusRank = { EN_ATTENTE: 0, EN_PREPARATION: 1, PRETE: 2, SERVIE: 3 };
+    const mergedStatus = statusRank[String(source.statut).toUpperCase()] < statusRank[String(target.statut).toUpperCase()]
+      ? source.statut
+      : target.statut;
+    const sourceClient = String(source.client_name || '').trim();
+    const targetClient = String(target.client_name || '').trim();
+    const mergedClient = sourceClient && targetClient && sourceClient.toLowerCase() !== targetClient.toLowerCase()
+      ? `${targetClient} / ${sourceClient}`.slice(0, 150)
+      : targetClient || sourceClient || null;
+    const guestCount = Number(source.nombre_personnes || 1) + Number(target.nombre_personnes || 1);
+    const total = Number(source.montant_total || 0) + Number(target.montant_total || 0);
+    const mergeNote = `Fusion de la commande #${sourceId} depuis la table #${sourceTableId}.`;
+    const targetObservation = [target.observation, mergeNote].filter(Boolean).join('\n');
+    const sourceObservation = [source.observation, `Fusionnée dans la commande #${targetId} (table #${targetTableId}).`].filter(Boolean).join('\n');
+
+    await conn.query(
+      'UPDATE bar_orders SET client_name = ?, nombre_personnes = ?, montant_total = ?, statut = ?, observation = ? WHERE id = ?',
+      [mergedClient, guestCount, total, mergedStatus, targetObservation, targetId]
+    );
+    await conn.query(
+      "UPDATE bar_orders SET table_id = NULL, montant_total = 0, statut = 'ANNULEE', observation = ? WHERE id = ?",
+      [sourceObservation, sourceId]
+    );
+    await conn.query('UPDATE bar_tables SET statut = "OCCUPEE" WHERE id = ?', [targetTableId]);
+    await releaseBarTableIfFree(conn, sourceTableId, sourceId);
+
+    return {
+      source_order_id: sourceId,
+      target_order_id: targetId,
+      source_table_id: sourceTableId,
+      target_table_id: targetTableId,
+      montant_total: total,
+      nombre_personnes: guestCount,
+      statut: mergedStatus,
+    };
+  });
+}
+
 async function updateBarOrderItemStatus(itemId, statut, actor = null) {
   await ensureBarOrderTables();
   const role = String(actor?.role || '').toLowerCase();
@@ -1337,6 +1458,7 @@ module.exports = {
   appendItemsToActiveBarOrder,
   updateBarOrder,
   deleteBarOrder,
+  mergeBarOrders,
   updateBarOrderStatus,
   updateBarOrderItemStatus,
   getBarKitchenOrders,

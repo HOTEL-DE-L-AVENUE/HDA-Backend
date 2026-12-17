@@ -15,6 +15,7 @@ const {
   appendItemsToActiveBarOrder,
   updateBarOrder,
   deleteBarOrder,
+  mergeBarOrders,
   updateBarOrderStatus,
   updateBarOrderItemStatus,
   closeAllBarOrders,
@@ -510,6 +511,15 @@ async function deleteBarOrderHandler(req, res) {
   return ok(res, { message: 'Commande supprimée' });
 }
 
+async function mergeBarOrdersHandler(req, res) {
+  const result = await mergeBarOrders({
+    sourceOrderId: req.body?.source_order_id,
+    targetOrderId: req.body?.target_order_id,
+    user: req.user,
+  });
+  return ok(res, result);
+}
+
 async function updateBarOrderStatusHandler(req, res) {
   const { statut, moyen_paiement } = req.body || {};
   const allowedPayments = ['ESPECES', 'CREDIT', 'TPE', 'ORANGE_MONEY', 'MVOLA', 'GRATUIT'];
@@ -596,7 +606,7 @@ module.exports = {
   addTransactionHandler, latestTransactionsByProductHandler, listTransactionsHandler,
   listBarOrdersHandler, listBarHistoryHandler, listBarHistoryExclusionsHandler, hideBarHistoryEntryHandler, getBarReportHandler, saveBarReportHandler,
   getProductHistoryHandler, deleteProductHistoryEntryHandler, getMonthlySalesReportHandler,
-  createBarOrderHandler, activeOrderByTableHandler, appendActiveTableItemsHandler, updateBarOrderHandler, deleteBarOrderHandler, updateBarOrderStatusHandler, updateBarOrderItemStatusHandler,
+  createBarOrderHandler, activeOrderByTableHandler, appendActiveTableItemsHandler, updateBarOrderHandler, deleteBarOrderHandler, mergeBarOrdersHandler, updateBarOrderStatusHandler, updateBarOrderItemStatusHandler,
   getBarOrderPaymentsHandler, recordBarOrderPaymentsHandler, correctBarOrderPaymentHandler, closeAllBarOrdersHandler,
   normalizeBarOrderRequest,
 };
