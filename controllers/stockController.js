@@ -382,6 +382,7 @@ async function produceRestaurantProductHandler(req, res) {
       toItems: [{ product_id: productId, quantite: quantity }],
       motif: `Fabrication de ${product.nom}`,
       includeProductStock: false,
+      includeRecipeIngredients: false,
       includeProductionRecipes: true,
     });
     await stock.recordMovement({
