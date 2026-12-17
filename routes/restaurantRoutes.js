@@ -21,12 +21,18 @@ router.use(requireAuth, (req, res, next) => {
   const path = req.path;
   const method = req.method;
   const hasRestaurant = assignedModules(req.user?.module).includes('restaurant');
+  const hasBar = assignedModules(req.user?.module).includes('bar');
+  // The Bar catalogue combines Bar and Restaurant products. Any user assigned
+  // to Bar may read that catalogue, including cashiers and service staff.
+  if (hasBar && method === 'GET' && path === '/products') return next();
   if (role === 'cuisine') {
     if (method === 'GET' && path === '/kitchen/orders') return next();
     if (method === 'PUT' && /^\/kitchen\/items\/\d+\/ready$/.test(path)) return next();
     return next(ApiError.forbidden('Le rôle cuisine est limité à la file de préparation Bar et Restaurant'));
   }
   if (role === 'caisse' || role === 'caissier') {
+    const canReadBarProducts = hasBar && method === 'GET' && path === '/products';
+    if (canReadBarProducts) return next();
     if (!hasRestaurant) return next(ApiError.forbidden('Le module Restaurant n’est pas attribué à cet utilisateur'));
     if (method === 'GET' && ['/orders', '/orders/history-total', '/history/exclusions', '/stats', '/menu', '/products', '/categories', '/tables'].includes(path)) return next();
     if (method === 'GET' && /^\/reports\/\d{4}-\d{2}-\d{2}$/.test(path)) return next();
@@ -39,7 +45,8 @@ router.use(requireAuth, (req, res, next) => {
     return next(ApiError.forbidden('Le rôle caisse est limité aux chiffres et aux opérations d’encaissement du restaurant'));
   }
   if (role === 'serveur' || role === 'hotesse') {
-    if (!hasRestaurant) return next(ApiError.forbidden('Le module Restaurant n’est pas attribué à ce serveur'));
+    const canReadBarProducts = role === 'hotesse' && hasBar && method === 'GET' && path === '/products';
+    if (!hasRestaurant && !canReadBarProducts) return next(ApiError.forbidden('Le module Restaurant n’est pas attribué à ce serveur'));
     const canReadProducts = method === 'GET' && (
       path === '/products' || path === '/categories' || path === '/tables'
     );
