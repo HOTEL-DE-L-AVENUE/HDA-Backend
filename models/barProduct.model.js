@@ -46,7 +46,7 @@ async function getBarProductsWithStock() {
 async function addBarProductWithStock(data) {
   await ensureConsumptionUnitColumn();
   const nom = String(data.nom || '').trim();
-  const categorie = String(data.categorie || data.category || 'Bar').trim();
+  const categorie = String(data.categorie ?? data.category ?? 'Bar').trim();
   const prix = Number(data.prix ?? data.prixUnitaire ?? data.prix_unitaire ?? data.price ?? 0);
   const alcool = data.alcool === false || data.alcool === 0 ? 0 : 1;
   const unite = String(data.unite ?? 'unités').trim();
