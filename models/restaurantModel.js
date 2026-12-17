@@ -28,6 +28,11 @@ async function ensureRestaurantSchema() {
         await pool.query('ALTER TABLE products ADD COLUMN envoyer_en_cuisine TINYINT(1) NOT NULL DEFAULT 0');
       }
 
+      const [barProductColumns] = await pool.query("SHOW COLUMNS FROM bar_products LIKE 'unite_consommation'");
+      if (!barProductColumns.length) {
+        await pool.query('ALTER TABLE bar_products ADD COLUMN unite_consommation VARCHAR(50) NULL AFTER categorie');
+      }
+
       await stockModel.ensureBarStockMovementsSchema();
       await stockModel.ensureStockMovementsSchema();
 
@@ -1004,7 +1009,7 @@ async function updateOrderWithItems({ orderId, clientId, tableId, items, notes, 
     const [orders] = await conn.query('SELECT * FROM orders WHERE id = ?', [orderId]);
     const [orderItems] = await conn.query(
       `SELECT oi.*, COALESCE(oi.product_nom, p.nom, bp.nom) AS product_nom,
-              COALESCE(p.unite, bs.unite) AS unite_consommation,
+              COALESCE(p.unite, bp.unite_consommation, bs.unite) AS unite_consommation,
               GREATEST(COALESCE(oi.requires_preparation, 0), COALESCE(p.envoyer_en_cuisine, 0)) AS envoyer_en_cuisine,
               COALESCE(oi.statut_cuisine, 'EN_ATTENTE') AS statut_cuisine
          FROM order_items oi
@@ -1038,7 +1043,7 @@ async function orderWithItems(orderId) {
   if (!orderRows[0]) return null;
   const [items] = await pool.query(
     `SELECT oi.*, COALESCE(oi.product_nom, p.nom, bp.nom) AS product_nom,
-            COALESCE(p.unite, bs.unite) AS unite_consommation,
+            COALESCE(p.unite, bp.unite_consommation, bs.unite) AS unite_consommation,
             ru.nom AS ready_by_nom, ru.prenom AS ready_by_prenom,
             vu.nom AS served_by_nom, vu.prenom AS served_by_prenom,
             GREATEST(COALESCE(oi.requires_preparation, 0), COALESCE(p.envoyer_en_cuisine, 0)) AS envoyer_en_cuisine,

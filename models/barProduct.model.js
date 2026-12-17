@@ -2,6 +2,22 @@ const { createCrudModel } = require('./crudFactory');
 const { withTransaction } = require('../config/db');
 const stockModel = require('./stockModel');
 
+let consumptionUnitSchemaReady;
+
+async function ensureConsumptionUnitColumn() {
+  if (!consumptionUnitSchemaReady) {
+    consumptionUnitSchemaReady = (async () => {
+      const pool = require('../config/db').pool;
+      const [columns] = await pool.query("SHOW COLUMNS FROM bar_products LIKE 'unite_consommation'");
+      if (!columns.length) await pool.query('ALTER TABLE bar_products ADD COLUMN unite_consommation VARCHAR(50) NULL AFTER categorie');
+    })().catch((error) => {
+      consumptionUnitSchemaReady = undefined;
+      throw error;
+    });
+  }
+  return consumptionUnitSchemaReady;
+}
+
 const barProducts = createCrudModel({
   table: 'bar_products',
   pk: 'id',
@@ -11,6 +27,7 @@ const barProducts = createCrudModel({
 
 async function getBarProductsWithStock() {
   const pool = require('../config/db').pool;
+  await ensureConsumptionUnitColumn();
   // Keep the menu readable on deployments where the archive migration has not
   // been applied yet. The archive filter is only available after that column
   // exists; without this check the whole list request fails with SQL error 1054.
@@ -27,11 +44,12 @@ async function getBarProductsWithStock() {
 }
 
 async function addBarProductWithStock(data) {
+  await ensureConsumptionUnitColumn();
   const nom = String(data.nom || '').trim();
   const categorie = String(data.categorie || data.category || 'Bar').trim();
   const prix = Number(data.prix ?? data.prixUnitaire ?? data.prix_unitaire ?? data.price ?? 0);
   const alcool = data.alcool === false || data.alcool === 0 ? 0 : 1;
-  const unite = String(data.unite || 'unités').trim();
+  const unite = String(data.unite ?? 'unités').trim();
   const quantite = Number(data.quantite ?? 0);
   const seuil_minimum = Number(data.seuil_minimum ?? data.seuilMinimum ?? 5);
   const ingredients = String(data.ingredients || '').trim();
@@ -68,11 +86,12 @@ async function addBarProductWithStock(data) {
 }
 
 async function updateBarProductWithStock(id, data) {
+  await ensureConsumptionUnitColumn();
   const nom = String(data.nom || '').trim();
-  const categorie = String(data.categorie || data.category || 'Bar').trim();
+  const categorie = String(data.categorie ?? data.category ?? 'Bar').trim();
   const prix = Number(data.prix ?? data.prixUnitaire ?? data.prix_unitaire ?? data.price ?? 0);
   const alcool = data.alcool === false || data.alcool === 0 ? 0 : 1;
-  const unite = String(data.unite || 'unités').trim();
+  const unite = String(data.unite ?? 'unités').trim();
   const quantite = Number(data.quantite ?? 0);
   const seuil_minimum = Number(data.seuil_minimum ?? data.seuilMinimum ?? 5);
   const ingredients = String(data.ingredients || '').trim();
@@ -86,9 +105,10 @@ async function updateBarProductWithStock(id, data) {
     const [products] = await conn.query('SELECT id FROM bar_products WHERE id = ? FOR UPDATE', [id]);
     if (!products.length) throw new Error(`Produit bar #${id} introuvable`);
 
+    const uniteConsommation = String(data.unite_consommation ?? '').trim();
     await conn.query(
-      'UPDATE bar_products SET nom=?, ingredients=?, prix=?, categorie=?, alcool=?, type_produit=?, source_module=? WHERE id=?',
-      [nom, ingredients, Number.isFinite(prix) ? prix : 0, categorie, alcool, 'PRODUIT_FINI', 'BAR', id]
+      'UPDATE bar_products SET nom=?, ingredients=?, prix=?, categorie=?, unite_consommation=?, alcool=?, type_produit=?, source_module=? WHERE id=?',
+      [nom, ingredients, Number.isFinite(prix) ? prix : 0, categorie, uniteConsommation, alcool, 'PRODUIT_FINI', 'BAR', id]
     );
     const [[currentStock]] = await conn.query(
       'SELECT quantite FROM bar_stock WHERE product_id = ? FOR UPDATE',
@@ -112,7 +132,7 @@ async function updateBarProductWithStock(id, data) {
         conn,
       });
     }
-    return { id, nom, categorie, prix: Number.isFinite(prix) ? prix : 0, quantite: Number.isFinite(quantite) ? quantite : 0, seuil_minimum: Number.isFinite(seuil_minimum) ? seuil_minimum : 5, unite, ingredients, alcool };
+    return { id, nom, categorie, prix: Number.isFinite(prix) ? prix : 0, quantite: Number.isFinite(quantite) ? quantite : 0, seuil_minimum: Number.isFinite(seuil_minimum) ? seuil_minimum : 5, unite, unite_consommation: uniteConsommation, ingredients, alcool };
   });
 }
 

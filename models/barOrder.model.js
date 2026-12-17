@@ -99,6 +99,11 @@ async function ensureBarOrderTables() {
 }
 
 async function applyBarOrderTablesSchema() {
+  const [barProductColumns] = await pool.query("SHOW COLUMNS FROM bar_products LIKE 'unite_consommation'");
+  if (!barProductColumns.length) {
+    await pool.query('ALTER TABLE bar_products ADD COLUMN unite_consommation VARCHAR(50) NULL AFTER categorie');
+  }
+
   await pool.query(`
     CREATE TABLE IF NOT EXISTS bar_orders (
       id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
@@ -224,12 +229,13 @@ async function listBarOrders({ createdBy, user } = {}) {
   if (!orderIds.length) return [];
 
   const [items] = await pool.query(
-    `SELECT i.*, COALESCE(p.unite, bs.unite) AS unite_consommation,
+    `SELECT i.*, COALESCE(p.unite, bp.unite_consommation, bs.unite) AS unite_consommation,
             ru.nom AS ready_by_nom, ru.prenom AS ready_by_prenom,
             vu.nom AS served_by_nom, vu.prenom AS served_by_prenom,
             GREATEST(COALESCE(i.requires_preparation, 0), COALESCE(p.envoyer_en_cuisine, 0)) AS kitchen_required
        FROM bar_order_items i
        LEFT JOIN products p ON p.id = i.source_product_id AND i.source_module = 'RESTAURANT'
+       LEFT JOIN bar_products bp ON bp.id = i.source_product_id AND i.source_module = 'BAR'
        LEFT JOIN bar_stock bs ON bs.product_id = i.source_product_id AND i.source_module = 'BAR'
        LEFT JOIN users ru ON ru.id_admin = i.ready_by
        LEFT JOIN users vu ON vu.id_admin = i.served_by
@@ -318,9 +324,10 @@ async function listBarHistory({ includeClosed = false } = {}) {
   const orderIds = orders.map((order) => order.id);
   if (!orderIds.length) return [];
   const [items] = await pool.query(
-    `SELECT i.*, COALESCE(p.unite, bs.unite) AS unite_consommation FROM bar_order_items i
+    `SELECT i.*, COALESCE(p.unite, bp.unite_consommation, bs.unite) AS unite_consommation FROM bar_order_items i
       JOIN bar_orders bo ON bo.id = i.order_id
       LEFT JOIN products p ON p.id = i.source_product_id AND i.source_module = 'RESTAURANT'
+      LEFT JOIN bar_products bp ON bp.id = i.source_product_id AND i.source_module = 'BAR'
       LEFT JOIN bar_stock bs ON bs.product_id = i.source_product_id AND i.source_module = 'BAR'
      WHERE i.order_id IN (?)
      ORDER BY i.id ASC`,
