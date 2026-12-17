@@ -13,7 +13,7 @@ const paymentCorrectionRoles = requireRole('admin', 'caisse', 'caissier');
 
 const mergeOrderRoles = (req, res, next) => {
 	const role = String(req.user?.role || '').trim().toLowerCase();
-	if (['caisse', 'caissier', 'super_admin', 'superadmin', 'super admin'].includes(role)) return next();
+	if (['caisse', 'caissier', 'admin', 'super_admin', 'superadmin', 'super admin'].includes(role)) return next();
 	return next(ApiError.forbidden('Seuls la caisse et le super administrateur peuvent fusionner deux factures.'));
 };
 	const orderRoles = requireRole('admin', 'manager', 'receptioniste', 'caisse', 'caissier', 'water', 'barman', 'hotesse');
