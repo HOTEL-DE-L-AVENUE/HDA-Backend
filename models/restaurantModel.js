@@ -153,12 +153,31 @@ async function ensureRestaurantSchema() {
           prix_achat DECIMAL(15,2) NOT NULL DEFAULT 0,
           actif TINYINT(1) NOT NULL DEFAULT 1,
           legacy_product_id BIGINT UNSIGNED NULL,
+          stock_item_type VARCHAR(20) NULL,
+          stock_item_id BIGINT UNSIGNED NULL,
+          stock_location_id BIGINT UNSIGNED NULL,
           created_at TIMESTAMP NULL DEFAULT CURRENT_TIMESTAMP,
           PRIMARY KEY (id),
           UNIQUE KEY uq_restaurant_ingredients_legacy_product (legacy_product_id),
           KEY idx_restaurant_ingredients_nom (nom)
         ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_general_ci`
       );
+      const [ingredientColumns] = await pool.query('SHOW COLUMNS FROM restaurant_ingredients');
+      for (const [name, definition] of [
+        ['stock_item_type', 'VARCHAR(20) NULL'],
+        ['stock_item_id', 'BIGINT UNSIGNED NULL'],
+        ['stock_location_id', 'BIGINT UNSIGNED NULL'],
+      ]) {
+        if (!ingredientColumns.some((column) => column.Field === name)) {
+          await pool.query(`ALTER TABLE restaurant_ingredients ADD COLUMN ${name} ${definition}`);
+        }
+      }
+      const [ingredientIndexes] = await pool.query('SHOW INDEX FROM restaurant_ingredients');
+      if (!ingredientIndexes.some((index) => index.Key_name === 'uq_restaurant_ingredient_stock_source')) {
+        await pool.query(
+          'ALTER TABLE restaurant_ingredients ADD UNIQUE KEY uq_restaurant_ingredient_stock_source (stock_item_type, stock_item_id, stock_location_id)'
+        );
+      }
       await pool.query(
         `CREATE TABLE IF NOT EXISTS restaurant_ingredient_stocks (
           id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
@@ -440,12 +459,28 @@ async function insertRestaurantOrderItems(conn, orderId, items, previousItems = 
 async function ingredientNeeds(conn, items, {
   includeProductStock = true,
   includeRecipeIngredients = true,
+  includeProductionRecipes = true,
   ingredientDetails,
 } = {}) {
   const needs = new Map();
-  const addProduct = (productId, qty) => {
+  const addProduct = (productId, qty, stockLocationId, productName, productUnit) => {
     const key = `product:${productId}`;
     needs.set(key, (needs.get(key) || 0) + qty);
+    if (ingredientDetails) {
+      const detail = ingredientDetails.get(key) || {
+        ingredient_id: productId,
+        itemKey: key,
+        stock_item_type: 'PRODUCT',
+        stock_item_id: productId,
+        stock_location_id: stockLocationId || RESTAURANT_LOCATION_ID,
+        nom: productName || `Article #${productId}`,
+        unite: productUnit || '',
+        requis: 0,
+        articles: [],
+      };
+      detail.requis += qty;
+      ingredientDetails.set(key, detail);
+    }
   };
   for (const item of items) {
     const productId = Number(item.product_id);
@@ -453,45 +488,67 @@ async function ingredientNeeds(conn, items, {
     if (!productId || !(quantity > 0)) continue;
     if (includeProductStock) {
       const [[productStock]] = await conn.query(
-        `SELECT p.type_produit, p.source_module, s.id AS stock_id
+        `SELECT p.type_produit, p.source_module, p.nom, p.unite,
+                LOWER(TRIM(COALESCE(c.nom, ''))) AS category_key,
+                s.id AS stock_id, s.location_id AS stock_location_id, s.quantite AS stock_quantity
            FROM products p
-           LEFT JOIN stocks s ON s.product_id = p.id AND s.location_id = ?
+           LEFT JOIN stocks s ON s.product_id = p.id AND s.location_id IN (?, ?, ?)
+           LEFT JOIN categories c ON c.id = p.category_id
           WHERE p.id = ?
+          ORDER BY CASE WHEN s.quantite >= ? THEN 0 ELSE 1 END,
+                   CASE WHEN s.quantite > 0 THEN 0 ELSE 1 END,
+                   CASE WHEN s.location_id = 12 AND LOWER(TRIM(COALESCE(c.nom, ''))) = 'production' THEN 0
+                        WHEN s.location_id = ? THEN 1 ELSE 2 END,
+                   s.quantite DESC
           LIMIT 1`,
-        [RESTAURANT_LOCATION_ID, productId]
+        [RESTAURANT_LOCATION_ID, 11, 12, productId, quantity, RESTAURANT_LOCATION_ID]
       );
-      if (
-        productStock?.stock_id
-        || (productStock?.source_module === 'RESTAURANT' && productStock?.type_produit === 'PRODUIT_FINI')
-      ) {
-        addProduct(productId, quantity);
+      // Les plats ordinaires sont suivis par leurs ingrédients de recette.
+      // Seuls les produits fabriqués ont leur propre stock de produit fini.
+      if (productStock?.category_key === 'production') {
+        addProduct(productId, quantity, productStock?.stock_location_id, productStock?.nom, productStock?.unite);
       }
     }
 
     if (!includeRecipeIngredients) continue;
     const [recipeItems] = await conn.query(
       `SELECT ri.ingredient_id, ri.quantite, ri.unite AS recipe_unite,
-              i.nom AS ingredient_nom, i.unite AS stock_unite, p.nom AS product_nom
+              i.nom AS ingredient_nom, i.unite AS stock_unite, p.nom AS product_nom,
+              i.stock_item_type, i.stock_item_id, i.stock_location_id,
+              sp.unite AS source_product_unit, bs.unite AS source_bar_unit, si.unite AS source_ingredient_unit
          FROM recipes r
          JOIN recipe_items ri ON ri.recipe_id = r.id
          JOIN restaurant_ingredients i ON i.id = ri.ingredient_id
          JOIN products p ON p.id = r.product_id
-        WHERE r.product_id = ?`,
-      [productId]
+         LEFT JOIN categories pc ON pc.id = p.category_id
+         LEFT JOIN products sp ON i.stock_item_type = 'PRODUCT' AND sp.id = i.stock_item_id
+         LEFT JOIN bar_products bp ON i.stock_item_type = 'BAR_PRODUCT' AND bp.id = i.stock_item_id
+         LEFT JOIN bar_stock bs ON bs.product_id = bp.id
+         LEFT JOIN restaurant_ingredients si ON i.stock_item_type = 'INGREDIENT' AND si.id = i.stock_item_id
+        WHERE r.product_id = ? AND (? = 1 OR COALESCE(pc.nom, '') <> 'Production')`,
+      [productId, includeProductionRecipes ? 1 : 0]
     );
     if (recipeItems.length) {
       recipeItems.forEach((ri) => {
         const recipeQuantity = Number(ri.quantite);
-        const stockQuantity = convertQuantity(recipeQuantity, ri.recipe_unite || ri.stock_unite, ri.stock_unite);
+        const sourceType = ri.stock_item_type || 'INGREDIENT';
+        const sourceId = Number(ri.stock_item_id || ri.ingredient_id);
+        const sourceLocationId = Number(ri.stock_location_id || RESTAURANT_LOCATION_ID);
+        const stockUnit = ri.source_product_unit || ri.source_bar_unit || ri.source_ingredient_unit || ri.stock_unite;
+        const stockQuantity = convertQuantity(recipeQuantity, ri.recipe_unite || stockUnit, stockUnit);
         const ingredientId = Number(ri.ingredient_id);
-        const key = `ingredient:${ingredientId}`;
+        const key = `recipe:${sourceType}:${sourceId}:${sourceLocationId}`;
         const quantityInStockUnit = (stockQuantity ?? recipeQuantity) * quantity;
         needs.set(key, (needs.get(key) || 0) + quantityInStockUnit);
         if (ingredientDetails) {
-          const detail = ingredientDetails.get(ingredientId) || {
+          const detail = ingredientDetails.get(key) || {
             ingredient_id: ingredientId,
+            itemKey: key,
+            stock_item_type: sourceType,
+            stock_item_id: sourceId,
+            stock_location_id: sourceLocationId,
             nom: ri.ingredient_nom || `Ingrédient #${ingredientId}`,
-            unite: ri.stock_unite,
+            unite: stockUnit,
             requis: 0,
             articles: [],
           };
@@ -504,10 +561,10 @@ async function ingredientNeeds(conn, items, {
               product_id: productId,
               nom: ri.product_nom || item.nom || `Article #${productId}`,
               quantite: quantityInStockUnit,
-              unite: ri.stock_unite,
+              unite: stockUnit,
             });
           }
-          ingredientDetails.set(ingredientId, detail);
+          ingredientDetails.set(key, detail);
         }
       });
     }
@@ -619,11 +676,16 @@ async function syncOrderIngredients(conn, {
   motif,
   includeProductStock = true,
   includeRecipeIngredients = true,
+  includeProductionRecipes = true,
 }) {
-  const needsOptions = { includeProductStock, includeRecipeIngredients };
-  const before = await ingredientNeeds(conn, fromItems, needsOptions);
+  const needsOptions = { includeProductStock, includeRecipeIngredients, includeProductionRecipes };
   const ingredientDetails = new Map();
+  const beforeDetails = new Map();
+  const before = await ingredientNeeds(conn, fromItems, { ...needsOptions, ingredientDetails: beforeDetails });
   const after = await ingredientNeeds(conn, toItems, { ...needsOptions, ingredientDetails });
+  for (const [key, detail] of beforeDetails) {
+    if (!ingredientDetails.has(key)) ingredientDetails.set(key, detail);
+  }
   const deltas = [...new Set([...before.keys(), ...after.keys()])]
     .map((itemKey) => ({
       itemKey,
@@ -633,25 +695,24 @@ async function syncOrderIngredients(conn, {
 
   const deltasByKey = new Map(deltas.map(({ itemKey, delta }) => [itemKey, delta]));
   const stockStatuses = [];
-  for (const detail of [...ingredientDetails.values()].sort((first, second) => first.ingredient_id - second.ingredient_id)) {
-    const delta = deltasByKey.get(`ingredient:${detail.ingredient_id}`) || 0;
-    const [[ingredientStock]] = await conn.query(
-      `SELECT i.nom AS ingredient_nom, i.unite, s.quantite
-         FROM restaurant_ingredients i
-         LEFT JOIN restaurant_ingredient_stocks s
-           ON s.ingredient_id = i.id AND s.location_id = ?
-        WHERE i.id = ?
-        FOR UPDATE`,
-      [RESTAURANT_LOCATION_ID, detail.ingredient_id]
-    );
-    const available = Number(ingredientStock?.quantite || 0);
+  for (const detail of ingredientDetails.values()) {
+    const delta = deltasByKey.get(detail.itemKey) || 0;
+    let stockRows;
+    if (detail.stock_item_type === 'PRODUCT') {
+      [stockRows] = await conn.query('SELECT quantite FROM stocks WHERE product_id = ? AND location_id = ? FOR UPDATE', [detail.stock_item_id, detail.stock_location_id]);
+    } else if (detail.stock_item_type === 'BAR_PRODUCT') {
+      [stockRows] = await conn.query('SELECT quantite FROM bar_stock WHERE product_id = ? FOR UPDATE', [detail.stock_item_id]);
+    } else {
+      [stockRows] = await conn.query('SELECT quantite FROM restaurant_ingredient_stocks WHERE ingredient_id = ? AND location_id = ? FOR UPDATE', [detail.stock_item_id, detail.stock_location_id]);
+    }
+    const available = Number(stockRows[0]?.quantite || 0);
     stockStatuses.push({
       ingredient_id: detail.ingredient_id,
-      nom: ingredientStock?.ingredient_nom || detail.nom,
-      unite: ingredientStock?.unite || detail.unite,
+      nom: detail.nom,
+      unite: detail.unite,
       disponible: available,
-      requis: Number(detail.requis.toFixed(3)),
-      suffisant: available + 1e-9 >= detail.requis,
+      requis: Number(Math.max(delta, 0).toFixed(3)),
+      suffisant: available + 1e-9 >= Math.max(delta, 0),
       articles: detail.articles.map((article) => ({
         ...article,
         quantite: Number(article.quantite.toFixed(3)),
@@ -673,28 +734,26 @@ async function syncOrderIngredients(conn, {
   }
 
   for (const { itemKey, delta } of deltas) {
-    const isIngredient = itemKey.startsWith('ingredient:');
-    const id = Number(itemKey.slice(itemKey.indexOf(':') + 1));
+    const detail = ingredientDetails.get(itemKey);
+    const productMatch = /^product:(\d+)$/.exec(itemKey);
     const movement = {
-      locationId: RESTAURANT_LOCATION_ID,
+      locationId: detail?.stock_location_id || RESTAURANT_LOCATION_ID,
       type: delta > 0 ? 'SORTIE' : 'ENTREE',
       quantite: Math.abs(delta),
       sourceModule: 'RESTAURANT',
       referenceId: orderId,
       motif: delta > 0 ? motif : `${motif} (retour en stock)`,
+      allowNegative: false,
+      conn,
     };
-    if (isIngredient) {
-      await recordRestaurantIngredientMovement(conn, {
-        ...movement,
-        ingredientId: id,
-      });
+    if (productMatch) {
+      await stockModel.recordMovement({ ...movement, productId: Number(productMatch[1]) });
+    } else if (detail?.stock_item_type === 'BAR_PRODUCT') {
+      await stockModel.recordBarMovement({ ...movement, productId: detail.stock_item_id });
+    } else if (detail?.stock_item_type === 'PRODUCT') {
+      await stockModel.recordMovement({ ...movement, productId: detail.stock_item_id });
     } else {
-      await stockModel.recordMovement({
-        ...movement,
-        productId: id,
-        allowNegative: true,
-        conn,
-      });
+      await stockModel.recordIngredientMovement({ ...movement, ingredientId: detail?.stock_item_id || Number(itemKey.split(':')[2]) });
     }
   }
 }

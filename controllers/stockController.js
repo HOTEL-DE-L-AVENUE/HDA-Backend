@@ -355,6 +355,52 @@ async function listCentralDepotItemsHandler(req, res) {
   return ok(res, await stock.listCentralDepotItems());
 }
 
+async function produceRestaurantProductHandler(req, res) {
+  await restaurant.ensureRestaurantSchema();
+  await stock.ensureStockMovementsSchema();
+  const productId = Number(req.params.productId);
+  const quantity = Number(req.body?.quantite);
+  if (!Number.isInteger(productId) || productId <= 0) throw ApiError.badRequest('Produit de production invalide.');
+  if (!Number.isFinite(quantity) || quantity <= 0) throw ApiError.badRequest('La quantité produite doit être supérieure à zéro.');
+  const userId = Number(req.user?.id_admin || req.user?.id) || null;
+
+  const result = await withTransaction(async (conn) => {
+    const [[product]] = await conn.query(
+      `SELECT p.id, p.nom, p.unite, c.nom AS category_nom
+         FROM products p LEFT JOIN categories c ON c.id = p.category_id
+        WHERE p.id = ? AND p.source_module = 'RESTAURANT' AND p.type_produit = 'PRODUIT_FINI'
+        FOR UPDATE`,
+      [productId]
+    );
+    if (!product || String(product.category_nom || '').trim().toLocaleLowerCase() !== 'production') {
+      throw ApiError.notFound('Article de production introuvable.');
+    }
+
+    await restaurant.syncOrderIngredients(conn, {
+      orderId: null,
+      fromItems: [],
+      toItems: [{ product_id: productId, quantite: quantity }],
+      motif: `Fabrication de ${product.nom}`,
+      includeProductStock: false,
+      includeProductionRecipes: true,
+    });
+    await stock.recordMovement({
+      productId,
+      locationId: 12,
+      type: 'ENTREE',
+      quantite: quantity,
+      sourceModule: 'PRODUCTION',
+      motif: `Production de ${product.nom}`,
+      userId,
+      allowNegative: false,
+      conn,
+    });
+    const [[balance]] = await conn.query('SELECT quantite FROM stocks WHERE product_id = ? AND location_id = 12', [productId]);
+    return { product_id: productId, nom: product.nom, quantite_produite: quantity, stock_disponible: Number(balance?.quantite || 0), unite: product.unite };
+  });
+  return created(res, result);
+}
+
 async function receiveCentralStockHandler(req, res) {
   await restaurant.ensureRestaurantSchema();
   const userId = req.user?.id_admin || req.user?.id || null;
@@ -699,6 +745,7 @@ module.exports = {
   listStockTransfersHandler,
   createStockTransferHandler,
   listCentralDepotItemsHandler,
+  produceRestaurantProductHandler,
   updateCentralDepotItemHandler,
   deleteCentralDepotItemHandler,
   receiveCentralStockHandler,

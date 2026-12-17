@@ -467,6 +467,43 @@ const migrations = [
       }
     },
   },
+  {
+    id: '20261218_production_stock_location',
+    up: async () => {
+      await pool.query("INSERT INTO stock_locations (id, nom) VALUES (12, 'Dépôt Production') ON DUPLICATE KEY UPDATE nom = VALUES(nom)");
+      await pool.query(`
+        INSERT INTO stocks (product_id, location_id, quantite, seuil_minimum, seuil_maximum, stock_initial, stock_initial_date)
+        SELECT s.product_id, 12, s.quantite, s.seuil_minimum, s.seuil_maximum, s.stock_initial, s.stock_initial_date
+          FROM stocks s
+          JOIN products p ON p.id = s.product_id
+          JOIN categories c ON c.id = p.category_id
+         WHERE s.location_id = 2 AND LOWER(TRIM(c.nom)) = 'production'
+        ON DUPLICATE KEY UPDATE
+          quantite = COALESCE(stocks.quantite, 0) + COALESCE(VALUES(quantite), 0),
+          seuil_minimum = COALESCE(stocks.seuil_minimum, 0) + COALESCE(VALUES(seuil_minimum), 0),
+          seuil_maximum = CASE WHEN stocks.seuil_maximum IS NULL AND VALUES(seuil_maximum) IS NULL THEN NULL
+                               ELSE COALESCE(stocks.seuil_maximum, 0) + COALESCE(VALUES(seuil_maximum), 0) END,
+          stock_initial = CASE WHEN stocks.stock_initial IS NULL AND VALUES(stock_initial) IS NULL THEN NULL
+                               ELSE COALESCE(stocks.stock_initial, 0) + COALESCE(VALUES(stock_initial), 0) END,
+          stock_initial_date = CASE WHEN stocks.stock_initial_date IS NULL THEN VALUES(stock_initial_date)
+                                    WHEN VALUES(stock_initial_date) IS NULL THEN stocks.stock_initial_date
+                                    ELSE LEAST(stocks.stock_initial_date, VALUES(stock_initial_date)) END
+      `);
+      await pool.query(`
+        DELETE s FROM stocks s
+        JOIN products p ON p.id = s.product_id
+        JOIN categories c ON c.id = p.category_id
+        WHERE s.location_id = 2 AND LOWER(TRIM(c.nom)) = 'production'
+      `);
+      await pool.query(`
+        UPDATE stock_movements sm
+        JOIN products p ON p.id = sm.product_id
+        JOIN categories c ON c.id = p.category_id
+           SET sm.location_id = 12
+         WHERE sm.location_id = 2 AND LOWER(TRIM(c.nom)) = 'production'
+      `);
+    },
+  },
 ];
 
 async function runDatabaseMigrations() {

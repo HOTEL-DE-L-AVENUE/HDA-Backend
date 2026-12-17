@@ -16,7 +16,8 @@ class SeedStockLocation {
       { id: 3, nom: 'Bar & Lounge' },
       { id: 4, nom: 'Casino' },
       { id: 8, nom: 'Cuisine RDC' },
-      { id: 9, nom: 'Cuisine rooftop' }
+      { id: 9, nom: 'Cuisine rooftop' },
+      { id: 12, nom: 'Dépôt Production' }
     ];
   }
 
