@@ -3502,7 +3502,7 @@ ALTER TABLE `financial_transactions` ADD COLUMN `cloture_at` DATETIME NULL AFTER
 ALTER TABLE orders ADD COLUMN notes TEXT NULL AFTER cloture_at;
 
 -- Add cuisson column to order_items table for cooking level customization
-ALTER TABLE order_items ADD COLUMN cuisson VARCHAR(50) NULL AFTER prix_unitaire;
+ALTER TABLE order_items ADD COLUMN cuisson VARCHAR(255) NULL AFTER prix_unitaire;
 
 
 -- ============================================================================

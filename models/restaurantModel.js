@@ -110,8 +110,14 @@ async function ensureRestaurantSchema() {
 
       // Add cuisson column to order_items for cooking level customization
       const [orderItemColumns] = await pool.query('SHOW COLUMNS FROM order_items');
-      if (!orderItemColumns.some((column) => column.Field === 'cuisson')) {
-        await pool.query('ALTER TABLE order_items ADD COLUMN cuisson VARCHAR(50) NULL AFTER prix_unitaire');
+      const cuissonColumn = orderItemColumns.find((column) => column.Field === 'cuisson');
+      if (!cuissonColumn) {
+        await pool.query('ALTER TABLE order_items ADD COLUMN cuisson VARCHAR(255) NULL AFTER prix_unitaire');
+      } else {
+        const currentCuissonLength = /^varchar\((\d+)\)$/i.exec(String(cuissonColumn.Type || ''))?.[1];
+        if (currentCuissonLength && Number(currentCuissonLength) < 255) {
+          await pool.query('ALTER TABLE order_items MODIFY COLUMN cuisson VARCHAR(255) NULL');
+        }
       }
       if (!orderItemColumns.some((column) => column.Field === 'consommation')) {
         await pool.query('ALTER TABLE order_items ADD COLUMN consommation TEXT NULL AFTER cuisson');
