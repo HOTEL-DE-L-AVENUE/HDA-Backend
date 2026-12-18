@@ -1305,7 +1305,7 @@ async function appendBarSaleMovements(conn, orderId, items) {
   }
 }
 
-// Resolve a sold Bar product to its matching stock row in Frigo Bar.
+// Resolve a sold Bar product to its matching stock row in Frigo Bar when available.
 async function resolveBarFridgeSales(conn, items) {
   const totals = new Map();
   for (const item of items || []) {
@@ -1331,10 +1331,7 @@ async function resolveBarFridgeSales(conn, items) {
       [barProductId]
     );
     const candidate = products.find((product) => Number(product.quantite) >= quantity);
-    if (!candidate) {
-      const available = products.reduce((sum, product) => sum + Number(product.quantite || 0), 0);
-      throw ApiError.badRequest(`Stock insuffisant dans le Frigo Bar pour le produit #${barProductId} : ${available} disponible(s), ${quantity} demandé(s).`);
-    }
+    if (!candidate) continue;
     assignments.set(barProductId, {
       locationId: Number(candidate.location_id),
       stockProductId: Number(candidate.stock_product_id),

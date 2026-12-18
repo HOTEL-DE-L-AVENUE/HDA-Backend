@@ -33,14 +33,14 @@ async function getBarProductsWithStock() {
   // exists; without this check the whole list request fails with SQL error 1054.
   const [archiveColumn] = await pool.query("SHOW COLUMNS FROM bar_products LIKE 'archived_at'");
   const filters = [
-    // The Bar module only exposes products that are physically available in Frigo Bar.
-    '(COALESCE(fridge.fridge_quantite, 0) > 0)',
+    // The Bar module can use its Bar & alcools stock and the Frigo Bar stock.
+    '(COALESCE(bs.quantite, 0) > 0 OR COALESCE(fridge.fridge_quantite, 0) > 0)',
   ];
   if (archiveColumn.length) filters.unshift('bp.archived_at IS NULL');
   const archiveFilter = `WHERE ${filters.join(' AND ')}`;
   const [rows] = await pool.query(`
     SELECT bp.*, bp.id AS product_id,
-           COALESCE(fridge.fridge_quantite, 0) AS quantite,
+           GREATEST(COALESCE(bs.quantite, 0), COALESCE(fridge.fridge_quantite, 0)) AS quantite,
            bs.quantite AS stock_bar_quantite, COALESCE(fridge.fridge_quantite, 0) AS stock_frigo_quantite,
            bs.seuil_minimum, bs.unite
     FROM bar_products bp
