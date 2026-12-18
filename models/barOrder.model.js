@@ -75,6 +75,7 @@ async function syncRestaurantItems(conn, orderId, fromItems, toItems, motif) {
     fromItems: before,
     toItems: after,
     motif,
+    includeProductionRecipes: true,
   });
 }
 
@@ -95,9 +96,11 @@ async function syncBarProductionIngredients(conn, orderId, fromItems, toItems, m
         const stockKey = String(ingredient?.stock_key || '');
         const stableMatch = /^PROD-(\d+)-(\d+)$/.exec(stockKey);
         const legacyMatch = /^STK-(\d+)$/.exec(stockKey);
+        const ingredientMatch = /^ING-(\d+)-(\d+)$/.exec(stockKey);
         const ingredientQuantity = Number(ingredient?.quantite);
-        if ((!stableMatch && !legacyMatch) || !Number.isFinite(ingredientQuantity) || ingredientQuantity <= 0) continue;
+        if ((!stableMatch && !legacyMatch && !ingredientMatch) || !Number.isFinite(ingredientQuantity) || ingredientQuantity <= 0) continue;
         let stock;
+        let itemType = 'PRODUCT';
         if (stableMatch && Number(stableMatch[2]) === 12) {
           [[stock]] = await conn.query(
             `SELECT s.product_id, s.location_id, p.nom, p.unite
@@ -105,6 +108,7 @@ async function syncBarProductionIngredients(conn, orderId, fromItems, toItems, m
               WHERE s.product_id = ? AND s.location_id = 12 FOR UPDATE`,
             [Number(stableMatch[1])]
           );
+          if (!stock) throw ApiError.badRequest('Ingrédient de production introuvable dans le dépôt Production. Actualisez la recette du Bar.');
         } else if (legacyMatch) {
           [[stock]] = await conn.query(
             `SELECT s.product_id, s.location_id, p.nom, p.unite
@@ -112,6 +116,16 @@ async function syncBarProductionIngredients(conn, orderId, fromItems, toItems, m
               WHERE s.id = ? AND s.location_id = 12 FOR UPDATE`,
             [Number(legacyMatch[1])]
           );
+        } else if (ingredientMatch && Number(ingredientMatch[2]) === 12) {
+          itemType = 'INGREDIENT';
+          [[stock]] = await conn.query(
+            `SELECT s.ingredient_id AS product_id, s.location_id, i.nom, i.unite
+               FROM restaurant_ingredient_stocks s
+               JOIN restaurant_ingredients i ON i.id = s.ingredient_id
+              WHERE s.ingredient_id = ? AND s.location_id = 12 AND i.actif = 1 FOR UPDATE`,
+            [Number(ingredientMatch[1])]
+          );
+          if (!stock) throw ApiError.badRequest('Ingrédient de production introuvable dans le dépôt Production. Actualisez la recette du Bar.');
         }
         if (!stock) continue;
         const requiredQuantity = convertQuantity(
@@ -122,8 +136,14 @@ async function syncBarProductionIngredients(conn, orderId, fromItems, toItems, m
         if (requiredQuantity === null) {
           throw ApiError.badRequest(`Unité incompatible pour l'ingrédient ${stock.nom} dans la recette du Bar.`);
         }
-        const key = `${stock.product_id}:${stock.location_id}`;
-        const need = needs.get(key) || { productId: Number(stock.product_id), locationId: Number(stock.location_id), nom: stock.nom, quantity: 0 };
+        const key = `${itemType}:${stock.product_id}:${stock.location_id}`;
+        const need = needs.get(key) || {
+          itemType,
+          productId: Number(stock.product_id),
+          locationId: Number(stock.location_id),
+          nom: stock.nom,
+          quantity: 0,
+        };
         need.quantity += requiredQuantity * quantity;
         needs.set(key, need);
       }
@@ -140,8 +160,7 @@ async function syncBarProductionIngredients(conn, orderId, fromItems, toItems, m
     const detail = next || previous;
     const delta = Number((Number(next?.quantity || 0) - Number(previous?.quantity || 0)).toFixed(3));
     if (!delta) continue;
-    await stockModel.recordMovement({
-      productId: detail.productId,
+    const movement = {
       locationId: detail.locationId,
       type: delta > 0 ? 'SORTIE' : 'ENTREE',
       quantite: Math.abs(delta),
@@ -150,7 +169,12 @@ async function syncBarProductionIngredients(conn, orderId, fromItems, toItems, m
       motif,
       allowNegative: false,
       conn,
-    });
+    };
+    if (detail.itemType === 'INGREDIENT') {
+      await stockModel.recordIngredientMovement({ ...movement, ingredientId: detail.productId });
+    } else {
+      await stockModel.recordMovement({ ...movement, productId: detail.productId });
+    }
   }
 }
 

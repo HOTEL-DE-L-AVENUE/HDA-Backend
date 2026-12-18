@@ -184,6 +184,12 @@ async function saveRestaurantProductRecipe(conn, productId, productName, recipeI
 } = {}) {
   const ingredients = [];
   const seenIds = new Set();
+  const [[productCategory]] = await conn.query(
+    `SELECT LOWER(TRIM(COALESCE(c.nom, ''))) AS category_key
+       FROM products p LEFT JOIN categories c ON c.id = p.category_id WHERE p.id = ?`,
+    [productId]
+  );
+  const isProductionProduct = productCategory?.category_key === 'production';
 
   for (const item of recipeIngredients) {
     const quantity = Number(item?.quantite);
@@ -200,9 +206,12 @@ async function saveRestaurantProductRecipe(conn, productId, productName, recipeI
     if (seenIds.has(ingredientId)) throw ApiError.badRequest('Un ingrédient ne peut apparaître qu\'une seule fois');
 
     const [[ingredient]] = await conn.query(
-      'SELECT id, nom, unite FROM restaurant_ingredients WHERE id = ? AND actif = 1',
+      'SELECT id, nom, unite, stock_item_type, stock_location_id FROM restaurant_ingredients WHERE id = ? AND actif = 1',
       [ingredientId]
     );
+    if (ingredient && isProductionProduct && Number(ingredient.stock_location_id) !== 12) {
+      throw ApiError.badRequest(`L'ingrédient « ${ingredient.nom} » doit provenir du dépôt Production.`);
+    }
     if (!ingredient) throw ApiError.badRequest(`Ingrédient #${ingredientId} introuvable ou inactif`);
 
     const stockUnit = ingredient.unite;
@@ -222,11 +231,6 @@ async function saveRestaurantProductRecipe(conn, productId, productName, recipeI
     });
   }
 
-  const [[productCategory]] = await conn.query(
-    `SELECT LOWER(TRIM(COALESCE(c.nom, ''))) AS category_key
-       FROM products p LEFT JOIN categories c ON c.id = p.category_id WHERE p.id = ?`,
-    [productId]
-  );
   const productStockLocationId = productCategory?.category_key === 'production' ? 12 : 2;
   const [[productStock]] = await conn.query(
     'SELECT id FROM stocks WHERE product_id = ? AND location_id = ? LIMIT 1',
