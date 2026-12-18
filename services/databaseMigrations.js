@@ -40,9 +40,35 @@ async function normalizeHistoricalBarLabels(database = pool) {
   }
 }
 
+async function ensureCuisineRoleSchema(database = pool) {
+  const [columns] = await database.query("SHOW COLUMNS FROM users LIKE 'role'");
+  const roleColumn = columns[0];
+  if (!roleColumn) throw new Error('La colonne users.role est introuvable.');
+
+  const existingEnumRoles = String(roleColumn.Type || '').match(/'([^']*)'/g) || [];
+  const [storedRoles] = await database.query('SELECT DISTINCT role FROM users WHERE role IS NOT NULL');
+  const supportedRoles = [
+    'admin', 'manager', 'receptioniste', 'caisse', 'caissier', 'water',
+    'barman', 'housekeeping', 'croupier', 'hotesse', 'serveur', 'stock_manager', 'cuisine',
+  ];
+  const roles = [...new Set([
+    ...existingEnumRoles.map((value) => value.slice(1, -1)),
+    ...storedRoles.map((row) => String(row.role)),
+    ...supportedRoles,
+  ])];
+  const enumValues = roles.map((role) => `'${role.replace(/\\/g, '\\\\').replace(/'/g, "''")}'`).join(', ');
+  if (!String(roleColumn.Type || '').toLowerCase().includes("'cuisine'")) {
+    await database.query(`ALTER TABLE users MODIFY COLUMN role ENUM(${enumValues}) NOT NULL DEFAULT 'admin'`);
+  }
+}
+
 // Add only reviewed, additive migrations here. Historical SQL scripts are not
 // replayed automatically because some contain data rewrites or destructive SQL.
 const migrations = [
+  {
+    id: '20261218_add_cuisine_user_role',
+    up: () => ensureCuisineRoleSchema(),
+  },
   {
     id: '20261216_bar_restaurant_action_timestamps',
     up: async () => {
@@ -538,4 +564,9 @@ async function runDatabaseMigrations() {
   }
 }
 
-module.exports = { runDatabaseMigrations, ensurePurchaseCreatedAtSchema, normalizeHistoricalBarLabels };
+module.exports = {
+  runDatabaseMigrations,
+  ensurePurchaseCreatedAtSchema,
+  normalizeHistoricalBarLabels,
+  ensureCuisineRoleSchema,
+};

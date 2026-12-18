@@ -190,6 +190,7 @@ async function saveRestaurantProductRecipe(conn, productId, productName, recipeI
     [productId]
   );
   const isProductionProduct = productCategory?.category_key === 'production';
+  const isPlatDuJourProduct = productCategory?.category_key === 'plat du jour';
 
   for (const item of recipeIngredients) {
     const quantity = Number(item?.quantite);
@@ -212,7 +213,10 @@ async function saveRestaurantProductRecipe(conn, productId, productName, recipeI
     if (ingredient && isProductionProduct && Number(ingredient.stock_location_id) !== 12) {
       throw ApiError.badRequest(`L'ingrédient « ${ingredient.nom} » doit provenir du dépôt Production.`);
     }
-    if (ingredient && !isProductionProduct && ![8, 9, 12].includes(Number(ingredient.stock_location_id))) {
+    if (ingredient && isPlatDuJourProduct && Number(ingredient.stock_location_id) !== 9) {
+      throw ApiError.badRequest(`L'ingrédient « ${ingredient.nom} » doit provenir de Cuisine Rooftop.`);
+    }
+    if (ingredient && !isProductionProduct && !isPlatDuJourProduct && ![8, 9, 12].includes(Number(ingredient.stock_location_id))) {
       throw ApiError.badRequest(`L'ingrédient « ${ingredient.nom} » doit provenir de Cuisine RDC, Cuisine Rooftop ou Production.`);
     }
     if (!ingredient) throw ApiError.badRequest(`Ingrédient #${ingredientId} introuvable ou inactif`);
@@ -234,16 +238,18 @@ async function saveRestaurantProductRecipe(conn, productId, productName, recipeI
     });
   }
 
-  const productStockLocationId = productCategory?.category_key === 'production' ? 12 : 2;
-  const [[productStock]] = await conn.query(
-    'SELECT id FROM stocks WHERE product_id = ? AND location_id = ? LIMIT 1',
-    [productId, productStockLocationId]
-  );
-  if (!productStock) {
-    await conn.query(
-      'INSERT INTO stocks (product_id, location_id, quantite) VALUES (?, ?, 0)',
-      [productId, productStockLocationId]
+  const productStockLocationIds = isProductionProduct ? [12] : isPlatDuJourProduct ? [] : [2];
+  for (const locationId of productStockLocationIds) {
+    const [[productStock]] = await conn.query(
+      'SELECT id FROM stocks WHERE product_id = ? AND location_id = ? LIMIT 1',
+      [productId, locationId]
     );
+    if (!productStock) {
+      await conn.query(
+        'INSERT INTO stocks (product_id, location_id, quantite) VALUES (?, ?, 0)',
+        [productId, locationId]
+      );
+    }
   }
 
   const [[recipe]] = await conn.query(
@@ -462,15 +468,18 @@ const productsCrud = {
         values
       );
       const productId = Number(result.insertId);
-      const productStockLocationId = normalizeRestaurantProductName(category?.nom) === 'production' ? 12 : 2;
-      const [[productStock]] = await conn.query(
-        'SELECT id FROM stocks WHERE product_id = ? AND location_id = ? LIMIT 1',
-        [productId, productStockLocationId]
-      );
-      if (!productStock) {
+      const productCategoryName = normalizeRestaurantProductName(category?.nom);
+      const productStockLocationIds = productCategoryName === 'production' ? [12]
+        : productCategoryName === 'plat du jour' ? [] : [2];
+      for (const locationId of productStockLocationIds) {
+        const [[productStock]] = await conn.query(
+          'SELECT id FROM stocks WHERE product_id = ? AND location_id = ? LIMIT 1',
+          [productId, locationId]
+        );
+        if (productStock) continue;
         await conn.query(
           'INSERT INTO stocks (product_id, location_id, quantite) VALUES (?, ?, 0)',
-          [productId, productStockLocationId]
+          [productId, locationId]
         );
       }
       if (Array.isArray(req.body?.ingredients)) {
@@ -1478,17 +1487,27 @@ async function menuHandler(req, res) {
   await resto.ensureRestaurantSchema();
   const [rows] = await pool.query(
     `SELECT p.*, c.nom AS category_nom,
-            COALESCE(
+            CASE WHEN LOWER(TRIM(COALESCE(c.nom, ''))) = 'plat du jour' THEN NULL
+            ELSE COALESCE(
               (SELECT service_stock.quantite FROM stocks service_stock
-                WHERE service_stock.product_id = p.id AND service_stock.location_id IN (2, 11)
+                WHERE service_stock.product_id = p.id
+                  AND (
+                    service_stock.location_id IN (2, 11)
+                    OR (service_stock.location_id = 12 AND LOWER(TRIM(COALESCE(c.nom, ''))) = 'production')
+                    OR (service_stock.location_id IN (9, 12) AND LOWER(TRIM(COALESCE(c.nom, ''))) = 'plat du jour')
+                  )
                 ORDER BY CASE WHEN service_stock.quantite > 0 THEN 0 ELSE 1 END,
-                         CASE WHEN service_stock.location_id = 2 THEN 0 ELSE 1 END
+                         CASE WHEN LOWER(TRIM(COALESCE(c.nom, ''))) = 'plat du jour' AND service_stock.location_id = 9 THEN 0
+                              WHEN LOWER(TRIM(COALESCE(c.nom, ''))) = 'plat du jour' AND service_stock.location_id = 12 THEN 1
+                              WHEN service_stock.location_id = 2 THEN 2
+                              WHEN service_stock.location_id = 11 THEN 3
+                              ELSE 4 END
                 LIMIT 1),
               CASE WHEN LOWER(TRIM(COALESCE(c.nom, ''))) = 'production'
                 THEN (SELECT production.quantite FROM stocks production
                        WHERE production.product_id = p.id AND production.location_id = 12 LIMIT 1)
                 ELSE NULL END
-            ) AS quantite_stock,
+            ) END AS quantite_stock,
             EXISTS (SELECT 1 FROM recipes r JOIN recipe_items ri ON ri.recipe_id = r.id WHERE r.product_id = p.id) AS stock_suivi_recette
        FROM products p
        LEFT JOIN categories c ON c.id = p.category_id
@@ -1502,6 +1521,7 @@ async function menuHandler(req, res) {
                AND (
                  s.location_id = 11
                  OR (s.location_id = 2 AND p.source_module = 'RESTAURANT' AND p.type_produit = 'PRODUIT_FINI')
+                 OR (s.location_id IN (9, 12) AND LOWER(TRIM(COALESCE(c.nom, ''))) = 'plat du jour')
                )
                AND s.quantite > 0
           )
@@ -2036,4 +2056,5 @@ module.exports = {
   menuHandler, updateOrderStatusHandler, kitchenOrdersHandler, markKitchenOrderItemReadyHandler, updateRestaurantOrderItemStatusHandler, removeOrderHandler, historyTotalHandler, openCashierHandler, closeCashierHandler,
   isAllowedRestaurantStatusTransition,
   cashierStatusHandler, processPaymentHandler, correctPaymentHandler, billToRoomHandler, statsHandler,
+  saveRestaurantProductRecipe, nextRestaurantProductCode,
 };

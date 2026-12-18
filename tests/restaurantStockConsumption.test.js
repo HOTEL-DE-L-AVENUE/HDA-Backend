@@ -10,6 +10,7 @@ function createConnection({
   stockRow = true,
   isRestaurantDish = true,
   stockLocationId = 2,
+  categoryKey,
   recipeItems = [],
 } = {}) {
   return {
@@ -20,11 +21,12 @@ function createConnection({
           source_module: isRestaurantDish ? 'RESTAURANT' : 'GENERAL',
           stock_id: stockRow ? 1 : null,
           stock_location_id: stockRow ? stockLocationId : null,
-          category_key: isRestaurantDish && !stockRow ? 'production' : '',
+          category_key: categoryKey || (isRestaurantDish && !stockRow ? 'production' : ''),
         }], []];
       }
       if (sql.includes('SELECT ri.ingredient_id')) {
-        return [recipeItems, []];
+        const recipeIsPlatDuJour = recipeItems.some((item) => item.category_key === 'plat du jour');
+        return [recipeIsPlatDuJour && Number(params[2]) !== 1 ? [] : recipeItems, []];
       }
       throw new Error(`Unexpected query in ingredientNeeds test: ${sql}`);
     },
@@ -100,6 +102,47 @@ test('une commande ne déduit pas une seconde fois les ingrédients déjà sorti
   });
 
   assert.deepEqual([...needs.entries()], [['product:100', 2]]);
+});
+
+test('la vente d’un plat du jour déduit ses ingrédients selon la quantité vendue', async () => {
+  const needs = await ingredientNeeds(createConnection({
+    categoryKey: 'plat du jour',
+    stockLocationId: 9,
+    recipeItems: [{
+      ingredient_id: 200,
+      category_key: 'plat du jour',
+      quantite: 2,
+      recipe_unite: 'PIECE',
+      stock_unite: 'PIECE',
+      stock_location_id: 9,
+      stock_item_type: 'INGREDIENT',
+      stock_item_id: 200,
+    }],
+  }), [{ product_id: 100, quantite: 3 }]);
+
+  assert.deepEqual([...needs.entries()], [['recipe:INGREDIENT:200:9', 6]]);
+});
+
+test('la fabrication d’un plat du jour ne consomme pas la recette avant la vente', async () => {
+  const needs = await ingredientNeeds(createConnection({
+    categoryKey: 'plat du jour',
+    stockLocationId: 9,
+    recipeItems: [{
+      ingredient_id: 200,
+      category_key: 'plat du jour',
+      quantite: 0.25,
+      recipe_unite: 'KG',
+      stock_unite: 'G',
+      stock_location_id: 9,
+      stock_item_type: 'INGREDIENT',
+      stock_item_id: 200,
+    }],
+  }), [{ product_id: 100, quantite: 2 }], {
+    includeProductStock: false,
+    includePlatDuJourRecipes: false,
+  });
+
+  assert.deepEqual([...needs.entries()], []);
 });
 
 test('la création de recette déduit les quantités demandées du stock cuisine', async () => {

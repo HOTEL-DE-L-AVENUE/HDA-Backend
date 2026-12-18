@@ -1,7 +1,7 @@
 // controllers/stockController.js
 const stock = require('../models/stockModel');
 const restaurant = require('../models/restaurantModel');
-const { withTransaction } = require('../config/db');
+const { pool, withTransaction } = require('../config/db');
 const { createCrudController } = require('./controllerFactory');
 const ApiError = require('../utils/ApiError');
 const { ok, created } = require('../utils/apiResponse');
@@ -397,6 +397,176 @@ async function produceRestaurantProductHandler(req, res) {
   return created(res, result);
 }
 
+async function getPlatDuJourProductsHandler(_req, res) {
+  await restaurant.ensureRestaurantSchema();
+  const [products] = await pool.query(
+    `SELECT p.id, p.code, p.nom, p.unite, p.prix_achat, p.prix_vente, p.category_id, p.type_produit, p.actif,
+            p.afficher_dans_bar, p.envoyer_en_cuisine, c.nom AS category_nom
+       FROM products p
+       JOIN categories c ON c.id = p.category_id
+      WHERE p.source_module = 'RESTAURANT'
+        AND p.type_produit = 'PRODUIT_FINI'
+        AND LOWER(TRIM(c.nom)) = 'plat du jour'
+      ORDER BY p.nom, p.id`
+  );
+  return ok(res, products);
+}
+
+async function getPlatDuJourIngredientsHandler(_req, res) {
+  await restaurant.ensureRestaurantSchema();
+  const rows = await stock.stockOverview();
+  return ok(res, rows.filter((item) => (
+    Number(item.location_id) === 9
+    && String(item.categorie || '').trim().toLocaleLowerCase() !== 'plat du jour'
+  )).map((item) => ({
+    id: Number(item.ingredient_id || item.product_id || 0),
+    stock_key: item.item_type === 'PRODUCT' && item.product_id
+      ? `PROD-${Number(item.product_id)}-9`
+      : item.cle,
+    nom: item.nom,
+    code: item.code || null,
+    unite: item.unite || 'unités',
+    prix_achat: Number(item.prix_achat || 0),
+    quantite_stock: Number(item.quantite || 0),
+    emplacement: item.emplacement,
+    location_id: 9,
+    categorie: item.categorie || null,
+  })));
+}
+
+async function getPlatDuJourUnitsHandler(_req, res) {
+  const [units] = await pool.query('SELECT id, code, nom FROM units ORDER BY nom, id');
+  return ok(res, units);
+}
+
+async function getPlatDuJourNextCodeHandler(_req, res) {
+  const restaurantController = require('./restaurantController');
+  return ok(res, { code: await restaurantController.nextRestaurantProductCode() });
+}
+
+async function getPlatDuJourRecipeHandler(req, res) {
+  const productId = Number(req.params.id);
+  if (!Number.isInteger(productId) || productId <= 0) throw ApiError.badRequest('Plat du jour invalide.');
+  const [[product]] = await pool.query(
+    `SELECT p.id FROM products p JOIN categories c ON c.id = p.category_id
+      WHERE p.id = ? AND p.source_module = 'RESTAURANT'
+        AND LOWER(TRIM(c.nom)) = 'plat du jour'`,
+    [productId]
+  );
+  if (!product) throw ApiError.notFound('Plat du jour introuvable.');
+  const restaurantController = require('./restaurantController');
+  return restaurantController.getRestaurantProductRecipeHandler(req, res);
+}
+
+async function savePlatDuJourProductHandler(req, res) {
+  await restaurant.ensureRestaurantSchema();
+  const productId = Number(req.params.id);
+  const name = String(req.body?.nom || '').trim();
+  const price = Number(req.body?.prix_vente);
+  const ingredients = req.body?.ingredients;
+  if (!Number.isInteger(productId) || productId <= 0) throw ApiError.badRequest('Plat du jour invalide.');
+  if (!name) throw ApiError.badRequest('Le nom du plat est obligatoire.');
+  if (!Number.isFinite(price) || price < 0) throw ApiError.badRequest('Le prix de vente doit être positif ou nul.');
+  if (!Array.isArray(ingredients) || ingredients.length === 0) throw ApiError.badRequest('Ajoutez au moins un ingrédient à la recette.');
+
+  const product = await withTransaction(async (conn) => {
+    const [[current]] = await conn.query(
+      `SELECT p.id FROM products p JOIN categories c ON c.id = p.category_id
+        WHERE p.id = ? AND p.source_module = 'RESTAURANT'
+          AND LOWER(TRIM(c.nom)) = 'plat du jour' FOR UPDATE`,
+      [productId]
+    );
+    if (!current) throw ApiError.notFound('Plat du jour introuvable.');
+    await conn.query(
+      `UPDATE products SET nom = ?, prix_vente = ?, actif = ?, afficher_dans_bar = 1, envoyer_en_cuisine = 0
+        WHERE id = ?`,
+      [name, price, req.body?.actif === false || Number(req.body?.actif) === 0 ? 0 : 1, productId]
+    );
+    const restaurantController = require('./restaurantController');
+    await restaurantController.saveRestaurantProductRecipe(conn, productId, name, ingredients, {
+      userId: Number(req.user?.id_admin || req.user?.id) || null,
+    });
+    const [[saved]] = await conn.query(
+      `SELECT p.id, p.code, p.nom, p.unite, p.prix_achat, p.prix_vente, p.category_id, p.type_produit, p.actif,
+              p.afficher_dans_bar, p.envoyer_en_cuisine, c.nom AS category_nom
+         FROM products p JOIN categories c ON c.id = p.category_id
+        WHERE p.id = ?`,
+      [productId]
+    );
+    return saved;
+  });
+  return ok(res, product);
+}
+
+async function createPlatDuJourProductHandler(req, res) {
+  await restaurant.ensureRestaurantSchema();
+  const name = String(req.body?.nom || '').trim();
+  const code = String(req.body?.code || '').trim();
+  const unit = String(req.body?.unite || '').trim();
+  const price = Number(req.body?.prix_vente);
+  const ingredients = req.body?.ingredients;
+  if (!name || !code || !unit) throw ApiError.badRequest('Le nom, le code et l’unité du plat sont obligatoires.');
+  if (!Number.isFinite(price) || price < 0) throw ApiError.badRequest('Le prix de vente doit être positif ou nul.');
+  if (!Array.isArray(ingredients) || ingredients.length === 0) throw ApiError.badRequest('Ajoutez au moins un ingrédient à la recette.');
+
+  const product = await withTransaction(async (conn) => {
+    const [[existing]] = await conn.query(
+      `SELECT p.id FROM products p JOIN categories c ON c.id = p.category_id
+        WHERE LOWER(TRIM(p.nom)) = LOWER(TRIM(?)) AND LOWER(TRIM(c.nom)) = 'plat du jour' LIMIT 1 FOR UPDATE`,
+      [name]
+    );
+    if (existing) throw ApiError.conflict(`Un plat du jour nommé « ${name} » existe déjà.`);
+    const [[duplicateCode]] = await conn.query('SELECT id FROM products WHERE code = ? LIMIT 1 FOR UPDATE', [code]);
+    if (duplicateCode) throw ApiError.conflict(`Le code produit « ${code} » est déjà utilisé.`);
+
+    const [[category]] = await conn.query(
+      "SELECT id FROM categories WHERE LOWER(TRIM(nom)) = 'plat du jour' ORDER BY id LIMIT 1 FOR UPDATE"
+    );
+    let categoryId = Number(category?.id);
+    if (!categoryId) {
+      const [createdCategory] = await conn.query('INSERT INTO categories (nom) VALUES (?)', ['Plat du jour']);
+      categoryId = Number(createdCategory.insertId);
+    }
+
+    const [createdProduct] = await conn.query(
+      `INSERT INTO products
+         (category_id, code, nom, unite, prix_achat, prix_vente, actif, type_produit,
+          source_module, afficher_dans_bar, envoyer_en_cuisine)
+       VALUES (?, ?, ?, ?, 0, ?, 1, 'PRODUIT_FINI', 'RESTAURANT', 1, 0)`,
+      [categoryId, code, name, unit, price]
+    );
+    const productId = Number(createdProduct.insertId);
+    const restaurantController = require('./restaurantController');
+    await restaurantController.saveRestaurantProductRecipe(conn, productId, name, ingredients, {
+      userId: Number(req.user?.id_admin || req.user?.id) || null,
+    });
+    const [[saved]] = await conn.query(
+      `SELECT p.id, p.code, p.nom, p.unite, p.prix_achat, p.prix_vente, p.category_id, p.type_produit, p.actif,
+              p.afficher_dans_bar, p.envoyer_en_cuisine, c.nom AS category_nom
+         FROM products p JOIN categories c ON c.id = p.category_id
+        WHERE p.id = ?`,
+      [productId]
+    );
+    return saved;
+  });
+  return created(res, product);
+}
+
+async function deletePlatDuJourProductHandler(req, res) {
+  await restaurant.ensureRestaurantSchema();
+  const productId = Number(req.params.id);
+  if (!Number.isInteger(productId) || productId <= 0) throw ApiError.badRequest('Plat du jour invalide.');
+  const [[product]] = await pool.query(
+    `SELECT p.id FROM products p JOIN categories c ON c.id = p.category_id
+      WHERE p.id = ? AND p.source_module = 'RESTAURANT'
+        AND LOWER(TRIM(c.nom)) = 'plat du jour'`,
+    [productId]
+  );
+  if (!product) throw ApiError.notFound('Plat du jour introuvable.');
+  const restaurantController = require('./restaurantController');
+  return restaurantController.productsCrud.remove(req, res);
+}
+
 async function receiveCentralStockHandler(req, res) {
   await restaurant.ensureRestaurantSchema();
   const userId = req.user?.id_admin || req.user?.id || null;
@@ -742,6 +912,14 @@ module.exports = {
   createStockTransferHandler,
   listCentralDepotItemsHandler,
   produceRestaurantProductHandler,
+  getPlatDuJourProductsHandler,
+  getPlatDuJourIngredientsHandler,
+  getPlatDuJourUnitsHandler,
+  getPlatDuJourNextCodeHandler,
+  getPlatDuJourRecipeHandler,
+  createPlatDuJourProductHandler,
+  savePlatDuJourProductHandler,
+  deletePlatDuJourProductHandler,
   updateCentralDepotItemHandler,
   deleteCentralDepotItemHandler,
   receiveCentralStockHandler,
