@@ -12,7 +12,7 @@ class SeedStockLocation {
   getItems() {
     return [
       { id: 1, nom: 'Hébergement' },
-      { id: 2, nom: 'Quintana SKY' },
+      { id: 2, nom: 'Alcool & Rooftop' },
       { id: 3, nom: 'Bar & Lounge' },
       { id: 4, nom: 'Casino' },
       { id: 8, nom: 'Cuisine RDC' },

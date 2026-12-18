@@ -2247,6 +2247,35 @@ async function findOrCreateTransferProduct(conn, item) {
   return Number(created.insertId);
 }
 
+async function findOrCreateTransferRestaurantProduct(conn, item) {
+  const [[existing]] = await conn.query(
+    `SELECT id FROM products
+      WHERE LOWER(TRIM(nom)) = LOWER(TRIM(?))
+        AND COALESCE(unite, '') = COALESCE(?, '')
+        AND source_module = 'RESTAURANT'
+        AND type_produit = 'PRODUIT_FINI'
+        AND actif = 1
+      ORDER BY id LIMIT 1 FOR UPDATE`,
+    [item.nom, item.unite || null]
+  );
+  if (existing) return Number(existing.id);
+
+  const [[category]] = item.categorie
+    ? await conn.query(
+      'SELECT id FROM categories WHERE LOWER(TRIM(nom)) = LOWER(TRIM(?)) ORDER BY id LIMIT 1',
+      [item.categorie]
+    )
+    : [[null]];
+  const code = `TRF-${Date.now()}-${Math.floor(Math.random() * 100000)}`;
+  const [created] = await conn.query(
+    `INSERT INTO products
+      (category_id, code, nom, unite, prix_achat, prix_vente, actif, type_produit, source_module, description)
+     VALUES (?, ?, ?, ?, ?, ?, 1, 'PRODUIT_FINI', 'RESTAURANT', ?)`,
+    [category?.id || null, code, item.nom, item.unite || 'unités', item.prix_achat || 0, item.prix_vente || 0, item.description || null]
+  );
+  return Number(created.insertId);
+}
+
 async function updateStockTransferRequest(requestId, payload = {}) {
   const id = Number(requestId);
   const quantity = Number(payload.quantite);
@@ -2315,6 +2344,7 @@ async function reviewStockTransferRequest(requestId, approve, reviewerId, commen
       const kitchenLocations = [2, 7, 8, 9];
       const destinationIsKitchen = kitchenLocations.includes(destinationId);
       const destinationIsBar = [3, 6].includes(destinationId);
+      const destinationIsRestaurantMenu = destinationId === 2;
       let sourceItem;
       if (request.item_type === 'BAR_PRODUCT') {
         const [[row]] = await conn.query(`SELECT bp.id, bp.nom, bp.prix_achat, bp.prix AS prix_vente, bp.categorie, bp.description, COALESCE(bs.unite, 'unités') AS unite FROM bar_products bp LEFT JOIN bar_stock bs ON bs.product_id = bp.id WHERE bp.id = ? FOR UPDATE`, [request.item_id]);
@@ -2333,12 +2363,20 @@ async function reviewStockTransferRequest(requestId, approve, reviewerId, commen
         sourceItem = row;
         await recordIngredientMovement({ ingredientId: request.item_id, locationId: sourceId, ...opts });
       } else {
-        const [[row]] = await conn.query(`SELECT p.id, p.nom, p.unite, p.prix_achat, p.prix_vente, p.type_produit, p.description, c.nom AS categorie FROM products p LEFT JOIN categories c ON c.id = p.category_id WHERE p.id = ? FOR UPDATE`, [request.item_id]);
+        const [[row]] = await conn.query(`SELECT p.id, p.nom, p.unite, p.prix_achat, p.prix_vente, p.type_produit, p.source_module, p.description, c.nom AS categorie FROM products p LEFT JOIN categories c ON c.id = p.category_id WHERE p.id = ? FOR UPDATE`, [request.item_id]);
         if (!row) throw ApiError.notFound('Article introuvable');
         sourceItem = row;
         await recordMovement({ productId: request.item_id, locationId: sourceId, ...opts });
       }
-      if (request.item_type === 'PRODUCT' && !destinationIsBar
+      if (destinationIsRestaurantMenu && request.item_type !== 'INGREDIENT') {
+        const productId = request.item_type === 'PRODUCT'
+          && sourceItem.type_produit === 'PRODUIT_FINI'
+          && sourceItem.source_module === 'RESTAURANT'
+          ? Number(request.item_id)
+          : await findOrCreateTransferRestaurantProduct(conn, sourceItem);
+        await conn.query('INSERT IGNORE INTO stocks (product_id, location_id, quantite, seuil_minimum) VALUES (?, ?, 0, 0)', [productId, destinationId]);
+        await recordMovement({ productId, locationId: destinationId, ...destinationOpts });
+      } else if (request.item_type === 'PRODUCT' && !destinationIsBar
         && (!destinationIsKitchen || (sourceId !== 12 && sourceItem.type_produit === 'PRODUIT_FINI'))) {
         await conn.query('INSERT IGNORE INTO stocks (product_id, location_id, quantite, seuil_minimum) VALUES (?, ?, 0, 0)', [request.item_id, destinationId]);
         await recordMovement({ productId: request.item_id, locationId: destinationId, ...destinationOpts });

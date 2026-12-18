@@ -9,6 +9,7 @@ const {
 function createConnection({
   stockRow = true,
   isRestaurantDish = true,
+  stockLocationId = 2,
   recipeItems = [],
 } = {}) {
   return {
@@ -18,6 +19,8 @@ function createConnection({
           type_produit: isRestaurantDish ? 'PRODUIT_FINI' : 'MATIERE_PREMIERE',
           source_module: isRestaurantDish ? 'RESTAURANT' : 'GENERAL',
           stock_id: stockRow ? 1 : null,
+          stock_location_id: stockRow ? stockLocationId : null,
+          category_key: isRestaurantDish && !stockRow ? 'production' : '',
         }], []];
       }
       if (sql.includes('SELECT ri.ingredient_id')) {
@@ -38,13 +41,21 @@ test('le calcul legacy inclut le plat suivi en stock et les quantités convertie
     }],
   }), [{ product_id: 100, quantite: 2 }]);
 
-  assert.deepEqual([...needs.entries()], [['product:100', 2], ['ingredient:200', 500]]);
+  assert.deepEqual([...needs.entries()], [['product:100', 2], ['recipe:INGREDIENT:200:2', 500]]);
 });
 
 test('sale un produit suivi en stock même sans recette', async () => {
   const needs = await ingredientNeeds(createConnection(), [{ product_id: 100, quantite: 3 }]);
 
   assert.deepEqual([...needs.entries()], [['product:100', 3]]);
+});
+
+test('sale un article transféré au dépôt Alcool & Rooftop (id 2)', async () => {
+  const needs = await ingredientNeeds(createConnection({
+    stockLocationId: 2,
+  }), [{ product_id: 100, quantite: 2 }]);
+
+  assert.deepEqual([...needs.entries()], [['product:100', 2]]);
 });
 
 test('sale crée aussi la sortie du plat fini si sa ligne de stock est absente', async () => {
@@ -58,7 +69,7 @@ test('sale crée aussi la sortie du plat fini si sa ligne de stock est absente',
     }],
   }), [{ product_id: 100, quantite: 1 }]);
 
-  assert.deepEqual([...needs.entries()], [['product:100', 1], ['ingredient:200', 2]]);
+  assert.deepEqual([...needs.entries()], [['product:100', 1], ['recipe:INGREDIENT:200:2', 2]]);
 });
 
 test('un produit non restaurant non suivi en stock reste exclu des sorties', async () => {
@@ -80,7 +91,7 @@ test('identifiants de plat et d’ingrédient identiques restent distincts', asy
     }],
   }), [{ product_id: 100, quantite: 1 }]);
 
-  assert.deepEqual([...needs.entries()], [['product:100', 1], ['ingredient:100', 0.5]]);
+  assert.deepEqual([...needs.entries()], [['product:100', 1], ['recipe:INGREDIENT:100:2', 0.5]]);
 });
 
 test('une commande ne déduit pas une seconde fois les ingrédients déjà sortis à la création de la recette', async () => {
@@ -174,6 +185,12 @@ function createOrderStockConnection({ recipeItems, quantities }) {
       if (sql.includes('SELECT ri.ingredient_id')) {
         return [recipeItems, []];
       }
+      if (sql.includes('SELECT quantite FROM restaurant_ingredient_stocks')) {
+        return [[{ quantite: quantities[Number(params[0])] ?? 0 }], []];
+      }
+      if (sql.includes('SELECT id, nom FROM restaurant_ingredients')) {
+        return [[{ id: Number(params[0]), nom: 'Farine' }], []];
+      }
       if (sql.includes('SELECT i.nom AS ingredient_nom')) {
         const ingredientId = Number(params[1]);
         const ingredient = recipeItems.find((item) => Number(item.ingredient_id) === ingredientId);
@@ -198,6 +215,9 @@ function createOrderStockConnection({ recipeItems, quantities }) {
       if (sql.includes('INSERT INTO restaurant_ingredient_stock_movements')) {
         movements.push(params);
         return [{ insertId: movements.length }, []];
+      }
+      if (sql.includes('SELECT * FROM restaurant_ingredient_stock_movements')) {
+        return [[], []];
       }
       throw new Error(`Unexpected query in order stock test: ${sql}`);
     },

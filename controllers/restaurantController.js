@@ -1479,8 +1479,11 @@ async function menuHandler(req, res) {
   const [rows] = await pool.query(
     `SELECT p.*, c.nom AS category_nom,
             COALESCE(
-              (SELECT rooftop.quantite FROM stocks rooftop
-                WHERE rooftop.product_id = p.id AND rooftop.location_id = 11 LIMIT 1),
+              (SELECT service_stock.quantite FROM stocks service_stock
+                WHERE service_stock.product_id = p.id AND service_stock.location_id IN (2, 11)
+                ORDER BY CASE WHEN service_stock.quantite > 0 THEN 0 ELSE 1 END,
+                         CASE WHEN service_stock.location_id = 2 THEN 0 ELSE 1 END
+                LIMIT 1),
               CASE WHEN LOWER(TRIM(COALESCE(c.nom, ''))) = 'production'
                 THEN (SELECT production.quantite FROM stocks production
                        WHERE production.product_id = p.id AND production.location_id = 12 LIMIT 1)
@@ -1496,7 +1499,10 @@ async function menuHandler(req, res) {
             SELECT 1
               FROM stocks s
              WHERE s.product_id = p.id
-               AND s.location_id = 11
+               AND (
+                 s.location_id = 11
+                 OR (s.location_id = 2 AND p.source_module = 'RESTAURANT' AND p.type_produit = 'PRODUIT_FINI')
+               )
                AND s.quantite > 0
           )
         )

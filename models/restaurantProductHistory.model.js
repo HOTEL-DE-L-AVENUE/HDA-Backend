@@ -42,12 +42,27 @@ async function getProductHistory({ dateFrom, dateTo, productName } = {}) {
       COALESCE(oi.source_product_id, oi.product_id) AS product_id,
       COALESCE(oi.product_nom, p.nom, bp.nom, CONCAT('Produit #', oi.product_id)) AS produit,
       COALESCE(c.nom, bp.categorie, 'Autre') AS categorie,
+      GROUP_CONCAT(DISTINCT COALESCE(payment_modes.modes_paiement, o.moyen_paiement_prevu, 'INCONNU')
+                   ORDER BY COALESCE(payment_modes.modes_paiement, o.moyen_paiement_prevu, 'INCONNU')
+                   SEPARATOR ', ') AS modes_paiement,
       SUM(oi.quantite) AS quantite_totale,
       SUM(oi.quantite * oi.prix_unitaire) AS montant_total,
       COUNT(DISTINCT o.id) AS nb_commandes
     FROM order_items oi
     INNER JOIN orders o ON o.id = oi.order_id
     LEFT JOIN restaurant_sale_hidden_orders hidden ON hidden.order_id = o.id
+    LEFT JOIN (
+      SELECT payment.order_id,
+             GROUP_CONCAT(DISTINCT payment.moyen_paiement ORDER BY payment.moyen_paiement SEPARATOR ', ') AS modes_paiement
+        FROM payments payment
+       WHERE payment.montant > 0
+         AND payment.reversal_of_payment_id IS NULL
+         AND NOT EXISTS (
+           SELECT 1 FROM payments reversal
+            WHERE reversal.reversal_of_payment_id = payment.id
+         )
+       GROUP BY payment.order_id
+    ) payment_modes ON payment_modes.order_id = o.id
     LEFT JOIN products p ON p.id = oi.product_id
     LEFT JOIN categories c ON c.id = p.category_id
     LEFT JOIN bar_products bp ON bp.id = oi.source_product_id AND oi.source_module = 'BAR'
@@ -69,6 +84,7 @@ async function getProductHistory({ dateFrom, dateTo, productName } = {}) {
     product_id: Number(row.product_id),
     produit: row.produit,
     categorie: row.categorie,
+    modes_paiement: row.modes_paiement || 'INCONNU',
     quantite_totale: Number(row.quantite_totale || 0),
     montant_total: Number(row.montant_total || 0),
     nb_commandes: Number(row.nb_commandes || 0),
