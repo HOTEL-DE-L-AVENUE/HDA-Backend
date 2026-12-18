@@ -323,11 +323,7 @@ async function createInventoryHandler(req, res) {
 }
 
 async function dailyFridgeInventoryHandler(req, res) {
-  const date = String(req.query.date || '');
-  if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) {
-    throw ApiError.badRequest('La date de l’inventaire est invalide');
-  }
-  return ok(res, await stock.getDailyFridgeInventory(date));
+  return ok(res, await stock.getDailyFridgeInventory());
 }
 
 async function listInventoriesHandler(req, res) {

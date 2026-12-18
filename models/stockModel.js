@@ -1565,62 +1565,61 @@ async function createInventory(cle, payload = {}, userId = null) {
   });
 }
 
-async function getDailyFridgeInventory(date) {
+async function getDailyFridgeInventory() {
   const [rows] = await pool.query(
     `SELECT CONCAT('STK-', s.id) AS cle, s.product_id, s.location_id,
             p.nom, p.unite, s.quantite AS stock_actuel,
+            COALESCE(inv.stock_reel, s.quantite) AS stock_theorique,
             COALESCE(SUM(CASE
-              WHEN DATE(COALESCE(m.date_operation, m.created_at)) >= ? THEN
-                CASE WHEN m.type_mouvement = 'ENTREE' THEN m.quantite
-                     WHEN m.type_mouvement = 'SORTIE' THEN -m.quantite
-                     WHEN m.type_mouvement = 'AJUSTEMENT' THEN m.quantite
-                     ELSE 0 END
+              WHEN m.source_module = 'VENTE_BAR_FRIGO' AND m.type_mouvement = 'SORTIE' THEN m.quantite
               ELSE 0
-            END), 0) AS mouvements_depuis_debut,
+            END), 0) AS ventes_depuis_comptage,
             COALESCE(SUM(CASE
-              WHEN DATE(COALESCE(m.date_operation, m.created_at)) = ? THEN
-                CASE WHEN m.type_mouvement = 'ENTREE' THEN m.quantite
-                     WHEN m.type_mouvement = 'SORTIE' THEN -m.quantite
-                     WHEN m.type_mouvement = 'AJUSTEMENT' THEN m.quantite
-                     ELSE 0 END
+              WHEN m.source_module IN ('TRANSFERT', 'TRANSFERT_APPROUVE') AND m.type_mouvement = 'ENTREE' THEN m.quantite
               ELSE 0
-            END), 0) AS mouvements_jour,
-            COALESCE(SUM(CASE
-              WHEN m.source_module = 'VENTE_BAR_FRIGO'
-                AND DATE(COALESCE(m.date_operation, m.created_at)) = ?
-                AND m.type_mouvement = 'SORTIE' THEN m.quantite
-              ELSE 0
-            END), 0) AS ventes_jour,
-            COALESCE(SUM(CASE
-              WHEN m.source_module IN ('TRANSFERT', 'TRANSFERT_APPROUVE')
-                AND DATE(COALESCE(m.date_operation, m.created_at)) = ?
-                AND m.type_mouvement = 'ENTREE' THEN m.quantite
-              ELSE 0
-            END), 0) AS transferts_jour
+            END), 0) AS transferts_depuis_comptage,
+            CASE WHEN inv.id IS NULL THEN s.quantite
+                 ELSE inv.stock_reel + COALESCE(SUM(CASE
+                   WHEN m.type_mouvement = 'ENTREE' THEN m.quantite
+                   WHEN m.type_mouvement = 'SORTIE' THEN -m.quantite
+                   WHEN m.type_mouvement = 'AJUSTEMENT' THEN m.quantite
+                   ELSE 0
+                 END), 0)
+            END AS reste_prevu
        FROM stocks s
        JOIN products p ON p.id = s.product_id
+       LEFT JOIN (
+         SELECT inv.*
+           FROM stock_inventories inv
+           JOIN (
+             SELECT product_id, location_id, MAX(id) AS id
+               FROM stock_inventories
+              WHERE item_type = 'PRODUCT'
+              GROUP BY product_id, location_id
+           ) latest ON latest.id = inv.id
+       ) inv ON inv.product_id = s.product_id AND inv.location_id = s.location_id
        LEFT JOIN stock_movements m
          ON m.product_id = s.product_id
         AND m.location_id = s.location_id
+        AND (inv.id IS NULL OR m.created_at > inv.created_at
+             OR (m.created_at = inv.created_at AND m.id > COALESCE(inv.movement_id, 0)))
       WHERE s.location_id IN (10, 11) AND p.actif = 1
-      GROUP BY s.id, s.product_id, s.location_id, p.nom, p.unite, s.quantite
+      GROUP BY s.id, s.product_id, s.location_id, p.nom, p.unite, s.quantite,
+               inv.id, inv.stock_reel
       ORDER BY s.location_id, p.nom`,
-    [date, date, date, date]
+    []
   );
   return rows.map((row) => {
-    const current = Number(row.stock_actuel || 0);
-    const sales = Number(row.ventes_jour || 0);
-    const opening = current - Number(row.mouvements_depuis_debut || 0);
     return {
       cle: row.cle,
       product_id: Number(row.product_id),
       location_id: Number(row.location_id),
       nom: row.nom,
       unite: row.unite,
-      stock_theorique: opening,
-      ventes_jour: sales,
-      transferts_jour: Number(row.transferts_jour || 0),
-      reste_prevu: opening + Number(row.mouvements_jour || 0),
+      stock_theorique: Number(row.stock_theorique || 0),
+      ventes_depuis_comptage: Number(row.ventes_depuis_comptage || 0),
+      transferts_depuis_comptage: Number(row.transferts_depuis_comptage || 0),
+      reste_prevu: Number(row.reste_prevu || 0),
     };
   });
 }
