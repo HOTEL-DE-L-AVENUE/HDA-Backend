@@ -560,12 +560,25 @@ async function getBarOrderPaymentsHandler(req, res) {
     throw ApiError.badRequest('Identifiant de commande invalide.');
   }
   const payments = await getBarOrderPaymentHistory(orderId);
+  const role = String(req.user?.role || '').toLowerCase();
+  let activeSession = null;
+  const userId = Number(req.user?.id_admin ?? req.user?.id);
+  if (['caisse', 'caissier'].includes(role) && userId > 0) {
+    const { pool } = require('../config/db');
+    const [[session]] = await pool.query(
+      `SELECT id, user_id, fermeture_at FROM bar_sessions
+       WHERE user_id = ? AND fermeture_at IS NULL
+       ORDER BY ouverture_at DESC LIMIT 1`,
+      [userId]
+    );
+    activeSession = session || null;
+  }
   return ok(res, payments.map((payment) => ({
     ...payment,
     can_correct: Number(payment.montant) > 0
       && !payment.is_reversed
       && !payment.reversal_of_payment_id
-      && canCorrectBarOrderPayment(payment, req.user),
+      && canCorrectBarOrderPayment(payment, req.user, activeSession),
   })));
 }
 
@@ -593,6 +606,7 @@ async function correctBarOrderPaymentHandler(req, res) {
     paymentId,
     method: req.body?.moyen_paiement,
     reason: req.body?.motif,
+    creditPerson: req.body?.credit_person,
     user: req.user,
   });
   return created(res, result);

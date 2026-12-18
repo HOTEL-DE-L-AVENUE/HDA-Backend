@@ -69,6 +69,7 @@ async function ensureRestaurantSchema() {
         ['reversal_of_payment_id', 'BIGINT UNSIGNED NULL'],
         ['correction_of_payment_id', 'BIGINT UNSIGNED NULL'],
         ['correction_reason', 'VARCHAR(500) NULL'],
+        ['credit_person', 'VARCHAR(255) NULL'],
       ];
       for (const [name, definition] of paymentAuditColumns) {
         if (!paymentColumns.some((column) => column.Field === name)) {
@@ -1129,7 +1130,8 @@ async function orderWithItems(orderId) {
     [orderId, orderId]
   );
   const [orderPayments] = await pool.query(
-    `SELECT payment.id, payment.moyen_paiement, payment.montant
+    `SELECT payment.id, payment.moyen_paiement, payment.credit_person,
+            payment.montant, payment.date_paiement
        FROM payments payment
       WHERE payment.order_id = ?
         AND payment.montant > 0
@@ -1151,7 +1153,9 @@ async function orderWithItems(orderId) {
     payments: orderPayments.map((payment) => ({
       id: Number(payment.id),
       moyen_paiement: payment.moyen_paiement,
+      credit_person: payment.credit_person || null,
       montant: Number(payment.montant),
+      date_paiement: payment.date_paiement,
     })),
     items,
   };

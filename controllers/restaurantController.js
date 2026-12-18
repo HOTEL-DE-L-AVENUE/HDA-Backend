@@ -1669,7 +1669,7 @@ async function historyTotalHandler(req, res) {
   const [payments] = await pool.query(
     `SELECT p.id AS payment_id, p.order_id,
             COALESCE(p.date_paiement, o.created_at) AS date_paiement,
-            p.montant, p.moyen_paiement, t.numero AS table_numero, o.location_type,
+            p.montant, p.moyen_paiement, p.credit_person, t.numero AS table_numero, o.location_type,
             p.payment_group_id, p.reversal_of_payment_id, p.correction_of_payment_id, p.correction_reason,
             p.created_by, p.cashier_session_id,
             EXISTS(SELECT 1 FROM payments reversed WHERE reversed.reversal_of_payment_id = p.id) AS is_reversed
@@ -1808,9 +1808,9 @@ async function processPaymentHandler(req, res) {
     for (const paymentItem of normalized.payments) {
       const [payment] = await conn.query(
         `INSERT INTO payments
-          (order_id, moyen_paiement, montant, date_paiement, created_by, cashier_session_id, payment_group_id)
-         VALUES (?, ?, ?, NOW(), ?, ?, ?)`,
-        [order_id, paymentItem.moyen_paiement, paymentItem.montant, actorId, activeSessionId, paymentGroupId]
+          (order_id, moyen_paiement, credit_person, montant, date_paiement, created_by, cashier_session_id, payment_group_id)
+         VALUES (?, ?, ?, ?, NOW(), ?, ?, ?)`,
+        [order_id, paymentItem.moyen_paiement, paymentItem.credit_person, paymentItem.montant, actorId, activeSessionId, paymentGroupId]
       );
       paymentIds.push(payment.insertId);
       if (paymentGroupId === null) {
@@ -1856,7 +1856,7 @@ async function correctPaymentHandler(req, res) {
   const role = String(req.user?.role || '').toLowerCase();
   const result = await withTransaction(async (conn) => {
     const [[payment]] = await conn.query(
-      `SELECT p.id, p.order_id, p.moyen_paiement, p.montant, p.created_by, p.cashier_session_id,
+      `SELECT p.id, p.order_id, p.moyen_paiement, p.credit_person, p.montant, p.created_by, p.cashier_session_id,
               p.reversal_of_payment_id, o.montant_total, o.table_id
          FROM payments p
          JOIN orders o ON o.id = p.order_id
@@ -1892,6 +1892,7 @@ async function correctPaymentHandler(req, res) {
         payment,
         method: req.body?.moyen_paiement,
         reason: req.body?.motif,
+        creditPerson: req.body?.credit_person,
         user: req.user,
         activeSession,
       });
@@ -1902,12 +1903,13 @@ async function correctPaymentHandler(req, res) {
 
     const [reversal] = await conn.query(
       `INSERT INTO payments
-        (order_id, moyen_paiement, montant, date_paiement, created_by, cashier_session_id,
+        (order_id, moyen_paiement, credit_person, montant, date_paiement, created_by, cashier_session_id,
          reversal_of_payment_id, correction_reason, payment_group_id)
-       VALUES (?, ?, ?, NOW(), ?, ?, ?, ?, NULL)`,
+       VALUES (?, ?, ?, ?, NOW(), ?, ?, ?, ?, NULL)`,
       [
         payment.order_id,
         payment.moyen_paiement,
+        payment.credit_person,
         -Number(payment.montant),
         actorId,
         activeSession?.id || null,
@@ -1919,12 +1921,13 @@ async function correctPaymentHandler(req, res) {
     await conn.query('UPDATE payments SET payment_group_id = ? WHERE id = ?', [correctionGroupId, correctionGroupId]);
     const [replacement] = await conn.query(
       `INSERT INTO payments
-        (order_id, moyen_paiement, montant, date_paiement, created_by, cashier_session_id,
+        (order_id, moyen_paiement, credit_person, montant, date_paiement, created_by, cashier_session_id,
          correction_of_payment_id, correction_reason, payment_group_id)
-       VALUES (?, ?, ?, NOW(), ?, ?, ?, ?, ?)`,
+       VALUES (?, ?, ?, ?, NOW(), ?, ?, ?, ?, ?)`,
       [
         payment.order_id,
         correction.moyen_paiement,
+        correction.credit_person,
         Number(payment.montant),
         actorId,
         activeSession?.id || null,
