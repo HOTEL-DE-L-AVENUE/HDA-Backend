@@ -1,6 +1,10 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { ensurePurchaseCreatedAtSchema, normalizeHistoricalBarLabels } = require('../services/databaseMigrations');
+const {
+  ensurePurchaseCreatedAtSchema,
+  normalizeHistoricalBarLabels,
+  ensureCuisineRoleSchema,
+} = require('../services/databaseMigrations');
 
 test('purchase timestamp migration adds the column and restores dates from stock receipts', async () => {
   const statements = [];
@@ -68,4 +72,24 @@ test('bar history migration skips missing tables', async () => {
     "SHOW TABLES LIKE 'financial_transactions'",
     "SHOW TABLES LIKE 'bar_products'",
   ]);
+});
+
+test('role schema migration adds cuisine while preserving current and supported roles', async () => {
+  const statements = [];
+  const database = {
+    query: async (sql) => {
+      statements.push(sql);
+      if (sql.startsWith('SHOW COLUMNS')) return [[{ Type: "enum('admin','manager')" }], []];
+      if (sql.startsWith('SELECT DISTINCT role')) return [[{ role: 'admin' }, { role: '' }], []];
+      return [{ affectedRows: 1 }, []];
+    },
+  };
+
+  await ensureCuisineRoleSchema(database);
+
+  const alter = statements.find((sql) => sql.startsWith('ALTER TABLE users'));
+  assert.match(alter, /'cuisine'/);
+  assert.match(alter, /'admin'/);
+  assert.match(alter, /'manager'/);
+  assert.match(alter, /'stock_manager'/);
 });

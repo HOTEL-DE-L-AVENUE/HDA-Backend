@@ -461,6 +461,7 @@ async function ingredientNeeds(conn, items, {
   includeProductStock = true,
   includeRecipeIngredients = true,
   includeProductionRecipes = true,
+  includePlatDuJourRecipes = true,
   ingredientDetails,
 } = {}) {
   const needs = new Map();
@@ -493,13 +494,15 @@ async function ingredientNeeds(conn, items, {
                 LOWER(TRIM(COALESCE(c.nom, ''))) AS category_key,
                 s.id AS stock_id, s.location_id AS stock_location_id, s.quantite AS stock_quantity
            FROM products p
-           LEFT JOIN stocks s ON s.product_id = p.id AND s.location_id IN (2, 11, 12)
+           LEFT JOIN stocks s ON s.product_id = p.id AND s.location_id IN (2, 9, 11, 12)
            LEFT JOIN categories c ON c.id = p.category_id
           WHERE p.id = ?
-          ORDER BY CASE WHEN s.location_id IN (2, 11) AND s.quantite >= ? THEN 0 ELSE 1 END,
-                   CASE WHEN s.location_id = 2 THEN 0 WHEN s.location_id = 11 THEN 1
-                        WHEN s.location_id = 12 AND LOWER(TRIM(COALESCE(c.nom, ''))) = 'production' THEN 2
-                        ELSE 3 END,
+          ORDER BY CASE WHEN s.location_id IN (2, 9, 11, 12) AND s.quantite >= ? THEN 0 ELSE 1 END,
+                   CASE WHEN LOWER(TRIM(COALESCE(c.nom, ''))) = 'plat du jour' AND s.location_id = 9 THEN 0
+                        WHEN LOWER(TRIM(COALESCE(c.nom, ''))) = 'plat du jour' AND s.location_id = 12 THEN 1
+                        WHEN s.location_id = 2 THEN 2 WHEN s.location_id = 11 THEN 3
+                        WHEN s.location_id = 12 AND LOWER(TRIM(COALESCE(c.nom, ''))) = 'production' THEN 4
+                        ELSE 5 END,
                    CASE WHEN s.quantite > 0 THEN 0 ELSE 1 END,
                    s.quantite DESC
           LIMIT 1`,
@@ -507,7 +510,8 @@ async function ingredientNeeds(conn, items, {
       );
       // Les plats ordinaires sont suivis par leurs ingrédients de recette.
       // Seuls les produits fabriqués ont leur propre stock de produit fini.
-      if (productStock?.category_key === 'production' || [2, 11].includes(Number(productStock?.stock_location_id))) {
+      if (productStock?.category_key === 'production'
+        || [2, 11].includes(Number(productStock?.stock_location_id))) {
         addProduct(productId, quantity, productStock?.stock_location_id, productStock?.nom, productStock?.unite);
       }
     }
@@ -527,8 +531,10 @@ async function ingredientNeeds(conn, items, {
          LEFT JOIN bar_products bp ON i.stock_item_type = 'BAR_PRODUCT' AND bp.id = i.stock_item_id
          LEFT JOIN bar_stock bs ON bs.product_id = bp.id
          LEFT JOIN restaurant_ingredients si ON i.stock_item_type = 'INGREDIENT' AND si.id = i.stock_item_id
-        WHERE r.product_id = ? AND (? = 1 OR COALESCE(pc.nom, '') <> 'Production')`,
-      [productId, includeProductionRecipes ? 1 : 0]
+        WHERE r.product_id = ?
+          AND (? = 1 OR COALESCE(pc.nom, '') <> 'Production')
+          AND (? = 1 OR LOWER(TRIM(COALESCE(pc.nom, ''))) <> 'plat du jour')`,
+      [productId, includeProductionRecipes ? 1 : 0, includePlatDuJourRecipes ? 1 : 0]
     );
     if (recipeItems.length) {
       recipeItems.forEach((ri) => {
@@ -682,8 +688,9 @@ async function syncOrderIngredients(conn, {
   includeProductStock = true,
   includeRecipeIngredients = true,
   includeProductionRecipes = true,
+  includePlatDuJourRecipes = false,
 }) {
-  const needsOptions = { includeProductStock, includeRecipeIngredients, includeProductionRecipes };
+  const needsOptions = { includeProductStock, includeRecipeIngredients, includeProductionRecipes, includePlatDuJourRecipes };
   const ingredientDetails = new Map();
   const beforeDetails = new Map();
   const before = await ingredientNeeds(conn, fromItems, { ...needsOptions, ingredientDetails: beforeDetails });

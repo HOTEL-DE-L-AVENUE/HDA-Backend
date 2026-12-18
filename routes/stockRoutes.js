@@ -28,6 +28,15 @@ router.post('/overview/:cle/inventories', managementRoles, ctrl.createInventoryH
 router.get('/inventories', managementRoles, ctrl.listInventoriesHandler);        // GET /api/stock/inventories
 router.get('/central-depots/items', ctrl.listCentralDepotItemsHandler);
 router.post('/production/:productId/batches', managementRoles, ctrl.produceRestaurantProductHandler);
+const platDuJourRoles = requireRole('admin', 'super_admin', 'superadmin', 'super admin', 'cuisine');
+router.get('/plat-du-jour/products', platDuJourRoles, ctrl.getPlatDuJourProductsHandler);
+router.get('/plat-du-jour/ingredients', platDuJourRoles, ctrl.getPlatDuJourIngredientsHandler);
+router.get('/plat-du-jour/units', platDuJourRoles, ctrl.getPlatDuJourUnitsHandler);
+router.get('/plat-du-jour/next-code', platDuJourRoles, ctrl.getPlatDuJourNextCodeHandler);
+router.post('/plat-du-jour/products', platDuJourRoles, ctrl.createPlatDuJourProductHandler);
+router.get('/plat-du-jour/products/:id/recipe', platDuJourRoles, ctrl.getPlatDuJourRecipeHandler);
+router.put('/plat-du-jour/products/:id', platDuJourRoles, ctrl.savePlatDuJourProductHandler);
+router.delete('/plat-du-jour/products/:id', platDuJourRoles, ctrl.deletePlatDuJourProductHandler);
 router.put('/central-depots/items/:itemType/:itemId', managementRoles, ctrl.updateCentralDepotItemHandler);
 router.delete('/central-depots/items/:itemType/:itemId', managementRoles, ctrl.deleteCentralDepotItemHandler);
 router.post('/central-depots/receipts', managementRoles, ctrl.receiveCentralStockHandler);

@@ -54,7 +54,7 @@ async function validateRestaurantMenuItems(conn, items) {
        JOIN categories c ON c.id = p.category_id
       WHERE p.id IN (?) AND p.actif = 1 AND p.type_produit = 'PRODUIT_FINI'
         AND (p.source_module = 'RESTAURANT' OR p.source_module IS NULL)
-        AND UPPER(TRIM(c.nom)) IN ('PIZZA', 'CARTE SELECTIONNER', 'CARTE SELECTIONNEE', 'ACCOMPAGNEMENTS')`,
+        AND UPPER(TRIM(c.nom)) IN ('PIZZA', 'CARTE SELECTIONNER', 'CARTE SELECTIONNEE', 'ACCOMPAGNEMENTS', 'PLAT DU JOUR')`,
     [productIds]
   );
   const validIds = new Set(products.map((product) => Number(product.id)));
@@ -76,6 +76,7 @@ async function syncRestaurantItems(conn, orderId, fromItems, toItems, motif) {
     toItems: after,
     motif,
     includeProductionRecipes: true,
+    includePlatDuJourRecipes: true,
   });
 }
 
