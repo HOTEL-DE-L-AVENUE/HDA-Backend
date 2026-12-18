@@ -15,6 +15,7 @@ async function ensureBarOrderPaymentSchema() {
           id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
           order_id BIGINT UNSIGNED NOT NULL,
           moyen_paiement VARCHAR(30) NOT NULL,
+          credit_person VARCHAR(255) NULL,
           montant DECIMAL(10,2) NOT NULL,
           date_paiement DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
           created_by BIGINT UNSIGNED NULL,
@@ -29,6 +30,11 @@ async function ensureBarOrderPaymentSchema() {
           KEY idx_bar_order_payments_reversal (reversal_of_payment_id)
         ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
       `);
+
+      const [columns] = await pool.query('SHOW COLUMNS FROM bar_order_payments');
+      if (!columns.some((column) => column.Field === 'credit_person')) {
+        await pool.query('ALTER TABLE bar_order_payments ADD COLUMN credit_person VARCHAR(255) NULL AFTER moyen_paiement');
+      }
 
       await pool.query(
         `INSERT INTO bar_order_payments (order_id, moyen_paiement, montant, date_paiement, created_by)
@@ -55,6 +61,7 @@ function mapPayment(row) {
     id: Number(row.id),
     order_id: Number(row.order_id),
     moyen_paiement: row.moyen_paiement,
+    credit_person: row.credit_person || null,
     montant: Number(row.montant),
     date_paiement: row.date_paiement,
     created_by: row.created_by == null ? null : Number(row.created_by),
@@ -170,9 +177,9 @@ async function recordBarOrderPayments({ orderId, payments, user }) {
     for (const payment of normalized.payments) {
       const [result] = await conn.query(
         `INSERT INTO bar_order_payments
-          (order_id, moyen_paiement, montant, date_paiement, created_by, cashier_session_id, payment_group_id)
-         VALUES (?, ?, ?, NOW(), ?, ?, ?)`,
-        [orderId, payment.moyen_paiement, payment.montant, actorId, activeSession?.id || null, paymentGroupId]
+          (order_id, moyen_paiement, credit_person, montant, date_paiement, created_by, cashier_session_id, payment_group_id)
+         VALUES (?, ?, ?, ?, NOW(), ?, ?, ?)`,
+        [orderId, payment.moyen_paiement, payment.credit_person, payment.montant, actorId, activeSession?.id || null, paymentGroupId]
       );
       paymentIds.push(Number(result.insertId));
       if (paymentGroupId === null) {
@@ -228,13 +235,13 @@ async function recordBarOrderPayments({ orderId, payments, user }) {
   });
 }
 
-async function correctBarOrderPayment({ orderId, paymentId, method, reason, user }) {
+async function correctBarOrderPayment({ orderId, paymentId, method, reason, creditPerson, user }) {
   await ensureBarOrderPaymentSchema();
   const actorId = Number(user?.id_admin ?? user?.id) || null;
   const role = String(user?.role || '').toLowerCase();
   return withTransaction(async (conn) => {
     const [[payment]] = await conn.query(
-      `SELECT payment.id, payment.order_id, payment.moyen_paiement, payment.montant,
+      `SELECT payment.id, payment.order_id, payment.moyen_paiement, payment.credit_person, payment.montant,
               payment.created_by, payment.cashier_session_id, payment.reversal_of_payment_id
          FROM bar_order_payments payment
          JOIN bar_orders order_row ON order_row.id = payment.order_id
@@ -261,6 +268,7 @@ async function correctBarOrderPayment({ orderId, paymentId, method, reason, user
         payment,
         method,
         reason,
+        creditPerson,
         user,
         activeSession,
       });
@@ -271,17 +279,17 @@ async function correctBarOrderPayment({ orderId, paymentId, method, reason, user
 
     const [reversal] = await conn.query(
       `INSERT INTO bar_order_payments
-        (order_id, moyen_paiement, montant, date_paiement, created_by, cashier_session_id,
+        (order_id, moyen_paiement, credit_person, montant, date_paiement, created_by, cashier_session_id,
          reversal_of_payment_id, correction_reason)
-       VALUES (?, ?, ?, NOW(), ?, ?, ?, ?)`,
-      [orderId, payment.moyen_paiement, -Number(payment.montant), actorId, activeSession?.id || null, payment.id, correction.motif]
+       VALUES (?, ?, ?, ?, NOW(), ?, ?, ?, ?)`,
+      [orderId, payment.moyen_paiement, payment.credit_person, -Number(payment.montant), actorId, activeSession?.id || null, payment.id, correction.motif]
     );
     const [replacement] = await conn.query(
       `INSERT INTO bar_order_payments
-        (order_id, moyen_paiement, montant, date_paiement, created_by, cashier_session_id,
+        (order_id, moyen_paiement, credit_person, montant, date_paiement, created_by, cashier_session_id,
          correction_of_payment_id, correction_reason, payment_group_id)
-       VALUES (?, ?, ?, NOW(), ?, ?, ?, ?, ?)`,
-      [orderId, correction.moyen_paiement, Number(payment.montant), actorId, activeSession?.id || null, payment.id, correction.motif, reversal.insertId]
+       VALUES (?, ?, ?, ?, NOW(), ?, ?, ?, ?, ?)`,
+      [orderId, correction.moyen_paiement, correction.credit_person, Number(payment.montant), actorId, activeSession?.id || null, payment.id, correction.motif, reversal.insertId]
     );
     await conn.query(
       'UPDATE bar_order_payments SET payment_group_id = ? WHERE id = ?',

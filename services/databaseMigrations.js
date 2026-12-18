@@ -504,6 +504,12 @@ const migrations = [
       `);
     },
   },
+  {
+    id: '20261218_rename_quintana_sky_location',
+    up: async () => {
+      await pool.query("UPDATE stock_locations SET nom = 'Alcool & Rooftop' WHERE id = 2");
+    },
+  },
 ];
 
 async function runDatabaseMigrations() {

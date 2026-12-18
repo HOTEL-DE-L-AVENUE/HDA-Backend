@@ -21,7 +21,12 @@ function normalizeRestaurantPayments(payments, balanceDue) {
     if (!Number.isSafeInteger(amount) || amount <= 0) {
       throw new Error(`Le montant du mode ${method} doit être un nombre entier positif.`);
     }
-    return { moyen_paiement: method, montant: amount };
+    const creditPerson = String(item?.credit_person || '').trim();
+    if (method === 'CREDIT' && !creditPerson) {
+      throw new Error('Le nom de la personne est obligatoire pour un paiement à crédit.');
+    }
+    if (creditPerson.length > 255) throw new Error('Le nom de la personne ne peut pas dépasser 255 caractères.');
+    return { moyen_paiement: method, montant: amount, credit_person: method === 'CREDIT' ? creditPerson : null };
   });
 
   const total = normalized.reduce((sum, item) => sum + item.montant, 0);
@@ -32,9 +37,17 @@ function normalizeRestaurantPayments(payments, balanceDue) {
   return { payments: normalized, total };
 }
 
-function canCorrectRestaurantPayment(payment, user) {
+function canCorrectRestaurantPayment(payment, user, activeSession) {
   const role = String(user?.role || '').toLowerCase();
-  return ['admin', 'caisse', 'caissier'].includes(role);
+  if (['admin', 'manager'].includes(role)) return true;
+  if (!['caisse', 'caissier'].includes(role)) return false;
+  return Boolean(
+    activeSession
+    && !activeSession.fermeture_at
+    && Number(activeSession.user_id) === Number(user?.id_admin)
+    && Number(payment?.created_by) === Number(user?.id_admin)
+    && Number(payment?.cashier_session_id) === Number(activeSession.id),
+  );
 }
 
 function getRestaurantPaymentStatus(currentStatus, balanceAfterPayment) {
@@ -44,9 +57,10 @@ function getRestaurantPaymentStatus(currentStatus, balanceAfterPayment) {
     : String(currentStatus || '').toUpperCase();
 }
 
-function normalizeRestaurantPaymentCorrection({ payment, method, reason, user, activeSession }) {
+function normalizeRestaurantPaymentCorrection({ payment, method, reason, creditPerson, user, activeSession }) {
   const correctionReason = String(reason || '').trim();
   const normalizedMethod = String(method || '').trim().toUpperCase();
+  const normalizedCreditPerson = String(creditPerson || '').trim();
 
   if (!correctionReason) throw new Error('Le motif de correction est obligatoire.');
   if (correctionReason.length > 500) throw new Error('Le motif ne peut pas dépasser 500 caractères.');
@@ -55,11 +69,22 @@ function normalizeRestaurantPaymentCorrection({ payment, method, reason, user, a
     throw new Error('Choisissez un mode différent du mode de paiement actuel.');
   }
 
-  if (!canCorrectRestaurantPayment(payment, user)) {
+  if (!canCorrectRestaurantPayment(payment, user, activeSession)) {
+    if (['caisse', 'caissier'].includes(String(user?.role || '').toLowerCase())) {
+      throw new Error('Une session ouverte de caisse est nécessaire pour corriger ce paiement.');
+    }
     throw new Error('La correction du mode de paiement est réservée à la caisse et à l’administrateur.');
   }
 
-  return { moyen_paiement: normalizedMethod, motif: correctionReason };
+  if (normalizedMethod === 'CREDIT' && !normalizedCreditPerson) {
+    throw new Error('Le nom de la personne est obligatoire pour un paiement à crédit.');
+  }
+  if (normalizedCreditPerson.length > 255) throw new Error('Le nom de la personne ne peut pas dépasser 255 caractères.');
+  return {
+    moyen_paiement: normalizedMethod,
+    credit_person: normalizedMethod === 'CREDIT' ? normalizedCreditPerson : null,
+    motif: correctionReason,
+  };
 }
 
 module.exports = {

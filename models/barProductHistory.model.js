@@ -9,10 +9,23 @@ const barSalesUnionSql = `
   SELECT bt.id AS sale_id, bt.order_id, bt.product_id,
          bt.quantite, bt.prix_unitaire,
          COALESCE(bo.paid_at, bt.created_at) AS sale_at,
+         payment_modes.modes_paiement AS modes_paiement,
          bp.nom COLLATE utf8mb4_unicode_ci AS snapshot_nom,
          bp.categorie COLLATE utf8mb4_unicode_ci AS snapshot_categorie
     FROM bar_transactions bt
     LEFT JOIN bar_orders bo ON bo.id = bt.order_id
+    LEFT JOIN (
+      SELECT payment.order_id,
+             GROUP_CONCAT(DISTINCT payment.moyen_paiement ORDER BY payment.moyen_paiement SEPARATOR ', ') AS modes_paiement
+        FROM bar_order_payments payment
+       WHERE payment.montant > 0
+         AND payment.reversal_of_payment_id IS NULL
+         AND NOT EXISTS (
+           SELECT 1 FROM bar_order_payments reversal
+            WHERE reversal.reversal_of_payment_id = payment.id
+         )
+       GROUP BY payment.order_id
+    ) payment_modes ON payment_modes.order_id = bt.order_id
     LEFT JOIN bar_products bp ON bp.id = bt.product_id
    WHERE (
        (bt.order_id IS NULL AND bt.statut = 'PAYEE')
@@ -37,14 +50,29 @@ const barSalesUnionSql = `
          ), -i.id) AS product_id,
          i.quantite, i.prix AS prix_unitaire,
          COALESCE(bo.paid_at, bo.cloture_at, bo.created_at) AS sale_at,
+         payment_modes.modes_paiement AS modes_paiement,
          i.nom COLLATE utf8mb4_unicode_ci AS snapshot_nom,
          'Bar' COLLATE utf8mb4_unicode_ci AS snapshot_categorie
     FROM bar_order_items i
     JOIN bar_orders bo ON bo.id = i.order_id
+    LEFT JOIN (
+      SELECT payment.order_id,
+             GROUP_CONCAT(DISTINCT payment.moyen_paiement ORDER BY payment.moyen_paiement SEPARATOR ', ') AS modes_paiement
+        FROM bar_order_payments payment
+       WHERE payment.montant > 0
+         AND payment.reversal_of_payment_id IS NULL
+         AND NOT EXISTS (
+           SELECT 1 FROM bar_order_payments reversal
+            WHERE reversal.reversal_of_payment_id = payment.id
+         )
+       GROUP BY payment.order_id
+    ) payment_modes ON payment_modes.order_id = bo.id
    WHERE COALESCE(i.source_module, 'BAR') = 'BAR'
      AND UPPER(COALESCE(bo.statut, '')) IN ('ENCAISSEE', 'CLOTUREE', 'PAYEE')`;
 
 async function ensureProductHistoryExclusions() {
+  const { ensureBarOrderPaymentSchema } = require('./barOrderPayment.model');
+  await ensureBarOrderPaymentSchema();
   await pool.query(`CREATE TABLE IF NOT EXISTS bar_product_history_exclusions (
     product_id BIGINT UNSIGNED NOT NULL,
     sale_date DATE NOT NULL,
@@ -103,6 +131,7 @@ async function getProductHistory({ dateFrom, dateTo, productName } = {}) {
       s.product_id AS product_id,
       COALESCE(bp.nom, s.snapshot_nom, CONCAT('Produit #', s.product_id)) AS produit,
       COALESCE(bp.categorie, s.snapshot_categorie, 'Autre') AS categorie,
+      GROUP_CONCAT(DISTINCT COALESCE(s.modes_paiement, 'INCONNU') SEPARATOR ', ') AS modes_paiement,
       SUM(s.quantite) AS quantite_totale,
       SUM(s.quantite * s.prix_unitaire) AS montant_total,
       COUNT(DISTINCT s.order_id) AS nb_commandes
@@ -137,6 +166,7 @@ async function getProductHistory({ dateFrom, dateTo, productName } = {}) {
     product_id: Number(row.product_id),
     produit: row.produit,
     categorie: row.categorie || 'Autre',
+    modes_paiement: row.modes_paiement || 'INCONNU',
     quantite_totale: Number(row.quantite_totale || 0),
     montant_total: Number(row.montant_total || 0),
     nb_commandes: Number(row.nb_commandes || 0),

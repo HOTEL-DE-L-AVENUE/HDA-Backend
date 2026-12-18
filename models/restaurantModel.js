@@ -69,6 +69,7 @@ async function ensureRestaurantSchema() {
         ['reversal_of_payment_id', 'BIGINT UNSIGNED NULL'],
         ['correction_of_payment_id', 'BIGINT UNSIGNED NULL'],
         ['correction_reason', 'VARCHAR(500) NULL'],
+        ['credit_person', 'VARCHAR(255) NULL'],
       ];
       for (const [name, definition] of paymentAuditColumns) {
         if (!paymentColumns.some((column) => column.Field === name)) {
@@ -492,13 +493,13 @@ async function ingredientNeeds(conn, items, {
                 LOWER(TRIM(COALESCE(c.nom, ''))) AS category_key,
                 s.id AS stock_id, s.location_id AS stock_location_id, s.quantite AS stock_quantity
            FROM products p
-           LEFT JOIN stocks s ON s.product_id = p.id AND s.location_id IN (11, 12)
+           LEFT JOIN stocks s ON s.product_id = p.id AND s.location_id IN (2, 11, 12)
            LEFT JOIN categories c ON c.id = p.category_id
           WHERE p.id = ?
-          ORDER BY CASE WHEN s.location_id = 11 AND s.quantite > 0 THEN 0
-                        WHEN s.location_id = 12 AND LOWER(TRIM(COALESCE(c.nom, ''))) = 'production' THEN 1
-                        ELSE 2 END,
-                   CASE WHEN s.quantite >= ? THEN 0 ELSE 1 END,
+          ORDER BY CASE WHEN s.location_id IN (2, 11) AND s.quantite >= ? THEN 0 ELSE 1 END,
+                   CASE WHEN s.location_id = 2 THEN 0 WHEN s.location_id = 11 THEN 1
+                        WHEN s.location_id = 12 AND LOWER(TRIM(COALESCE(c.nom, ''))) = 'production' THEN 2
+                        ELSE 3 END,
                    CASE WHEN s.quantite > 0 THEN 0 ELSE 1 END,
                    s.quantite DESC
           LIMIT 1`,
@@ -506,7 +507,7 @@ async function ingredientNeeds(conn, items, {
       );
       // Les plats ordinaires sont suivis par leurs ingrédients de recette.
       // Seuls les produits fabriqués ont leur propre stock de produit fini.
-      if (productStock?.category_key === 'production' || Number(productStock?.stock_location_id) === 11) {
+      if (productStock?.category_key === 'production' || [2, 11].includes(Number(productStock?.stock_location_id))) {
         addProduct(productId, quantity, productStock?.stock_location_id, productStock?.nom, productStock?.unite);
       }
     }
@@ -1129,7 +1130,8 @@ async function orderWithItems(orderId) {
     [orderId, orderId]
   );
   const [orderPayments] = await pool.query(
-    `SELECT payment.id, payment.moyen_paiement, payment.montant
+    `SELECT payment.id, payment.moyen_paiement, payment.credit_person,
+            payment.montant, payment.date_paiement
        FROM payments payment
       WHERE payment.order_id = ?
         AND payment.montant > 0
@@ -1151,7 +1153,9 @@ async function orderWithItems(orderId) {
     payments: orderPayments.map((payment) => ({
       id: Number(payment.id),
       moyen_paiement: payment.moyen_paiement,
+      credit_person: payment.credit_person || null,
       montant: Number(payment.montant),
+      date_paiement: payment.date_paiement,
     })),
     items,
   };
