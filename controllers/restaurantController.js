@@ -1477,7 +1477,16 @@ async function createRestaurantPurchaseHandler(req, res) {
 async function menuHandler(req, res) {
   await resto.ensureRestaurantSchema();
   const [rows] = await pool.query(
-    `SELECT p.*, c.nom AS category_nom
+    `SELECT p.*, c.nom AS category_nom,
+            COALESCE(
+              (SELECT rooftop.quantite FROM stocks rooftop
+                WHERE rooftop.product_id = p.id AND rooftop.location_id = 11 LIMIT 1),
+              CASE WHEN LOWER(TRIM(COALESCE(c.nom, ''))) = 'production'
+                THEN (SELECT production.quantite FROM stocks production
+                       WHERE production.product_id = p.id AND production.location_id = 12 LIMIT 1)
+                ELSE NULL END
+            ) AS quantite_stock,
+            EXISTS (SELECT 1 FROM recipes r JOIN recipe_items ri ON ri.recipe_id = r.id WHERE r.product_id = p.id) AS stock_suivi_recette
        FROM products p
        LEFT JOIN categories c ON c.id = p.category_id
       WHERE p.actif = 1
