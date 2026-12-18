@@ -2294,7 +2294,8 @@ async function reviewStockTransferRequest(requestId, approve, reviewerId, commen
       const destinationOpts = { ...opts, type: 'ENTREE', sourceModule: 'TRANSFERT_APPROUVE', motif: 'Réception au dépôt de service' };
       const sourceId = Number(request.source_location_id);
       const destinationId = Number(request.destination_location_id);
-      const kitchenLocations = [2, 7, 8, 9, 11];
+      // Frigo Rooftop (11) is a sellable product depot, not a restaurant kitchen.
+      const kitchenLocations = [2, 7, 8, 9];
       const destinationIsKitchen = kitchenLocations.includes(destinationId);
       const destinationIsBar = [3, 6].includes(destinationId);
       let sourceItem;
