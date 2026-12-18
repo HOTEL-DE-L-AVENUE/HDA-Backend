@@ -212,6 +212,9 @@ async function saveRestaurantProductRecipe(conn, productId, productName, recipeI
     if (ingredient && isProductionProduct && Number(ingredient.stock_location_id) !== 12) {
       throw ApiError.badRequest(`L'ingrédient « ${ingredient.nom} » doit provenir du dépôt Production.`);
     }
+    if (ingredient && !isProductionProduct && [6, 7].includes(Number(ingredient.stock_location_id))) {
+      throw ApiError.badRequest(`L'ingrédient « ${ingredient.nom} » doit être transféré vers un service avant d'être ajouté à une recette.`);
+    }
     if (!ingredient) throw ApiError.badRequest(`Ingrédient #${ingredientId} introuvable ou inactif`);
 
     const stockUnit = ingredient.unite;
@@ -645,7 +648,7 @@ const productsCrud = {
 async function restaurantIngredientsHandler(req, res) {
   await resto.ensureRestaurantSchema();
   const rows = await stock.stockOverview();
-  return ok(res, rows.map((item) => ({
+  return ok(res, rows.filter((item) => ![6, 7].includes(Number(item.location_id))).map((item) => ({
     id: Number(item.ingredient_id || item.product_id || 0),
     stock_key: item.item_type === 'PRODUCT' && item.product_id && item.location_id
       ? `PROD-${Number(item.product_id)}-${Number(item.location_id)}`
