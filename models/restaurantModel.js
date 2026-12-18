@@ -376,6 +376,20 @@ const OrderItems = createCrudModel({
 // Une commande sort du stock du restaurant pour les plats suivis en stock et
 // pour chacun des ingrédients de leur recette.
 const RESTAURANT_LOCATION_ID = 2;
+const DISH_CATEGORIES_WITHOUT_STOCK = new Set([
+  'accompagnements', 'desserts', 'duo del pasta', 'pizza', 'plat du jour', 'plats', 'tapas',
+]);
+
+function isDishWithoutFinishedStock(product) {
+  const category = String(product?.category_key || '').trim().toLowerCase();
+  if (DISH_CATEGORIES_WITHOUT_STOCK.has(category)) return true;
+
+  const sourceModule = String(product?.source_module || '').trim().toUpperCase();
+  return String(product?.type_produit || '').trim().toUpperCase() === 'PRODUIT_FINI'
+    && sourceModule === 'RESTAURANT'
+    && !['production', 'consommation 8cl'].includes(category);
+}
+
 function getOrderItemIdentity(item) {
   const sourceModule = String(item.source_module || 'RESTAURANT').toUpperCase();
   const productId = sourceModule === 'BAR'
@@ -492,7 +506,8 @@ async function ingredientNeeds(conn, items, {
       const [[productStock]] = await conn.query(
         `SELECT p.type_produit, p.source_module, p.nom, p.unite,
                 LOWER(TRIM(COALESCE(c.nom, ''))) AS category_key,
-                s.id AS stock_id, s.location_id AS stock_location_id, s.quantite AS stock_quantity
+                s.id AS stock_id, s.location_id AS stock_location_id, s.quantite AS stock_quantity,
+                EXISTS(SELECT 1 FROM recipes r WHERE r.product_id = p.id) AS has_recipe
            FROM products p
            LEFT JOIN stocks s ON s.product_id = p.id AND s.location_id IN (2, 9, 11, 12)
            LEFT JOIN categories c ON c.id = p.category_id
@@ -508,10 +523,11 @@ async function ingredientNeeds(conn, items, {
           LIMIT 1`,
         [productId, quantity]
       );
-      // Les plats ordinaires sont suivis par leurs ingrédients de recette.
-      // Seuls les produits fabriqués ont leur propre stock de produit fini.
+      // Les plats sont suivis par leurs ingrédients, pas par un stock de produit fini.
       if (productStock?.category_key === 'production'
-        || [2, 11].includes(Number(productStock?.stock_location_id))) {
+        || ([2, 11].includes(Number(productStock?.stock_location_id))
+          && !isDishWithoutFinishedStock(productStock)
+          && Number(productStock?.has_recipe) !== 1)) {
         addProduct(productId, quantity, productStock?.stock_location_id, productStock?.nom, productStock?.unite);
       }
     }
