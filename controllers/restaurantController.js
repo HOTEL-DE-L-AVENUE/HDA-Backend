@@ -212,8 +212,8 @@ async function saveRestaurantProductRecipe(conn, productId, productName, recipeI
     if (ingredient && isProductionProduct && Number(ingredient.stock_location_id) !== 12) {
       throw ApiError.badRequest(`L'ingrédient « ${ingredient.nom} » doit provenir du dépôt Production.`);
     }
-    if (ingredient && !isProductionProduct && [6, 7].includes(Number(ingredient.stock_location_id))) {
-      throw ApiError.badRequest(`L'ingrédient « ${ingredient.nom} » doit être transféré vers un service avant d'être ajouté à une recette.`);
+    if (ingredient && !isProductionProduct && ![8, 9, 12].includes(Number(ingredient.stock_location_id))) {
+      throw ApiError.badRequest(`L'ingrédient « ${ingredient.nom} » doit provenir de Cuisine RDC, Cuisine Rooftop ou Production.`);
     }
     if (!ingredient) throw ApiError.badRequest(`Ingrédient #${ingredientId} introuvable ou inactif`);
 
@@ -1255,13 +1255,16 @@ async function closeAllRestaurantOrdersHandler(req, res) {
 
 async function restaurantStockHandler(req, res) {
   await resto.ensureRestaurantSchema();
-  const locationId = Number(req.query.location_id) || 2;
+  const locationId = Number(req.query.location_id) || 8;
+  if (![8, 9, 12].includes(locationId)) {
+    throw ApiError.badRequest('Le stock Restaurant est disponible uniquement pour Cuisine RDC, Cuisine Rooftop et Production.');
+  }
   const [rows] = await pool.query(
     `SELECT 'INGREDIENT' AS item_type, i.id AS ingredient_id, NULL AS product_id,
             i.nom AS product_nom, i.unite, s.quantite, s.location_id,
             l.nom AS location_nom, NULL AS type_produit, i.prix_achat
        FROM restaurant_ingredients i
-       LEFT JOIN restaurant_ingredient_stocks s ON s.ingredient_id = i.id AND s.location_id = ?
+       JOIN restaurant_ingredient_stocks s ON s.ingredient_id = i.id AND s.location_id = ?
        LEFT JOIN stock_locations l ON l.id = s.location_id
       WHERE i.actif = 1
       ORDER BY product_nom`,
@@ -1272,7 +1275,10 @@ async function restaurantStockHandler(req, res) {
 
 async function restaurantStockMovementsHandler(req, res) {
   await resto.ensureRestaurantSchema();
-  const locationId = Number(req.query.location_id) || 2;
+  const locationId = Number(req.query.location_id) || 8;
+  if (![8, 9, 12].includes(locationId)) {
+    throw ApiError.badRequest('L’historique Restaurant est disponible uniquement pour Cuisine RDC, Cuisine Rooftop et Production.');
+  }
   const [rows] = await pool.query(
     `SELECT 'INGREDIENT' AS item_type, m.ingredient_id, NULL AS product_id,
             i.nom AS product_nom, m.type_mouvement, m.quantite, m.created_at,
@@ -1474,14 +1480,12 @@ async function menuHandler(req, res) {
     `SELECT p.*, c.nom AS category_nom
        FROM products p
        LEFT JOIN categories c ON c.id = p.category_id
-      WHERE p.source_module = 'RESTAURANT'
-        AND p.type_produit = 'PRODUIT_FINI'
-        AND p.actif = 1
+      WHERE p.actif = 1
         AND EXISTS (
           SELECT 1
             FROM stocks s
            WHERE s.product_id = p.id
-             AND s.location_id IN (2, 11, 12)
+             AND s.location_id = 11
              AND s.quantite > 0
         )
       ORDER BY c.nom, p.nom`
