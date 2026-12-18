@@ -1959,6 +1959,24 @@ async function updateCentralDepotItem(itemType, itemId, depotLocationId, quantit
     } else if (type === 'BAR_PRODUCT') {
       const [[product]] = await conn.query('SELECT id FROM bar_products WHERE id = ? FOR UPDATE', [id]);
       if (!product) throw ApiError.notFound('Article introuvable dans le dépôt');
+      const productFields = [];
+      const productParams = [];
+      if (movement.nom !== undefined) {
+        if (!String(movement.nom).trim()) throw ApiError.badRequest('Le nom de l’article est requis');
+        productFields.push('nom = ?'); productParams.push(String(movement.nom).trim().slice(0, 150));
+      }
+      if (movement.categorie !== undefined) { productFields.push('categorie = ?'); productParams.push(String(movement.categorie).trim().slice(0, 50) || 'Bar'); }
+      if (movement.prix_achat !== undefined) { productFields.push('prix_achat = ?'); productParams.push(optionalNumber(movement.prix_achat, 'Le prix d’achat')); }
+      if (movement.prix_vente !== undefined) { productFields.push('prix = ?'); productParams.push(optionalNumber(movement.prix_vente, 'Le prix de vente')); }
+      if (movement.description !== undefined) { productFields.push('description = ?'); productParams.push(String(movement.description || '').trim() || null); }
+      if (productFields.length) await conn.query(`UPDATE bar_products SET ${productFields.join(', ')} WHERE id = ?`, [...productParams, id]);
+      const stockFields = [];
+      const stockParams = [];
+      if (movement.unite !== undefined) { stockFields.push('unite = ?'); stockParams.push(String(movement.unite || '').trim() || 'unitÃ©s'); }
+      if (movement.seuil_minimum !== undefined) { stockFields.push('seuil_minimum = ?'); stockParams.push(optionalNumber(movement.seuil_minimum, 'Le seuil minimum', { integer: true })); }
+      if (movement.seuil_maximum !== undefined) { stockFields.push('seuil_maximum = ?'); stockParams.push(optionalNumber(movement.seuil_maximum, 'Le seuil maximum', { integer: true })); }
+      await conn.query('INSERT IGNORE INTO bar_stock (product_id, quantite, seuil_minimum, unite) VALUES (?, 0, 0, ?)', [id, String(movement.unite || 'unitÃ©s').trim() || 'unitÃ©s']);
+      if (stockFields.length) await conn.query(`UPDATE bar_stock SET ${stockFields.join(', ')} WHERE product_id = ?`, [...stockParams, id]);
       await conn.query('INSERT IGNORE INTO bar_central_stock (product_id, quantite) VALUES (?, 0)', [id]);
       const [[balance]] = await conn.query('SELECT quantite FROM bar_central_stock WHERE product_id = ? FOR UPDATE', [id]);
       current = Number(balance.quantite || 0);
