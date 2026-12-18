@@ -11,6 +11,7 @@ function createConnection({
   isRestaurantDish = true,
   stockLocationId = 2,
   categoryKey,
+  hasRecipe,
   recipeItems = [],
 } = {}) {
   return {
@@ -18,10 +19,11 @@ function createConnection({
       if (sql.includes('FROM products p') && sql.includes('LEFT JOIN stocks s')) {
         return [[{
           type_produit: isRestaurantDish ? 'PRODUIT_FINI' : 'MATIERE_PREMIERE',
-          source_module: isRestaurantDish ? 'RESTAURANT' : 'GENERAL',
+          source_module: isRestaurantDish ? 'RESTAURANT' : 'STOCK',
           stock_id: stockRow ? 1 : null,
           stock_location_id: stockRow ? stockLocationId : null,
           category_key: categoryKey || (isRestaurantDish && !stockRow ? 'production' : ''),
+          has_recipe: Number(hasRecipe ?? recipeItems.length > 0),
         }], []];
       }
       if (sql.includes('SELECT ri.ingredient_id')) {
@@ -35,6 +37,7 @@ function createConnection({
 
 test('le calcul legacy inclut le plat suivi en stock et les quantités converties de sa recette', async () => {
   const needs = await ingredientNeeds(createConnection({
+    categoryKey: 'production',
     recipeItems: [{
       ingredient_id: 200,
       quantite: 0.25,
@@ -47,17 +50,46 @@ test('le calcul legacy inclut le plat suivi en stock et les quantités convertie
 });
 
 test('sale un produit suivi en stock même sans recette', async () => {
-  const needs = await ingredientNeeds(createConnection(), [{ product_id: 100, quantite: 3 }]);
+  const needs = await ingredientNeeds(createConnection({
+    isRestaurantDish: false,
+  }), [{ product_id: 100, quantite: 3 }]);
 
   assert.deepEqual([...needs.entries()], [['product:100', 3]]);
 });
 
 test('sale un article transféré au dépôt Alcool & Rooftop (id 2)', async () => {
   const needs = await ingredientNeeds(createConnection({
+    isRestaurantDish: false,
     stockLocationId: 2,
   }), [{ product_id: 100, quantite: 2 }]);
 
   assert.deepEqual([...needs.entries()], [['product:100', 2]]);
+});
+
+test('un plat avec recette ne requiert pas de stock de produit fini', async () => {
+  const needs = await ingredientNeeds(createConnection({
+    categoryKey: 'duo del pasta',
+    hasRecipe: true,
+    recipeItems: [{
+      ingredient_id: 200,
+      quantite: 1,
+      recipe_unite: 'PIECE',
+      stock_unite: 'PIECE',
+      stock_location_id: 9,
+      stock_item_type: 'INGREDIENT',
+      stock_item_id: 200,
+    }],
+  }), [{ product_id: 100, quantite: 1 }]);
+
+  assert.deepEqual([...needs.entries()], [['recipe:INGREDIENT:200:9', 1]]);
+});
+
+test('un plat sans recette ne requiert pas de stock de produit fini', async () => {
+  const needs = await ingredientNeeds(createConnection({
+    categoryKey: 'plats',
+  }), [{ product_id: 100, quantite: 1 }]);
+
+  assert.deepEqual([...needs.entries()], []);
 });
 
 test('sale crée aussi la sortie du plat fini si sa ligne de stock est absente', async () => {
@@ -85,6 +117,7 @@ test('un produit non restaurant non suivi en stock reste exclu des sorties', asy
 
 test('identifiants de plat et d’ingrédient identiques restent distincts', async () => {
   const needs = await ingredientNeeds(createConnection({
+    categoryKey: 'production',
     recipeItems: [{
       ingredient_id: 100,
       quantite: 0.5,
@@ -97,7 +130,9 @@ test('identifiants de plat et d’ingrédient identiques restent distincts', asy
 });
 
 test('une commande ne déduit pas une seconde fois les ingrédients déjà sortis à la création de la recette', async () => {
-  const needs = await ingredientNeeds(createConnection(), [{ product_id: 100, quantite: 2 }], {
+  const needs = await ingredientNeeds(createConnection({
+    categoryKey: 'production',
+  }), [{ product_id: 100, quantite: 2 }], {
     includeRecipeIngredients: false,
   });
 
