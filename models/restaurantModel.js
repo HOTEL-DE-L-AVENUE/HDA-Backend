@@ -534,6 +534,9 @@ async function ingredientNeeds(conn, items, {
         const sourceType = ri.stock_item_type || 'INGREDIENT';
         const sourceId = Number(ri.stock_item_id || ri.ingredient_id);
         const sourceLocationId = Number(ri.stock_location_id || RESTAURANT_LOCATION_ID);
+        if ([6, 7].includes(sourceLocationId)) {
+          throw ApiError.conflict(`L'ingrédient « ${ri.ingredient_nom} » est encore au dépôt principal. Transférez-le vers un service avant la vente.`);
+        }
         const stockUnit = ri.source_product_unit || ri.source_bar_unit || ri.source_ingredient_unit || ri.stock_unite;
         const stockQuantity = convertQuantity(recipeQuantity, ri.recipe_unite || stockUnit, stockUnit);
         const ingredientId = Number(ri.ingredient_id);

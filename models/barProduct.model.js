@@ -33,9 +33,7 @@ async function getBarProductsWithStock() {
   // exists; without this check the whole list request fails with SQL error 1054.
   const [archiveColumn] = await pool.query("SHOW COLUMNS FROM bar_products LIKE 'archived_at'");
   const filters = [
-    // The Bar sees products only after stock has actually been transferred
-    // to the Bar counter or one of its fridges. Central depot quantities are
-    // kept out of this module.
+    // The Bar module can use its Bar & alcools stock and the Frigo Bar stock.
     '(COALESCE(bs.quantite, 0) > 0 OR COALESCE(fridge.fridge_quantite, 0) > 0)',
   ];
   if (archiveColumn.length) filters.unshift('bp.archived_at IS NULL');
@@ -53,7 +51,7 @@ async function getBarProductsWithStock() {
         LEFT JOIN bar_stock bs2 ON bs2.product_id = bp2.id
         JOIN products p ON LOWER(TRIM(p.nom)) = LOWER(TRIM(bp2.nom))
           AND COALESCE(p.unite, '') = COALESCE(bs2.unite, 'unités') AND p.actif = 1
-        JOIN stocks s ON s.product_id = p.id AND s.location_id IN (10, 11)
+        JOIN stocks s ON s.product_id = p.id AND s.location_id = 10
        GROUP BY bp2.id
     ) fridge ON fridge.bar_product_id = bp.id
     ${archiveFilter}
