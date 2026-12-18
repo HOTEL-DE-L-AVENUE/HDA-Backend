@@ -32,6 +32,7 @@ router.use(requireAuth, (req, res, next) => {
   if (role === 'caisse' || role === 'caissier') {
     const canReadBarProducts = hasBar && method === 'GET' && path === '/products';
     if (canReadBarProducts) return next();
+    if (method === 'GET' && /^\/products\/\d+\/recipe$/.test(path)) return next();
     if (method === 'GET' && ['/orders', '/orders/history-total', '/history/exclusions', '/stats', '/menu', '/products', '/categories', '/tables'].includes(path)) return next();
     if (method === 'GET' && /^\/reports\/\d{4}-\d{2}-\d{2}$/.test(path)) return next();
     if (method === 'GET' && /^\/sales-report\/\d{4}$/.test(path)) return next();
@@ -45,6 +46,7 @@ router.use(requireAuth, (req, res, next) => {
   if (role === 'serveur' || role === 'hotesse') {
     const canReadProducts = method === 'GET' && (
       path === '/products' || path === '/menu' || path === '/categories' || path === '/tables'
+      || /^\/products\/\d+\/recipe$/.test(path)
     );
     const isOrderPath = /^\/orders(?:\/[^/]+(?:\/(?:status|detail|invoice(?:\.pdf)?))?)?$/.test(path)
       || /^\/orders\/active-by-table\/\d+$/.test(path);
