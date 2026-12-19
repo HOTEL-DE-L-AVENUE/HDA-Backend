@@ -32,6 +32,10 @@ router.use(requireAuth, (req, res, next) => {
   if (role === 'caisse' || role === 'caissier') {
     const canReadBarProducts = hasBar && method === 'GET' && path === '/products';
     if (canReadBarProducts) return next();
+    const canMarkRestaurantKitchenItemsReady = method === 'PUT'
+      && /^\/kitchen\/items\/\d+\/ready$/.test(path)
+      && String(req.query?.module || 'RESTAURANT').toUpperCase() !== 'BAR';
+    if (canMarkRestaurantKitchenItemsReady) return next();
     if (method === 'GET' && /^\/products\/\d+\/recipe$/.test(path)) return next();
     if (method === 'GET' && ['/orders', '/orders/history-total', '/history/exclusions', '/stats', '/menu', '/products', '/categories', '/tables'].includes(path)) return next();
     if (method === 'GET' && /^\/reports\/\d{4}-\d{2}-\d{2}$/.test(path)) return next();
@@ -107,7 +111,7 @@ router.get('/orders/in-progress', ctrl.ordersInProgressHandler);
 router.get('/orders/active-by-table/:tableId', ctrl.activeOrderByTableHandler);
 router.get('/orders/history-total', ctrl.historyTotalHandler);
 router.get('/kitchen/orders', requireRole('admin', 'cuisine'), ctrl.kitchenOrdersHandler);
-router.put('/kitchen/items/:itemId/ready', requireRole('admin', 'cuisine'), ctrl.markKitchenOrderItemReadyHandler);
+router.put('/kitchen/items/:itemId/ready', requireRole('admin', 'cuisine', 'caisse', 'caissier'), ctrl.markKitchenOrderItemReadyHandler);
 router.put('/orders/items/:itemId/status', requireRole('admin', 'caisse', 'caissier'), ctrl.updateRestaurantOrderItemStatusHandler);
 router.get('/orders/:id/invoice', requireRole('admin', 'manager', 'caisse', 'caissier'), ctrl.orderInvoiceHandler);
 router.get('/orders/:id/invoice.pdf', requireRole('admin', 'manager', 'caisse', 'caissier'), ctrl.orderInvoicePdfHandler);
