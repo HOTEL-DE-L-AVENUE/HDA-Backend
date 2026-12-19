@@ -435,8 +435,10 @@ async function activeOrderByTableHandler(req, res) {
   const currentUserId = Number(req.user?.id_admin ?? req.user?.id);
   const isOrderOwner = Number.isSafeInteger(currentUserId) && currentUserId > 0
     && Number(order.created_by) === currentUserId;
-  const detailsAvailable = (String(req.user?.role || '').toLowerCase() === 'admin' || isOrderOwner)
-    && canViewBarOrder(order, req.user);
+  const canView = canViewBarOrder(order, req.user);
+  const isAdmin = ['admin', 'super_admin', 'superadmin', 'super admin'].includes(String(req.user?.role || '').toLowerCase());
+  const detailsAvailable = (isAdmin || isOrderOwner)
+    && canView;
   const canAdd = canAppendToBarOrderByUser(order, req.user);
   return ok(res, {
     id: Number(order.id),
@@ -460,6 +462,7 @@ async function activeOrderByTableHandler(req, res) {
       payments: order.payments || [],
       hotel_reservation_id: order.hotel_reservation_id ?? null,
       room_id: order.room_id ?? null,
+      room_numero: order.room_numero ?? null,
       room_guest_name: order.room_guest_name ?? null,
       room_account_paid: Boolean(order.room_account_paid),
       items: (order.items || []).map((item) => ({
@@ -472,16 +475,23 @@ async function activeOrderByTableHandler(req, res) {
         consommation: item.consommation || null,
         unite_consommation: item.unite_consommation || null,
       })),
-    } : detailsAvailable ? {
-      created_at: order.created_at,
-      montant_total: Number(order.total) || 0,
-      items: (order.items || []).map((item) => ({
-        product_nom: item.nom || `Article #${item.product_id}`,
-        quantite: Number(item.quantite) || 0,
-        consommation: item.consommation || null,
-        unite_consommation: item.unite_consommation || null,
-      })),
-    } : {}),
+    } : {
+      ...(canView ? {
+        client: order.client || 'Client anonyme',
+        room_numero: order.room_numero ?? null,
+        room_guest_name: order.room_guest_name ?? null,
+      } : {}),
+      ...(detailsAvailable ? {
+        created_at: order.created_at,
+        montant_total: Number(order.total) || 0,
+        items: (order.items || []).map((item) => ({
+          product_nom: item.nom || `Article #${item.product_id}`,
+          quantite: Number(item.quantite) || 0,
+          consommation: item.consommation || null,
+          unite_consommation: item.unite_consommation || null,
+        })),
+      } : {}),
+    }),
   });
 }
 

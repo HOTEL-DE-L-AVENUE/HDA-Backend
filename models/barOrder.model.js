@@ -319,10 +319,12 @@ async function listBarOrders({ createdBy, user } = {}) {
   if (hasCreatorFilter) whereValues.push(createdBy);
   const creatorPredicate = hasCreatorFilter ? ' AND bo.created_by = ?' : '';
   const [orders] = await pool.query(
-    `SELECT bo.*, u.nom AS creator_nom, u.prenom AS creator_prenom, u.role AS creator_role,
+    `SELECT bo.*, room.numero AS room_numero,
+            u.nom AS creator_nom, u.prenom AS creator_prenom, u.role AS creator_role,
             su.nom AS started_by_nom, su.prenom AS started_by_prenom,
             pu.nom AS paid_by_nom, pu.prenom AS paid_by_prenom
        FROM bar_orders bo
+       LEFT JOIN rooms room ON room.id = bo.room_id
        LEFT JOIN users u ON u.id_admin = bo.created_by
        LEFT JOIN users su ON su.id_admin = bo.started_by
        LEFT JOIN users pu ON pu.id_admin = bo.paid_by
@@ -388,6 +390,7 @@ async function listBarOrders({ createdBy, user } = {}) {
       paid_by_prenom: order.paid_by_prenom,
       hotel_reservation_id: order.hotel_reservation_id ?? null,
       room_id: order.room_id ?? null,
+      room_numero: order.room_numero ?? null,
       room_guest_name: order.room_guest_name || null,
       room_account_paid: Boolean(order.room_account_paid),
       items: (grouped[order.id] || []).map((item) => ({

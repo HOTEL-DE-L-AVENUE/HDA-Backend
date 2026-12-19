@@ -40,13 +40,16 @@ router.use(requireAuth, (req, res, next) => {
 		try { modules = JSON.parse(modules); } catch { modules = modules.split(',').map((item) => item.trim()); }
 	}
 	if (!Array.isArray(modules)) modules = [];
-	modules = modules.map((item) => typeof item === 'string' ? item : item?.id).filter(Boolean);
+	modules = modules
+		.map((item) => typeof item === 'string' ? item : item?.id ?? item?.name)
+		.filter(Boolean)
+		.map((item) => String(item).trim().toLowerCase());
 	const canReadRestaurantDrinkMenu = ['serveur', 'hotesse', 'caisse', 'caissier'].includes(role)
 		&& req.method === 'GET'
 		&& /^\/products(?:\/\d+)?$/.test(req.path);
 	if (!modules.includes('bar')) {
 		if (canReadRestaurantDrinkMenu) return next();
-		return next(require('../utils/ApiError').forbidden('AccÃ¨s au menu des boissons refusÃ©'));
+		return next(require('../utils/ApiError').forbidden('Accès au module Bar refusé. Vérifiez que le module Bar est attribué à ce compte.'));
 	}
 	const method = req.method;
 	const path = req.path;
