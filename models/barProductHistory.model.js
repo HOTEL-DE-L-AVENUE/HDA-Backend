@@ -8,7 +8,7 @@ const ApiError = require('../utils/ApiError');
 const barSalesUnionSql = `
   SELECT bt.id AS sale_id, bt.order_id, bt.product_id,
          bt.quantite, bt.prix_unitaire,
-         COALESCE(bo.paid_at, bt.created_at) AS sale_at,
+         COALESCE(bo.paid_at, bo.cloture_at, bt.created_at) AS sale_at,
          payment_modes.modes_paiement AS modes_paiement,
          bp.nom COLLATE utf8mb4_unicode_ci AS snapshot_nom,
          bp.categorie COLLATE utf8mb4_unicode_ci AS snapshot_categorie

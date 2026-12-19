@@ -24,11 +24,11 @@ async function getProductHistory({ dateFrom, dateTo, productName } = {}) {
   ];
 
   if (dateFrom) {
-    conditions.push('DATE(o.created_at) >= ?');
+    conditions.push('DATE(COALESCE(o.paid_at, o.cloture_at, o.created_at)) >= ?');
     params.push(dateFrom);
   }
   if (dateTo) {
-    conditions.push('DATE(o.created_at) <= ?');
+    conditions.push('DATE(COALESCE(o.paid_at, o.cloture_at, o.created_at)) <= ?');
     params.push(dateTo);
   }
   if (productName && String(productName).trim()) {
@@ -38,7 +38,7 @@ async function getProductHistory({ dateFrom, dateTo, productName } = {}) {
 
   const sql = `
     SELECT
-      DATE(o.created_at) AS date_vente,
+      DATE(COALESCE(o.paid_at, o.cloture_at, o.created_at)) AS date_vente,
       COALESCE(oi.source_product_id, oi.product_id) AS product_id,
       COALESCE(oi.product_nom, p.nom, bp.nom, CONCAT('Produit #', oi.product_id)) AS produit,
       COALESCE(c.nom, bp.categorie, 'Autre') AS categorie,
@@ -68,7 +68,7 @@ async function getProductHistory({ dateFrom, dateTo, productName } = {}) {
     LEFT JOIN bar_products bp ON bp.id = oi.source_product_id AND oi.source_module = 'BAR'
     WHERE ${conditions.join(' AND ')} AND hidden.order_id IS NULL
     GROUP BY
-      DATE(o.created_at),
+      DATE(COALESCE(o.paid_at, o.cloture_at, o.created_at)),
       COALESCE(oi.source_product_id, oi.product_id),
       COALESCE(oi.product_nom, p.nom, bp.nom, CONCAT('Produit #', oi.product_id)),
       COALESCE(c.nom, bp.categorie, 'Autre')

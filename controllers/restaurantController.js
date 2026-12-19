@@ -1282,8 +1282,8 @@ async function ordersInProgressHandler(req, res) {
 
 async function closeAllRestaurantOrdersHandler(req, res) {
   const { order_ids } = req.body || {};
-  if (!Array.isArray(order_ids) || order_ids.length === 0) {
-    throw ApiError.badRequest('order_ids doit contenir les commandes encaissées à clôturer');
+  if (!Array.isArray(order_ids)) {
+    throw ApiError.badRequest('order_ids doit être une liste');
   }
   const result = await resto.closeAllRestaurantOrders(order_ids);
   return ok(res, { message: `${result.closed_orders} commandes clôturées`, ...result });

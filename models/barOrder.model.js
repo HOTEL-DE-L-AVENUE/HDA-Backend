@@ -1613,15 +1613,17 @@ async function closeAllBarOrders(orderIds = []) {
 
   return withTransaction(async (conn) => {
     const targetIds = [...new Set(orderIds.map(Number))];
-    if (targetIds.length === 0 || targetIds.some((id) => !Number.isInteger(id) || id <= 0)) {
+    if (targetIds.some((id) => !Number.isInteger(id) || id <= 0)) {
       throw ApiError.badRequest('La liste des commandes à clôturer est invalide.');
     }
-    const [orders] = await conn.query(
-      'SELECT id, statut FROM bar_orders WHERE id IN (?) FOR UPDATE',
-      [targetIds]
-    );
-    if (orders.length !== targetIds.length || orders.some((order) => !['ENCAISSEE', 'CLOTUREE'].includes(String(order.statut).toUpperCase()))) {
-      throw ApiError.conflict('Toutes les commandes doivent être encaissées avant la clôture de la caisse.');
+    if (targetIds.length > 0) {
+      const [orders] = await conn.query(
+        'SELECT id, statut FROM bar_orders WHERE id IN (?) FOR UPDATE',
+        [targetIds]
+      );
+      if (orders.length !== targetIds.length || orders.some((order) => !['ENCAISSEE', 'CLOTUREE'].includes(String(order.statut).toUpperCase()))) {
+        throw ApiError.conflict('Toutes les commandes ordinaires doivent être encaissées avant la clôture de la caisse.');
+      }
     }
     if (targetIds.length > 0) {
       await conn.query("UPDATE bar_orders SET statut = 'CLOTUREE', cloture_at = NOW() WHERE id IN (?) AND statut = 'ENCAISSEE'", [targetIds]);
@@ -1635,7 +1637,24 @@ async function closeAllBarOrders(orderIds = []) {
             AND (cloturee = 0 OR cloturee IS NULL)`,
         [targetIds]
       );
+    } else {
+      await conn.query(
+        `UPDATE financial_transactions
+            SET cloturee = 1, cloture_at = NOW()
+          WHERE UPPER(COALESCE(module, '')) = 'BAR'
+            AND (cloturee = 0 OR cloturee IS NULL)`
+      );
     }
+    await conn.query(
+      `UPDATE bar_orders
+          SET statut = 'CLOTUREE', cloture_at = NOW()
+        WHERE (
+          UPPER(COALESCE(observation, '')) = 'CHAMBRE'
+          OR hotel_reservation_id IS NOT NULL
+          OR room_id IS NOT NULL
+        )
+        AND statut NOT IN ('ENCAISSEE', 'CLOTUREE', 'ANNULEE')`
+    );
     return { closed_orders: targetIds.length, archived: true };
   });
 }

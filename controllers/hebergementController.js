@@ -732,7 +732,7 @@ async function reservationRoomOrdersHandler(req, res) {
        ) paid ON paid.order_id = bo.id
        LEFT JOIN bar_order_items bi ON bi.order_id = bo.id
       WHERE COALESCE(bo.room_account_paid, 0) = 0
-        AND bo.statut NOT IN ('ANNULEE', 'CLOTUREE')
+         AND bo.statut <> 'ANNULEE'
         AND (
           bo.hotel_reservation_id = ?
           OR (bo.hotel_reservation_id IS NULL AND bo.room_id = ?
@@ -756,6 +756,7 @@ async function reservationRoomOrdersHandler(req, res) {
       WHERE o.source_module = 'RESTAURANT'
         AND UPPER(COALESCE(o.location_type, '')) = 'CHAMBRE'
         AND o.statut <> 'ANNULEE'
+        AND o.statut NOT IN ('PAYE', 'PAYEE')
         AND (
           o.hotel_reservation_id = ?
           OR (o.hotel_reservation_id IS NULL AND o.room_id = ?
