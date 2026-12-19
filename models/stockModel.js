@@ -1886,31 +1886,38 @@ const CENTRAL_DEPOTS = { BAR: 6, CUISINE: 7 };
 async function listCentralDepotItems() {
   const [products] = await pool.query(
     `SELECT 'PRODUCT' AS item_type, p.id AS item_id, p.nom, p.unite,
-            s.location_id AS depot_location_id, sl.nom AS depot_nom, s.quantite
+            cat.nom AS categorie,
+            s.location_id AS depot_location_id, sl.nom AS depot_nom, s.quantite,
+            p.prix_achat, p.prix_vente, p.description, s.seuil_minimum, s.seuil_maximum
        FROM stocks s JOIN products p ON p.id = s.product_id
        JOIN stock_locations sl ON sl.id = s.location_id
+       LEFT JOIN categories cat ON cat.id = p.category_id
       WHERE s.location_id IN (1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12) AND p.actif = 1
         AND (s.location_id NOT IN (6, 7) OR COALESCE(p.type_produit, '') <> 'PRODUIT_FINI')
         AND NOT EXISTS (SELECT 1 FROM stock_central_item_exclusions x WHERE x.item_type = 'PRODUCT' AND x.item_id = p.id AND x.depot_location_id = s.location_id)
       UNION ALL
-     SELECT 'BAR_PRODUCT', p.id, p.nom, COALESCE(s.unite, 'unités'), 6, 'Dépôt central Bar',
-            COALESCE(c.quantite, 0)
+     SELECT 'BAR_PRODUCT', p.id, p.nom, COALESCE(s.unite, 'unités'), p.categorie, 6, 'Dépôt central Bar',
+            COALESCE(c.quantite, 0), p.prix_achat, p.prix, p.description,
+            COALESCE(s.seuil_minimum, 0), s.seuil_maximum
        FROM bar_products p LEFT JOIN bar_stock s ON s.product_id = p.id
        LEFT JOIN bar_central_stock c ON c.product_id = p.id
        WHERE LOWER(TRIM(COALESCE(p.categorie, ''))) NOT IN ('pizza', 'tapas', 'billard')
          AND NOT EXISTS (SELECT 1 FROM stock_central_item_exclusions x WHERE x.item_type = 'BAR_PRODUCT' AND x.item_id = p.id AND x.depot_location_id = 6)
       UNION ALL
-     SELECT 'BAR_PRODUCT', p.id, p.nom, COALESCE(s.unite, 'unitÃ©s'), 3, 'Bar', COALESCE(s.quantite, 0)
+     SELECT 'BAR_PRODUCT', p.id, p.nom, COALESCE(s.unite, 'unitÃ©s'), p.categorie, 3, 'Bar', COALESCE(s.quantite, 0),
+            p.prix_achat, p.prix, p.description, COALESCE(s.seuil_minimum, 0), s.seuil_maximum
         FROM bar_products p JOIN bar_stock s ON s.product_id = p.id
        WHERE LOWER(TRIM(COALESCE(p.categorie, ''))) NOT IN ('pizza', 'tapas', 'billard')
       UNION ALL
-     SELECT 'INGREDIENT', i.id, i.nom, i.unite, 7, 'Dépôt central Cuisine', COALESCE(s.quantite, 0)
+     SELECT 'INGREDIENT', i.id, i.nom, i.unite, NULL, 7, 'Dépôt central Cuisine', COALESCE(s.quantite, 0),
+            i.prix_achat, NULL, i.description, COALESCE(s.seuil_minimum, 0), s.seuil_maximum
        FROM restaurant_ingredients i
        LEFT JOIN restaurant_ingredient_stocks s ON s.ingredient_id = i.id AND s.location_id = 7
       WHERE i.actif = 1
         AND NOT EXISTS (SELECT 1 FROM stock_central_item_exclusions x WHERE x.item_type = 'INGREDIENT' AND x.item_id = i.id AND x.depot_location_id = 7)
       UNION ALL
-     SELECT 'INGREDIENT', i.id, i.nom, i.unite, s.location_id, sl.nom, COALESCE(s.quantite, 0)
+     SELECT 'INGREDIENT', i.id, i.nom, i.unite, NULL, s.location_id, sl.nom, COALESCE(s.quantite, 0),
+            i.prix_achat, NULL, i.description, COALESCE(s.seuil_minimum, 0), s.seuil_maximum
        FROM restaurant_ingredients i
        JOIN restaurant_ingredient_stocks s ON s.ingredient_id = i.id AND s.location_id IN (2, 8, 9, 11)
        JOIN stock_locations sl ON sl.id = s.location_id
@@ -1949,6 +1956,28 @@ async function updateCentralDepotItem(itemType, itemId, depotLocationId, quantit
       const [[stock]] = await conn.query('SELECT id, quantite FROM stocks WHERE product_id = ? AND location_id = ? FOR UPDATE', [id, locationId]);
       if (!stock) throw ApiError.notFound('Article introuvable dans ce dépôt');
       current = Number(stock.quantite || 0);
+      const [[product]] = await conn.query('SELECT id FROM products WHERE id = ? FOR UPDATE', [id]);
+      if (!product) throw ApiError.notFound('Article introuvable');
+      const productFields = [];
+      const productParams = [];
+      if (movement.nom !== undefined) {
+        if (!String(movement.nom).trim()) throw ApiError.badRequest('Le nom de l’article est requis');
+        productFields.push('nom = ?'); productParams.push(String(movement.nom).trim());
+      }
+      if (movement.categorie !== undefined) {
+        const categoryId = await resolveCategory(conn, movement.categorie);
+        if (categoryId) { productFields.push('category_id = ?'); productParams.push(categoryId); }
+      }
+      if (movement.unite !== undefined) { productFields.push('unite = ?'); productParams.push(String(movement.unite || '').trim() || 'unités'); }
+      if (movement.prix_achat !== undefined) { productFields.push('prix_achat = ?'); productParams.push(optionalNumber(movement.prix_achat, 'Le prix d’achat')); }
+      if (movement.prix_vente !== undefined) { productFields.push('prix_vente = ?'); productParams.push(optionalNumber(movement.prix_vente, 'Le prix de vente')); }
+      if (movement.description !== undefined) { productFields.push('description = ?'); productParams.push(String(movement.description || '').trim() || null); }
+      if (productFields.length) await conn.query(`UPDATE products SET ${productFields.join(', ')} WHERE id = ?`, [...productParams, id]);
+      const stockFields = [];
+      const stockParams = [];
+      if (movement.seuil_minimum !== undefined) { stockFields.push('seuil_minimum = ?'); stockParams.push(optionalNumber(movement.seuil_minimum, 'Le seuil minimum', { integer: locationId === 6 })); }
+      if (movement.seuil_maximum !== undefined) { stockFields.push('seuil_maximum = ?'); stockParams.push(optionalNumber(movement.seuil_maximum, 'Le seuil maximum', { integer: locationId === 6 })); }
+      if (stockFields.length) await conn.query(`UPDATE stocks SET ${stockFields.join(', ')} WHERE id = ?`, [...stockParams, stock.id]);
       if (nextQuantity < Number(pending.total || 0)) throw ApiError.conflict('La quantité ne peut pas être inférieure aux demandes de transfert en attente');
       if (nextQuantity !== current) await recordMovement({
         productId: id, locationId, type: nextQuantity > current ? 'ENTREE' : 'SORTIE',
@@ -1989,10 +2018,40 @@ async function updateCentralDepotItem(itemType, itemId, depotLocationId, quantit
         [id, nextQuantity > current ? 'ENTREE' : 'SORTIE', Math.abs(nextQuantity - current), movementDate, nextQuantity, movementMotif, userId, movementReference, movementComment]);
       }
     } else {
-      const [[ingredient]] = await conn.query('SELECT id FROM restaurant_ingredients WHERE id = ? AND actif = 1 FOR UPDATE', [id]);
+      const [[ingredient]] = await conn.query('SELECT id, unite FROM restaurant_ingredients WHERE id = ? AND actif = 1 FOR UPDATE', [id]);
       if (!ingredient) throw ApiError.notFound('Article introuvable dans le dépôt');
+      const newUnit = movement.unite === undefined ? ingredient.unite : String(movement.unite || '').trim();
+      if (!newUnit) throw ApiError.badRequest('L’unité est requise');
+      if (newUnit !== ingredient.unite) {
+        const [recipeUnits] = await conn.query('SELECT unite FROM recipe_items WHERE ingredient_id = ?', [id]);
+        const incompatible = recipeUnits.find(row => convertQuantity(1, row.unite || ingredient.unite, newUnit) === null);
+        if (incompatible) {
+          throw ApiError.badRequest(`Impossible de modifier l’unité : elle est incompatible avec une unité utilisée dans les recettes (${incompatible.unite || ingredient.unite}).`);
+        }
+      }
+      const ingredientFields = [];
+      const ingredientParams = [];
+      if (movement.nom !== undefined) {
+        if (!String(movement.nom).trim()) throw ApiError.badRequest('Le nom de l’ingrédient est requis');
+        ingredientFields.push('nom = ?'); ingredientParams.push(String(movement.nom).trim());
+      }
+      if (movement.unite !== undefined) { ingredientFields.push('unite = ?'); ingredientParams.push(newUnit); }
+      if (movement.prix_achat !== undefined) { ingredientFields.push('prix_achat = ?'); ingredientParams.push(optionalNumber(movement.prix_achat, 'Le prix d’achat')); }
+      if (movement.description !== undefined) { ingredientFields.push('description = ?'); ingredientParams.push(String(movement.description || '').trim() || null); }
+      if (ingredientFields.length) {
+        await conn.query(`UPDATE restaurant_ingredients SET ${ingredientFields.join(', ')} WHERE id = ?`, [...ingredientParams, id]);
+      }
+      await conn.query(
+        'INSERT IGNORE INTO restaurant_ingredient_stocks (ingredient_id, location_id, quantite, seuil_minimum) VALUES (?, 7, 0, 0)',
+        [id]
+      );
       const [[balance]] = await conn.query('SELECT quantite FROM restaurant_ingredient_stocks WHERE ingredient_id = ? AND location_id = 7 FOR UPDATE', [id]);
       current = Number(balance?.quantite || 0);
+      const stockFields = [];
+      const stockParams = [];
+      if (movement.seuil_minimum !== undefined) { stockFields.push('seuil_minimum = ?'); stockParams.push(optionalNumber(movement.seuil_minimum, 'Le seuil minimum')); }
+      if (movement.seuil_maximum !== undefined) { stockFields.push('seuil_maximum = ?'); stockParams.push(optionalNumber(movement.seuil_maximum, 'Le seuil maximum')); }
+      if (stockFields.length) await conn.query(`UPDATE restaurant_ingredient_stocks SET ${stockFields.join(', ')} WHERE ingredient_id = ? AND location_id = 7`, [...stockParams, id]);
       if (nextQuantity < Number(pending.total || 0)) throw ApiError.conflict('La quantité ne peut pas être inférieure aux demandes de transfert en attente');
       if (nextQuantity !== current) await recordIngredientMovement({
         ingredientId: id, locationId: 7, type: nextQuantity > current ? 'ENTREE' : 'SORTIE',
