@@ -126,7 +126,7 @@ async function saveRestaurantReportHandler(req, res) {
     personnel,
     manual,
     metrics,
-    createdBy: req.user?.id_admin ?? null,
+    createdBy: req.user?.id_admin ?? req.user?.id ?? null,
   }));
 }
 
@@ -1554,8 +1554,7 @@ async function updateOrderStatusHandler(req, res) {
     if (statut === 'EN_COURS' && !canUserStartRestaurantOrder(req.user)) {
       throw ApiError.forbidden('Votre rôle ne permet pas de démarrer une commande.');
     }
-    if (statut === 'EN_COURS' && !['admin', 'super_admin', 'superadmin', 'super admin', 'manager', 'caisse', 'caissier'].includes(String(req.user?.role || '').toLowerCase())
-      && Number(order.created_by) !== Number(req.user?.id_admin ?? req.user?.id)) {
+    if (statut === 'EN_COURS' && Number(order.created_by) !== Number(req.user?.id_admin ?? req.user?.id)) {
       throw ApiError.forbidden('Vous pouvez uniquement démarrer une commande que vous avez créée.');
     }
     if (statut === 'PRETE' && !['admin', 'manager', 'caisse', 'caissier'].includes(String(req.user?.role || '').toLowerCase())) {
