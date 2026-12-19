@@ -95,6 +95,12 @@ async function ensureRestaurantSchema() {
       if (!orderColumns.some((column) => column.Field === 'special_person_name')) {
         await pool.query('ALTER TABLE orders ADD COLUMN special_person_name VARCHAR(255) NULL AFTER location_type');
       }
+      if (!orderColumns.some((column) => column.Field === 'hotel_reservation_id')) {
+        await pool.query('ALTER TABLE orders ADD COLUMN hotel_reservation_id BIGINT UNSIGNED NULL AFTER special_person_name');
+      }
+      if (!orderColumns.some((column) => column.Field === 'room_id')) {
+        await pool.query('ALTER TABLE orders ADD COLUMN room_id BIGINT UNSIGNED NULL AFTER hotel_reservation_id');
+      }
 
       // Marque les commandes dont les ingrédients ont été sortis du stock (les anciennes
       // commandes, jamais déduites, ne doivent rien remettre en stock à l'annulation).
@@ -893,7 +899,7 @@ const RestaurantSessions = createCrudModel({
 // --- Logique métier -------------------------------------------------------
 
 // Crée une commande + ses lignes, calcule le montant_total automatiquement.
-async function createOrderWithItems({ clientId, tableId, items, notes, locationType, specialPersonName, moyenPaiementPrevu = null, createdBy = null }) {
+async function createOrderWithItems({ clientId, tableId, items, notes, locationType, specialPersonName, hotelReservationId = null, roomId = null, moyenPaiementPrevu = null, createdBy = null }) {
   await ensureRestaurantSchema();
   return withTransaction(async (conn) => {
     const montantTotal = items.reduce((sum, it) => sum + Number(it.quantite) * Number(it.prix_unitaire), 0);
@@ -915,9 +921,9 @@ async function createOrderWithItems({ clientId, tableId, items, notes, locationT
     }
 
     const [result] = await conn.query(
-      `INSERT INTO orders (client_id, table_id, source_module, montant_total, moyen_paiement_prevu, created_by, statut, created_at, notes, location_type, special_person_name, order_ingredients_deducted)
-      VALUES (?, ?, 'RESTAURANT', ?, ?, ?, 'EN_ATTENTE', NOW(), ?, ?, ?, 1)`,
-      [clientId, tableId, montantTotal, moyenPaiementPrevu, createdBy, notes || null, locationType || null, specialPersonName || null]
+      `INSERT INTO orders (client_id, table_id, source_module, montant_total, moyen_paiement_prevu, created_by, statut, created_at, notes, location_type, special_person_name, hotel_reservation_id, room_id, order_ingredients_deducted)
+      VALUES (?, ?, 'RESTAURANT', ?, ?, ?, 'EN_ATTENTE', NOW(), ?, ?, ?, ?, ?, 1)`,
+      [clientId, tableId, montantTotal, moyenPaiementPrevu, createdBy, notes || null, locationType || null, specialPersonName || null, hotelReservationId || null, roomId || null]
     );
     const orderId = result.insertId;
 
@@ -941,12 +947,13 @@ async function createOrderWithItems({ clientId, tableId, items, notes, locationT
   });
 }
 
-async function updateOrderWithItems({ orderId, clientId, tableId, items, notes, locationType, specialPersonName, moyenPaiementPrevu = null, actorRole = null, actorUserId = null }) {
+async function updateOrderWithItems({ orderId, clientId, tableId, items, notes, locationType, specialPersonName, hotelReservationId = null, roomId = null, moyenPaiementPrevu = null, actorRole = null, actorUserId = null }) {
   await ensureRestaurantSchema();
   return withTransaction(async (conn) => {
     const montantTotal = items.reduce((sum, item) => sum + Number(item.quantite) * Number(item.prix_unitaire), 0);
     const [existingRows] = await conn.query(
       `SELECT id, table_id, statut, created_by, client_id, moyen_paiement_prevu, notes, location_type, special_person_name,
+              hotel_reservation_id, room_id,
               stock_deducted_at, order_ingredients_deducted
          FROM orders WHERE id = ? AND source_module = 'RESTAURANT' LIMIT 1 FOR UPDATE`,
       [orderId]
@@ -963,6 +970,8 @@ async function updateOrderWithItems({ orderId, clientId, tableId, items, notes, 
       notes,
       locationType,
       specialPersonName,
+      hotelReservationId,
+      roomId,
       moyenPaiementPrevu,
     })) {
       throw ApiError.forbidden('Vous pouvez ajouter des articles à cette commande, mais seul son créateur peut modifier ses informations.');
@@ -1071,7 +1080,7 @@ async function updateOrderWithItems({ orderId, clientId, tableId, items, notes, 
 
     await conn.query(
       `UPDATE orders
-       SET client_id = ?, table_id = ?, montant_total = ?, moyen_paiement_prevu = ?, notes = ?, location_type = ?, special_person_name = ?,
+       SET client_id = ?, table_id = ?, montant_total = ?, moyen_paiement_prevu = ?, notes = ?, location_type = ?, special_person_name = ?, hotel_reservation_id = ?, room_id = ?,
            order_ingredients_deducted = ?
        WHERE id = ?`,
       [
@@ -1082,6 +1091,8 @@ async function updateOrderWithItems({ orderId, clientId, tableId, items, notes, 
         notes || null,
         locationType || null,
         specialPersonName || null,
+        hotelReservationId || null,
+        roomId || null,
         deducted || existingRows[0].statut !== 'ANNULEE' ? 1 : 0,
         orderId,
       ]

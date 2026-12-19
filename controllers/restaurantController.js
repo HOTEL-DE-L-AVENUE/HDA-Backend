@@ -909,8 +909,9 @@ async function saveRestaurantProductRecipeHandler(req, res) {
 
 async function createOrderHandler(req, res) {
   console.debug('[restaurant] createOrderHandler body:', JSON.stringify(req.body));
-  const { client_id, table_id, items, notes, location_type, special_person_name, moyen_paiement } = req.body;
+  const { client_id, table_id, items, notes, location_type, special_person_name, hotel_reservation_id, room_id, moyen_paiement } = req.body;
   if (!items || !items.length) throw ApiError.badRequest('items requis (au moins une ligne)');
+  const roomLink = await normalizeRestaurantRoomLink(location_type, hotel_reservation_id, room_id);
 
   try {
     if (client_id) {
@@ -954,6 +955,8 @@ async function createOrderHandler(req, res) {
     notes,
     locationType: location_type,
     specialPersonName: special_person_name,
+    hotelReservationId: roomLink.hotelReservationId,
+    roomId: roomLink.roomId,
     moyenPaiementPrevu: moyen_paiement || null,
     createdBy: req.user?.id_admin ?? null,
   });
@@ -996,8 +999,9 @@ async function activeOrderByTableHandler(req, res) {
 }
 
 async function updateOrderHandler(req, res) {
-  const { client_id, table_id, items, notes, location_type, special_person_name, moyen_paiement } = req.body;
+  const { client_id, table_id, items, notes, location_type, special_person_name, hotel_reservation_id, room_id, moyen_paiement } = req.body;
   if (!Array.isArray(items) || !items.length) throw ApiError.badRequest('items requis (au moins une ligne)');
+  const roomLink = await normalizeRestaurantRoomLink(location_type, hotel_reservation_id, room_id);
 
   const restaurantItems = items.filter((item) => String(item.source_module || 'RESTAURANT').toUpperCase() !== 'BAR');
   const barItems = items.filter((item) => String(item.source_module || '').toUpperCase() === 'BAR');
@@ -1026,12 +1030,32 @@ async function updateOrderHandler(req, res) {
     notes,
     locationType: location_type,
     specialPersonName: special_person_name,
+    hotelReservationId: roomLink.hotelReservationId,
+    roomId: roomLink.roomId,
     moyenPaiementPrevu: moyen_paiement || null,
     actorRole: req.user?.role,
     actorUserId: req.user?.id_admin,
   });
   if (!order) throw ApiError.notFound(`Commande #${req.params.id} introuvable`);
   return ok(res, order);
+}
+
+async function normalizeRestaurantRoomLink(locationType, reservationId, roomId) {
+  if (String(locationType || '').trim().toUpperCase() !== 'CHAMBRE') {
+    return { hotelReservationId: null, roomId: null };
+  }
+  const normalizedReservationId = Number(reservationId);
+  const normalizedRoomId = Number(roomId);
+  if (!Number.isSafeInteger(normalizedReservationId) || normalizedReservationId <= 0
+      || !Number.isSafeInteger(normalizedRoomId) || normalizedRoomId <= 0) {
+    throw ApiError.badRequest('Sélectionnez un client déjà arrivé et sa chambre.');
+  }
+  const [[reservation]] = await pool.query(
+    'SELECT id FROM reservations WHERE id = ? AND room_id = ? LIMIT 1',
+    [normalizedReservationId, normalizedRoomId]
+  );
+  if (!reservation) throw ApiError.badRequest('La réservation sélectionnée ne correspond pas à cette chambre.');
+  return { hotelReservationId: normalizedReservationId, roomId: normalizedRoomId };
 }
 
 async function orderDetailHandler(req, res) {
@@ -1791,10 +1815,15 @@ async function processPaymentHandler(req, res) {
   const actorId = Number(req.user?.id_admin) || null;
   const result = await withTransaction(async (conn) => {
     const [[order]] = await conn.query(
-      'SELECT id, table_id, montant_total, statut FROM orders WHERE id = ? AND source_module = "RESTAURANT" FOR UPDATE',
+      'SELECT id, table_id, montant_total, statut, location_type, hotel_reservation_id, room_id FROM orders WHERE id = ? AND source_module = "RESTAURANT" FOR UPDATE',
       [order_id]
     );
     if (!order) throw ApiError.notFound('Commande introuvable');
+    if (String(order.location_type || '').trim().toUpperCase() === 'CHAMBRE'
+        || Number(order.hotel_reservation_id) > 0
+        || Number(order.room_id) > 0) {
+      throw ApiError.conflict('Les commandes Chambre sont ajoutées au compte Hôtel et ne peuvent pas être encaissées au Restaurant.');
+    }
 
     if (!['SERVIE', 'PAYE', 'PAYEE'].includes(String(order.statut).toUpperCase())) {
       throw ApiError.conflict('La commande doit être servie avant l’encaissement.');
