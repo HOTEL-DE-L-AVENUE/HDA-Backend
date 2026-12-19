@@ -1886,31 +1886,33 @@ const CENTRAL_DEPOTS = { BAR: 6, CUISINE: 7 };
 async function listCentralDepotItems() {
   const [products] = await pool.query(
     `SELECT 'PRODUCT' AS item_type, p.id AS item_id, p.nom, p.unite,
+            cat.nom AS categorie,
             s.location_id AS depot_location_id, sl.nom AS depot_nom, s.quantite
        FROM stocks s JOIN products p ON p.id = s.product_id
        JOIN stock_locations sl ON sl.id = s.location_id
+       LEFT JOIN categories cat ON cat.id = p.category_id
       WHERE s.location_id IN (1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12) AND p.actif = 1
         AND (s.location_id NOT IN (6, 7) OR COALESCE(p.type_produit, '') <> 'PRODUIT_FINI')
         AND NOT EXISTS (SELECT 1 FROM stock_central_item_exclusions x WHERE x.item_type = 'PRODUCT' AND x.item_id = p.id AND x.depot_location_id = s.location_id)
       UNION ALL
-     SELECT 'BAR_PRODUCT', p.id, p.nom, COALESCE(s.unite, 'unités'), 6, 'Dépôt central Bar',
+     SELECT 'BAR_PRODUCT', p.id, p.nom, COALESCE(s.unite, 'unités'), p.categorie, 6, 'Dépôt central Bar',
             COALESCE(c.quantite, 0)
        FROM bar_products p LEFT JOIN bar_stock s ON s.product_id = p.id
        LEFT JOIN bar_central_stock c ON c.product_id = p.id
        WHERE LOWER(TRIM(COALESCE(p.categorie, ''))) NOT IN ('pizza', 'tapas', 'billard')
          AND NOT EXISTS (SELECT 1 FROM stock_central_item_exclusions x WHERE x.item_type = 'BAR_PRODUCT' AND x.item_id = p.id AND x.depot_location_id = 6)
       UNION ALL
-     SELECT 'BAR_PRODUCT', p.id, p.nom, COALESCE(s.unite, 'unitÃ©s'), 3, 'Bar', COALESCE(s.quantite, 0)
+     SELECT 'BAR_PRODUCT', p.id, p.nom, COALESCE(s.unite, 'unitÃ©s'), p.categorie, 3, 'Bar', COALESCE(s.quantite, 0)
         FROM bar_products p JOIN bar_stock s ON s.product_id = p.id
        WHERE LOWER(TRIM(COALESCE(p.categorie, ''))) NOT IN ('pizza', 'tapas', 'billard')
       UNION ALL
-     SELECT 'INGREDIENT', i.id, i.nom, i.unite, 7, 'Dépôt central Cuisine', COALESCE(s.quantite, 0)
+     SELECT 'INGREDIENT', i.id, i.nom, i.unite, NULL, 7, 'Dépôt central Cuisine', COALESCE(s.quantite, 0)
        FROM restaurant_ingredients i
        LEFT JOIN restaurant_ingredient_stocks s ON s.ingredient_id = i.id AND s.location_id = 7
       WHERE i.actif = 1
         AND NOT EXISTS (SELECT 1 FROM stock_central_item_exclusions x WHERE x.item_type = 'INGREDIENT' AND x.item_id = i.id AND x.depot_location_id = 7)
       UNION ALL
-     SELECT 'INGREDIENT', i.id, i.nom, i.unite, s.location_id, sl.nom, COALESCE(s.quantite, 0)
+     SELECT 'INGREDIENT', i.id, i.nom, i.unite, NULL, s.location_id, sl.nom, COALESCE(s.quantite, 0)
        FROM restaurant_ingredients i
        JOIN restaurant_ingredient_stocks s ON s.ingredient_id = i.id AND s.location_id IN (2, 8, 9, 11)
        JOIN stock_locations sl ON sl.id = s.location_id
