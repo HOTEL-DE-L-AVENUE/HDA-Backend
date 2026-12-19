@@ -977,6 +977,9 @@ async function activeOrderByTableHandler(req, res) {
       creator_name: creatorName || null,
       details_available: detailsAvailable,
       ...(detailsAvailable ? {
+        client_nom: order.client_nom ?? null,
+        client_prenom: order.client_prenom ?? null,
+        special_person_name: order.special_person_name ?? null,
         created_at: order.created_at,
         montant_total: Number(order.montant_total) || 0,
         items: (order.items || []).map((item) => ({
