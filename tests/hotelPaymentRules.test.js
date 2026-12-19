@@ -10,6 +10,18 @@ const { pool } = require('../config/db');
 
 const mode = (moyen_paiement, montant) => ({ moyen_paiement, montant });
 
+test('autorise une réservation entièrement gratuite à 0 MGA', () => {
+  const result = validateHotelPayment({
+    amount: 0,
+    balanceDue: 0,
+    methods: [mode('GRATUIT', 0)],
+    canAuthorizeFree: true,
+  });
+  assert.equal(result.amount, 0);
+  assert.equal(result.amountFree, 0);
+  assert.equal(result.remainingDue, 0);
+});
+
 // 1. Paiement total en espèces.
 test('paiement total en espèces encaisse exactement le solde', () => {
   const payment = validateHotelPayment({ amount: 200000, balanceDue: 200000, methods: [mode('ESPECES', 200000)] });
@@ -155,8 +167,15 @@ test('deux confirmations concurrentes de la même opération ne créent qu’un 
         state.transactions.push({ params });
         return [{ insertId: state.transactions.length }, []];
       }
+      if (normalized.includes('AS total') && normalized.includes('bar_orders')) {
+        return [[{ total: 0 }], []];
+      }
+      if (normalized.includes('AS total') && normalized.includes('FROM orders o')) {
+        return [[{ total: 0 }], []];
+      }
       if (normalized.startsWith('UPDATE reservations')) {
-        const [covered, collected, free, credit, remaining, id] = params;
+        const [effectiveTotal, covered, collected, free, credit, remaining, id] = params;
+        state.reservation.montant_total = effectiveTotal;
         state.reservation.montant_paye += covered;
         state.reservation.montant_encaisse += collected;
         state.reservation.montant_gratuit += free;
@@ -164,6 +183,12 @@ test('deux confirmations concurrentes de la même opération ne créent qu’un 
         if (remaining <= 0 && ['CHECKED_IN', 'EN_COURS'].includes(state.reservation.statut)) state.reservation.statut = 'TERMINEE';
         assert.equal(id, state.reservation.id);
         return [{ affectedRows: 1 }, []];
+      }
+      if (normalized.startsWith('UPDATE bar_orders')) {
+        return [{ affectedRows: 0 }, []];
+      }
+      if (normalized.startsWith('UPDATE orders')) {
+        return [{ affectedRows: 0 }, []];
       }
       throw new Error(`Unexpected SQL in payment test: ${normalized}`);
     },
