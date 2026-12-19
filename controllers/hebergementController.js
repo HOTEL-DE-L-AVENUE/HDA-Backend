@@ -480,6 +480,26 @@ const roomMinibarCrud = createCrudController(heb.RoomMinibar, { filterable: ['ro
 const roomStatusHistoryCrud = createCrudController(heb.RoomStatusHistory, { filterable: ['room_id'] });
 const reservationsCrud = createCrudController(heb.Reservations, { filterable: ['client_id', 'room_id', 'statut'] });
 
+async function activeRoomGuestsHandler(req, res) {
+  const [rows] = await pool.query(
+    `SELECT r.id AS reservation_id, r.client_id, r.room_id,
+            rm.numero AS room_numero,
+            c.nom AS client_nom, c.prenom AS client_prenom,
+            rg.nom AS guest_nom, rg.prenom AS guest_prenom
+       FROM reservations r
+       LEFT JOIN rooms rm ON rm.id = r.room_id
+       LEFT JOIN clients c ON c.id = r.client_id
+       LEFT JOIN reservation_guests rg ON rg.reservation_id = r.id
+      WHERE UPPER(COALESCE(r.statut, '')) IN ('EN_COURS', 'CHECKED_IN')
+        AND (
+          EXISTS (SELECT 1 FROM stays s WHERE s.reservation_id = r.id AND s.checkout_at IS NULL)
+          OR NOT EXISTS (SELECT 1 FROM stays s WHERE s.reservation_id = r.id)
+        )
+      ORDER BY rm.numero, c.nom, c.prenom, rg.nom, rg.prenom`
+  );
+  return ok(res, rows);
+}
+
 // Transferts / excursions saisis manuellement : nettoie la liste reçue (tableau ou
 // chaîne JSON) et calcule leur total. Retourne { json: null, total: 0 } si vide.
 const EXTRA_SERVICE_TYPES = ['TRANSFERT', 'EXCURSION'];
@@ -1347,7 +1367,7 @@ module.exports = {
   roomTypesCrud, roomsCrud, equipmentsCrud, roomEquipmentsCrud, roomMaintenanceCrud, maintenanceWorkersCrud,
   roomMinibarCrud, roomStatusHistoryCrud, reservationsCrud, reservationGuestsCrud,
   staysCrud, housekeepingCrud, lostAndFoundCrud, minibarConsumptionsCrud,
-  availabilityHandler, availableRoomsHandler, updateRoomHandler, updateRoomTypeHandler, createReservationHandler, validateReservationDiscountHandler, reservationPaymentsHandler, reservationRoomOrdersHandler, createReservationPaymentHandler, createMaintenanceHandler, checkInHandler, checkOutHandler,
+  availabilityHandler, availableRoomsHandler, updateRoomHandler, updateRoomTypeHandler, createReservationHandler, validateReservationDiscountHandler, activeRoomGuestsHandler, reservationPaymentsHandler, reservationRoomOrdersHandler, createReservationPaymentHandler, createMaintenanceHandler, checkInHandler, checkOutHandler,
   updateMaintenanceStatusHandler, maintenanceStatsHandler, reservationStatsHandler,
   reservationCollectionReportHandler, saveReservationCollectionReportHandler,
   updateRoomStatusHandler, equipmentByCodeHandler, equipmentCategoriesHandler, createEquipmentHandler, updateEquipmentHandler,
