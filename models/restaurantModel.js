@@ -372,6 +372,16 @@ function restaurantOrderScope(whereSql = '') {
   return `source_module = 'RESTAURANT' AND (${trimmed})`;
 }
 
+function openRestaurantOrdersWhere(whereSql = '') {
+  const trimmed = String(whereSql || '').trim();
+  const activePredicate = '(cloturee = 0 OR cloturee IS NULL)';
+  if (!trimmed) return `WHERE ${activePredicate}`;
+  if (trimmed.toUpperCase().startsWith('WHERE')) {
+    return trimmed.replace(/^WHERE/i, `WHERE ${activePredicate} AND (`) + ')';
+  }
+  return `${activePredicate} AND (${trimmed})`;
+}
+
 const OrderItems = createCrudModel({
   table: 'order_items', pk: 'id',
   fields: ['order_id', 'product_id', 'quantite', 'prix_unitaire', 'cuisson', 'consommation', 'statut_cuisine'],
@@ -1195,16 +1205,7 @@ Orders.findAll = async function(options) {
   const opts = options ? { ...options } : {};
   opts.whereSql = restaurantOrderScope(opts.whereSql);
   if (!opts.include_closed) {
-    if (!opts.whereSql) {
-      opts.whereSql = 'WHERE (cloturee = 0 OR cloturee IS NULL)';
-    } else if (!opts.whereSql.includes('cloturee')) {
-      const trimmed = opts.whereSql.trim();
-      if (trimmed.toUpperCase().startsWith('WHERE')) {
-        opts.whereSql = trimmed.replace(/^WHERE/i, 'WHERE (cloturee = 0 OR cloturee IS NULL) AND (') + ')';
-      } else {
-        opts.whereSql = '(cloturee = 0 OR cloturee IS NULL) AND (' + trimmed + ')';
-      }
-    }
+    opts.whereSql = openRestaurantOrdersWhere(opts.whereSql);
   }
   const rows = await ordersFindAll.call(this, opts);
   return Promise.all(rows.map((row) => orderWithItems(row.id)));
@@ -1213,6 +1214,7 @@ Orders.findAll = async function(options) {
 Orders.count = async function(options) {
   const opts = options ? { ...options } : {};
   opts.whereSql = restaurantOrderScope(opts.whereSql);
+  if (!opts.include_closed) opts.whereSql = openRestaurantOrdersWhere(opts.whereSql);
   return ordersCount.call(this, opts);
 };
 
