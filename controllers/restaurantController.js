@@ -131,9 +131,9 @@ async function saveRestaurantReportHandler(req, res) {
 }
 
 async function getProductHistoryHandler(req, res) {
-  const { dateFrom, dateTo, productName } = req.query;
+  const { dateFrom, dateTo, productName, paymentMethod } = req.query;
   await resto.ensureRestaurantSchema();
-  const history = await getProductHistory({ dateFrom, dateTo, productName });
+  const history = await getProductHistory({ dateFrom, dateTo, productName, paymentMethod });
   return ok(res, history);
 }
 
