@@ -333,8 +333,8 @@ async function saveBarReportHandler(req, res) {
 }
 
 async function getProductHistoryHandler(req, res) {
-  const { dateFrom, dateTo, productName } = req.query;
-  const history = await getProductHistory({ dateFrom, dateTo, productName });
+  const { dateFrom, dateTo, productName, paymentMethod } = req.query;
+  const history = await getProductHistory({ dateFrom, dateTo, productName, paymentMethod });
   return ok(res, history);
 }
 

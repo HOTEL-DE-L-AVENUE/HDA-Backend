@@ -8,8 +8,9 @@ const ApiError = require('../utils/ApiError');
 const barSalesUnionSql = `
   SELECT bt.id AS sale_id, bt.order_id, bt.product_id,
          bt.quantite, bt.prix_unitaire,
-         COALESCE(bo.paid_at, bt.created_at) AS sale_at,
+         COALESCE(bo.paid_at, bo.cloture_at, bt.created_at) AS sale_at,
          payment_modes.modes_paiement AS modes_paiement,
+         credit_modes.credit_details AS credit_details,
          bp.nom COLLATE utf8mb4_unicode_ci AS snapshot_nom,
          bp.categorie COLLATE utf8mb4_unicode_ci AS snapshot_categorie
     FROM bar_transactions bt
@@ -26,6 +27,20 @@ const barSalesUnionSql = `
          )
        GROUP BY payment.order_id
     ) payment_modes ON payment_modes.order_id = bt.order_id
+    LEFT JOIN (
+      SELECT payment.order_id,
+             GROUP_CONCAT(DISTINCT CONCAT(payment.id, '~', COALESCE(payment.credit_person, ''), '~', payment.montant)
+                          SEPARATOR '||') AS credit_details
+        FROM bar_order_payments payment
+       WHERE payment.moyen_paiement = 'CREDIT'
+         AND payment.montant > 0
+         AND payment.reversal_of_payment_id IS NULL
+         AND NOT EXISTS (
+           SELECT 1 FROM bar_order_payments reversal
+            WHERE reversal.reversal_of_payment_id = payment.id
+         )
+       GROUP BY payment.order_id
+    ) credit_modes ON credit_modes.order_id = bt.order_id
     LEFT JOIN bar_products bp ON bp.id = bt.product_id
    WHERE (
        (bt.order_id IS NULL AND bt.statut = 'PAYEE')
@@ -51,6 +66,7 @@ const barSalesUnionSql = `
          i.quantite, i.prix AS prix_unitaire,
          COALESCE(bo.paid_at, bo.cloture_at, bo.created_at) AS sale_at,
          payment_modes.modes_paiement AS modes_paiement,
+         credit_modes.credit_details AS credit_details,
          i.nom COLLATE utf8mb4_unicode_ci AS snapshot_nom,
          'Bar' COLLATE utf8mb4_unicode_ci AS snapshot_categorie
     FROM bar_order_items i
@@ -67,6 +83,20 @@ const barSalesUnionSql = `
          )
        GROUP BY payment.order_id
     ) payment_modes ON payment_modes.order_id = bo.id
+    LEFT JOIN (
+      SELECT payment.order_id,
+             GROUP_CONCAT(DISTINCT CONCAT(payment.id, '~', COALESCE(payment.credit_person, ''), '~', payment.montant)
+                          SEPARATOR '||') AS credit_details
+        FROM bar_order_payments payment
+       WHERE payment.moyen_paiement = 'CREDIT'
+         AND payment.montant > 0
+         AND payment.reversal_of_payment_id IS NULL
+         AND NOT EXISTS (
+           SELECT 1 FROM bar_order_payments reversal
+            WHERE reversal.reversal_of_payment_id = payment.id
+         )
+       GROUP BY payment.order_id
+    ) credit_modes ON credit_modes.order_id = bo.id
    WHERE COALESCE(i.source_module, 'BAR') = 'BAR'
      AND UPPER(COALESCE(bo.statut, '')) IN ('ENCAISSEE', 'CLOTUREE', 'PAYEE')`;
 
@@ -93,7 +123,7 @@ async function ensureProductHistoryExclusions() {
  * Récupère l'historique des produits vendus (encaissés) entre deux dates.
  * Se base sur bar_transactions (statut = 'PAYEE') pour ne compter que le vendu réel.
  */
-async function getProductHistory({ dateFrom, dateTo, productName } = {}) {
+async function getProductHistory({ dateFrom, dateTo, productName, paymentMethod } = {}) {
   const { ensureBarOrderTables } = require('./barOrder.model');
   const { ensureBarTransactionsSchema } = require('./barTransaction.model');
   await ensureBarOrderTables();
@@ -124,6 +154,22 @@ async function getProductHistory({ dateFrom, dateTo, productName } = {}) {
     conditions.push("COALESCE(bp.nom, s.snapshot_nom, CONCAT('Produit #', s.product_id)) LIKE ?");
     params.push(`%${String(productName).trim()}%`);
   }
+  if (paymentMethod && String(paymentMethod).trim()) {
+    conditions.push(`(
+      s.order_id IS NOT NULL AND EXISTS (
+        SELECT 1 FROM bar_order_payments filter_payment
+         WHERE filter_payment.order_id = s.order_id
+           AND UPPER(filter_payment.moyen_paiement) = ?
+           AND filter_payment.montant > 0
+           AND filter_payment.reversal_of_payment_id IS NULL
+           AND NOT EXISTS (
+             SELECT 1 FROM bar_order_payments filter_reversal
+              WHERE filter_reversal.reversal_of_payment_id = filter_payment.id
+           )
+      )
+    )`);
+    params.push(String(paymentMethod).trim().toUpperCase());
+  }
 
   const sql = `
     SELECT
@@ -132,6 +178,11 @@ async function getProductHistory({ dateFrom, dateTo, productName } = {}) {
       COALESCE(bp.nom, s.snapshot_nom, CONCAT('Produit #', s.product_id)) AS produit,
       COALESCE(bp.categorie, s.snapshot_categorie, 'Autre') AS categorie,
       GROUP_CONCAT(DISTINCT COALESCE(s.modes_paiement, 'INCONNU') SEPARATOR ', ') AS modes_paiement,
+      GROUP_CONCAT(DISTINCT
+        CASE WHEN s.credit_details IS NOT NULL
+          THEN CONCAT(s.order_id, '~', s.credit_details)
+          ELSE NULL END
+        SEPARATOR '||') AS credit_details,
       SUM(s.quantite) AS quantite_totale,
       SUM(s.quantite * s.prix_unitaire) AS montant_total,
       COUNT(DISTINCT s.order_id) AS nb_commandes
@@ -167,6 +218,7 @@ async function getProductHistory({ dateFrom, dateTo, productName } = {}) {
     produit: row.produit,
     categorie: row.categorie || 'Autre',
     modes_paiement: row.modes_paiement || 'INCONNU',
+    credit_details: row.credit_details || null,
     quantite_totale: Number(row.quantite_totale || 0),
     montant_total: Number(row.montant_total || 0),
     nb_commandes: Number(row.nb_commandes || 0),

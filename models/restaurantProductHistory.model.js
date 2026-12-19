@@ -15,7 +15,7 @@ async function ensureRestaurantSaleHides() {
  * Récupère l'historique des produits vendus (commandes payées) entre deux dates.
  * Se base sur orders + order_items (statut = 'PAYEE') pour ne compter que le vendu réel.
  */
-async function getProductHistory({ dateFrom, dateTo, productName } = {}) {
+async function getProductHistory({ dateFrom, dateTo, productName, paymentMethod } = {}) {
   await ensureRestaurantSaleHides();
   const params = [];
   const conditions = [
@@ -24,27 +24,42 @@ async function getProductHistory({ dateFrom, dateTo, productName } = {}) {
   ];
 
   if (dateFrom) {
-    conditions.push('DATE(o.created_at) >= ?');
+    conditions.push('DATE(COALESCE(o.paid_at, o.cloture_at, o.created_at)) >= ?');
     params.push(dateFrom);
   }
   if (dateTo) {
-    conditions.push('DATE(o.created_at) <= ?');
+    conditions.push('DATE(COALESCE(o.paid_at, o.cloture_at, o.created_at)) <= ?');
     params.push(dateTo);
   }
   if (productName && String(productName).trim()) {
     conditions.push('COALESCE(oi.product_nom, p.nom, bp.nom) LIKE ?');
     params.push(`%${String(productName).trim()}%`);
   }
+  if (paymentMethod && String(paymentMethod).trim()) {
+    conditions.push(`EXISTS (
+      SELECT 1 FROM payments filter_payment
+       WHERE filter_payment.order_id = o.id
+         AND UPPER(filter_payment.moyen_paiement) = ?
+         AND filter_payment.montant > 0
+         AND filter_payment.reversal_of_payment_id IS NULL
+         AND NOT EXISTS (
+           SELECT 1 FROM payments filter_reversal
+            WHERE filter_reversal.reversal_of_payment_id = filter_payment.id
+         )
+    )`);
+    params.push(String(paymentMethod).trim().toUpperCase());
+  }
 
   const sql = `
     SELECT
-      DATE(o.created_at) AS date_vente,
+      DATE(COALESCE(o.paid_at, o.cloture_at, o.created_at)) AS date_vente,
       COALESCE(oi.source_product_id, oi.product_id) AS product_id,
       COALESCE(oi.product_nom, p.nom, bp.nom, CONCAT('Produit #', oi.product_id)) AS produit,
       COALESCE(c.nom, bp.categorie, 'Autre') AS categorie,
       GROUP_CONCAT(DISTINCT COALESCE(payment_modes.modes_paiement, o.moyen_paiement_prevu, 'INCONNU')
                    ORDER BY COALESCE(payment_modes.modes_paiement, o.moyen_paiement_prevu, 'INCONNU')
                    SEPARATOR ', ') AS modes_paiement,
+      GROUP_CONCAT(DISTINCT credit_summary.credit_details SEPARATOR '||') AS credit_details,
       SUM(oi.quantite) AS quantite_totale,
       SUM(oi.quantite * oi.prix_unitaire) AS montant_total,
       COUNT(DISTINCT o.id) AS nb_commandes
@@ -63,12 +78,26 @@ async function getProductHistory({ dateFrom, dateTo, productName } = {}) {
          )
        GROUP BY payment.order_id
     ) payment_modes ON payment_modes.order_id = o.id
+    LEFT JOIN (
+       SELECT payment.order_id,
+              GROUP_CONCAT(DISTINCT CONCAT(payment.id, '~', COALESCE(payment.credit_person, ''), '~', payment.montant)
+                           SEPARATOR '||') AS credit_details
+         FROM payments payment
+        WHERE payment.moyen_paiement = 'CREDIT'
+          AND payment.montant > 0
+          AND payment.reversal_of_payment_id IS NULL
+          AND NOT EXISTS (
+            SELECT 1 FROM payments reversal
+             WHERE reversal.reversal_of_payment_id = payment.id
+          )
+        GROUP BY payment.order_id
+    ) credit_summary ON credit_summary.order_id = o.id
     LEFT JOIN products p ON p.id = oi.product_id
     LEFT JOIN categories c ON c.id = p.category_id
     LEFT JOIN bar_products bp ON bp.id = oi.source_product_id AND oi.source_module = 'BAR'
     WHERE ${conditions.join(' AND ')} AND hidden.order_id IS NULL
     GROUP BY
-      DATE(o.created_at),
+      DATE(COALESCE(o.paid_at, o.cloture_at, o.created_at)),
       COALESCE(oi.source_product_id, oi.product_id),
       COALESCE(oi.product_nom, p.nom, bp.nom, CONCAT('Produit #', oi.product_id)),
       COALESCE(c.nom, bp.categorie, 'Autre')
@@ -85,6 +114,7 @@ async function getProductHistory({ dateFrom, dateTo, productName } = {}) {
     produit: row.produit,
     categorie: row.categorie,
     modes_paiement: row.modes_paiement || 'INCONNU',
+    credit_details: row.credit_details || null,
     quantite_totale: Number(row.quantite_totale || 0),
     montant_total: Number(row.montant_total || 0),
     nb_commandes: Number(row.nb_commandes || 0),

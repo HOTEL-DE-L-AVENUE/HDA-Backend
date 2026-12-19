@@ -86,6 +86,8 @@ async function findReservationWithDetails(id) {
             modifier.nom AS modified_by_nom, modifier.prenom AS modified_by_prenom,
             (COALESCE(r.montant_paye, 0) >= COALESCE(r.montant_total, 0)) AS est_payee,
             CASE
+              WHEN UPPER(COALESCE(r.type_reservation, '')) = 'GRATUIT'
+                THEN 'GRATUIT'
               WHEN GREATEST(COALESCE(r.montant_total, 0) - COALESCE(r.montant_paye, 0), 0) <= 0
                 THEN CASE WHEN COALESCE(r.montant_gratuit, 0) > 0 THEN 'GRATUIT' ELSE 'PAYE' END
               WHEN COALESCE(r.montant_credit, 0) > 0 THEN 'CREDIT'
@@ -105,6 +107,8 @@ async function findReservationWithDetails(id) {
     query = `SELECT r.*, c.nom AS client_nom, c.prenom AS client_prenom, room.numero AS room_numero,
             (COALESCE(r.montant_paye, 0) >= COALESCE(r.montant_total, 0)) AS est_payee,
             CASE
+              WHEN UPPER(COALESCE(r.type_reservation, '')) = 'GRATUIT'
+                THEN 'GRATUIT'
               WHEN GREATEST(COALESCE(r.montant_total, 0) - COALESCE(r.montant_paye, 0), 0) <= 0
                 THEN CASE WHEN COALESCE(r.montant_gratuit, 0) > 0 THEN 'GRATUIT' ELSE 'PAYE' END
               WHEN COALESCE(r.montant_credit, 0) > 0 THEN 'CREDIT'
@@ -557,7 +561,7 @@ async function applyReservationPaymentTransaction(conn, reservationId, {
     const [[reservation]] = await conn.query(
       `SELECT id, client_id, montant_total, montant_paye, montant_encaisse, montant_credit,
               montant_gratuit, statut, laundry_included, laundry_price, services_extras,
-              services_extras_total
+              services_extras_total, room_id
          FROM reservations WHERE id = ? FOR UPDATE`,
       [reservationId]
     );
@@ -565,6 +569,34 @@ async function applyReservationPaymentTransaction(conn, reservationId, {
     if (String(reservation.statut || '').toUpperCase() === 'ANNULEE') {
       throw new Error('Cette réservation ne peut plus être encaissée.');
     }
+
+    const roomId = Number(reservation.room_id || 0);
+    const [[barRoomCharge]] = await conn.query(
+      `SELECT COALESCE(SUM(GREATEST(bo.montant_total - COALESCE(paid.total, 0), 0)), 0) AS total
+         FROM bar_orders bo
+         LEFT JOIN (
+           SELECT order_id, SUM(montant) AS total FROM bar_order_payments GROUP BY order_id
+         ) paid ON paid.order_id = bo.id
+        WHERE COALESCE(bo.room_account_paid, 0) = 0
+          AND bo.statut <> 'ANNULEE'
+          AND bo.statut <> 'CLOTUREE'
+          AND (bo.hotel_reservation_id = ? OR (bo.hotel_reservation_id IS NULL AND bo.room_id = ?))`,
+      [reservation.id, roomId]
+    );
+    const [[restaurantRoomCharge]] = await conn.query(
+      `SELECT COALESCE(SUM(GREATEST(o.montant_total - COALESCE(paid.total, 0), 0)), 0) AS total
+         FROM orders o
+         LEFT JOIN (
+           SELECT order_id, SUM(montant) AS total FROM payments GROUP BY order_id
+         ) paid ON paid.order_id = o.id
+        WHERE o.source_module = 'RESTAURANT'
+          AND UPPER(COALESCE(o.location_type, '')) = 'CHAMBRE'
+          AND o.statut NOT IN ('ANNULEE', 'PAYE', 'PAYEE', 'CLOTUREE')
+          AND (o.hotel_reservation_id = ? OR (o.hotel_reservation_id IS NULL AND o.room_id = ?))`,
+      [reservation.id, roomId]
+    );
+    const roomChargeTotal = roundMoney(Number(barRoomCharge.total || 0) + Number(restaurantRoomCharge.total || 0));
+    const effectiveTotal = roundMoney(Number(reservation.montant_total || 0) + roomChargeTotal);
 
     const [[previous]] = await conn.query(
       'SELECT id, montant, details FROM reservation_payments WHERE reservation_id = ? AND idempotency_key = ? LIMIT 1',
@@ -580,8 +612,8 @@ async function applyReservationPaymentTransaction(conn, reservationId, {
       };
     }
 
-    const due = roundMoney(Number(reservation.montant_total || 0) - Number(reservation.montant_paye || 0));
-    if (!(Number(reservation.montant_total) > 0)) throw new Error('Montant de réservation invalide.');
+    const due = roundMoney(effectiveTotal - Number(reservation.montant_paye || 0));
+    if (!(effectiveTotal > 0)) throw new Error('Montant de réservation invalide.');
     const payment = validateHotelPayment({
       amount,
       balanceDue: due,
@@ -604,15 +636,21 @@ async function applyReservationPaymentTransaction(conn, reservationId, {
     );
     const sequence = Number(count) + 1;
     const baseRef = `HOTEL-RESERVATION-${reservation.id}-R${sequence}`;
-    const paymentStatus = getHotelPaymentStatus({
-      total: reservation.montant_total,
+    const paymentStatus = effectiveTotal <= 0
+      ? 'GRATUIT'
+      : getHotelPaymentStatus({
+      total: effectiveTotal,
       covered: Number(reservation.montant_paye || 0) + payment.amountCollected + payment.amountFree,
       credit: payment.creditBalance,
       free: Number(reservation.montant_gratuit || 0) + payment.amountFree,
     });
-    const methodsForStorage = payment.methods.map(({ moyen_paiement, montant }) => ({ moyen_paiement, montant }));
+    const methodsForStorage = payment.methods.map(({ moyen_paiement, montant, credit_person }) => ({
+      moyen_paiement,
+      montant,
+      ...(credit_person ? { credit_person } : {}),
+    }));
     const details = {
-      montant_total: Number(reservation.montant_total),
+      montant_total: effectiveTotal,
       laundry_price: reservation.laundry_included ? Number(reservation.laundry_price || 0) : 0,
       services_extras: extras,
       modes_paiement: methodsForStorage,
@@ -648,14 +686,39 @@ async function applyReservationPaymentTransaction(conn, reservationId, {
     const nextCredit = roundMoney(payment.creditBalance);
     await conn.query(
       `UPDATE reservations
-          SET montant_paye = montant_paye + ?,
+          SET montant_total = ?,
+              montant_paye = montant_paye + ?,
               montant_encaisse = montant_encaisse + ?,
               montant_gratuit = montant_gratuit + ?,
               montant_credit = ?,
-              statut = CASE WHEN ? <= 0 AND statut IN ('CHECKED_IN', 'EN_COURS') THEN 'TERMINEE' ELSE statut END
+              statut = CASE
+                WHEN statut IN ('CHECKED_IN', 'EN_COURS', 'CONFIRMEE')
+                  THEN 'TERMINEE'
+                ELSE statut
+              END
         WHERE id = ?`,
-      [covered, payment.amountCollected, payment.amountFree, nextCredit, payment.remainingDue, reservation.id]
+      [effectiveTotal, covered, payment.amountCollected, payment.amountFree, nextCredit, reservation.id]
     );
+
+    if (payment.remainingDue <= 0) {
+      await conn.query(
+        `UPDATE bar_orders
+            SET room_account_paid = 1, statut = 'CLOTUREE', cloture_at = NOW()
+          WHERE COALESCE(room_account_paid, 0) = 0
+            AND statut <> 'ANNULEE'
+            AND (hotel_reservation_id = ? OR (hotel_reservation_id IS NULL AND room_id = ?))`,
+        [reservation.id, roomId]
+      );
+      await conn.query(
+        `UPDATE orders
+            SET statut = 'PAYEE', paid_at = NOW(), paid_by = ?
+          WHERE source_module = 'RESTAURANT'
+            AND UPPER(COALESCE(location_type, '')) = 'CHAMBRE'
+            AND statut NOT IN ('ANNULEE', 'PAYE', 'PAYEE', 'CLOTUREE')
+            AND (hotel_reservation_id = ? OR (hotel_reservation_id IS NULL AND room_id = ?))`,
+        [createdBy, reservation.id, roomId]
+      );
+    }
 
     return {
       reservation_id: reservation.id,
@@ -915,17 +978,47 @@ async function checkIn(reservationId) {
 // Check-out : clôture le séjour, passe la réservation en "TERMINEE" et la chambre en "NETTOYAGE"
 async function checkOut(stayId) {
   return withTransaction(async (conn) => {
-    const [stayRows] = await conn.query('SELECT s.*, r.room_id, r.id as reservation_id, r.client_id, r.montant_total FROM stays s JOIN reservations r ON r.id = s.reservation_id WHERE s.id = ?', [stayId]);
+    const [stayRows] = await conn.query('SELECT s.*, r.room_id, r.id as reservation_id, r.client_id, r.montant_total, r.type_reservation FROM stays s JOIN reservations r ON r.id = s.reservation_id WHERE s.id = ?', [stayId]);
     const stay = stayRows[0];
     if (!stay) throw new Error(`Séjour #${stayId} introuvable`);
 
+    const [[barCharges]] = await conn.query(
+      `SELECT COUNT(*) AS total
+         FROM bar_orders
+        WHERE statut <> 'ANNULEE'
+          AND statut <> 'CLOTUREE'
+          AND room_account_paid = 0
+          AND (hotel_reservation_id = ? OR (hotel_reservation_id IS NULL AND room_id = ?))`,
+      [stay.reservation_id, stay.room_id]
+    );
+    const [[restaurantCharges]] = await conn.query(
+      `SELECT COUNT(*) AS total
+         FROM orders
+        WHERE source_module = 'RESTAURANT'
+          AND statut NOT IN ('ANNULEE', 'PAYE', 'PAYEE', 'CLOTUREE')
+          AND (
+            UPPER(COALESCE(location_type, '')) = 'CHAMBRE'
+            OR hotel_reservation_id IS NOT NULL
+            OR room_id IS NOT NULL
+          )
+          AND (hotel_reservation_id = ? OR (hotel_reservation_id IS NULL AND room_id = ?))`,
+      [stay.reservation_id, stay.room_id]
+    );
+    const hasRoomOrders = Number(barCharges.total || 0) > 0 || Number(restaurantCharges.total || 0) > 0;
+    const isFreeReservation = String(stay.type_reservation || '').toUpperCase() === 'GRATUIT'
+      || Number(stay.montant_total || 0) <= 0;
+    if (hasRoomOrders && isFreeReservation) {
+      throw new Error('Cette chambre contient des commandes Bar ou Restaurant. Encaissez-les avant la sortie.');
+    }
+    const roomStatus = isFreeReservation && !hasRoomOrders ? 'LIBRE' : 'NETTOYAGE';
+
     await conn.query('UPDATE stays SET checkout_at = NOW() WHERE id = ?', [stayId]);
     await conn.query('UPDATE reservations SET statut = "TERMINEE" WHERE id = ?', [stay.reservation_id]);
-    await conn.query('UPDATE rooms SET statut = "NETTOYAGE" WHERE id = ?', [stay.room_id]);
+    await conn.query('UPDATE rooms SET statut = ? WHERE id = ?', [roomStatus, stay.room_id]);
     await conn.query(
       `INSERT INTO room_status_history (room_id, ancien_statut, nouveau_statut, changed_at)
-       VALUES (?, 'OCCUPEE', 'NETTOYAGE', NOW())`,
-      [stay.room_id]
+       VALUES (?, 'OCCUPEE', ?, NOW())`,
+      [stay.room_id, roomStatus]
     );
 
     // Create financial transaction for accommodation checkout revenue

@@ -8,11 +8,33 @@ const toCents = (value) => Math.round(roundMoney(value) * 100);
 function validateHotelPayment({ amount, balanceDue, currentCredit = 0, methods, canAuthorizeFree = false }) {
   const targetCents = toCents(amount);
   const dueCents = toCents(balanceDue);
-  if (!Number.isFinite(Number(amount)) || targetCents <= 0) {
+  if (!Number.isFinite(Number(amount)) || targetCents < 0) {
     throw new Error('Le montant à régler doit être un nombre positif.');
   }
-  if (!Number.isFinite(Number(balanceDue)) || dueCents <= 0) {
+  if (!Number.isFinite(Number(balanceDue)) || dueCents < 0) {
     throw new Error('Aucun solde ne peut être encaissé sur cette réservation.');
+  }
+  if (dueCents === 0 && targetCents === 0) {
+    if (!Array.isArray(methods) || methods.length !== 1
+        || String(methods[0]?.moyen_paiement || '').trim().toUpperCase() !== 'GRATUIT'
+        || toCents(methods[0]?.montant) !== 0) {
+      throw new Error('Une réservation gratuite doit être enregistrée avec le mode Gratuit à 0 MGA.');
+    }
+    if (!canAuthorizeFree) {
+      throw new Error('Seule la direction peut autoriser une gratuité.');
+    }
+    return {
+      amount: 0,
+      methods: [{ moyen_paiement: 'GRATUIT', montant: 0, cents: 0 }],
+      amountCollected: 0,
+      amountFree: 0,
+      amountCredit: 0,
+      remainingDue: 0,
+      creditBalance: 0,
+    };
+  }
+  if (targetCents <= 0) {
+    throw new Error('Le montant à régler doit être un nombre positif.');
   }
   if (targetCents > dueCents) {
     throw new Error('Le montant demandé dépasse le solde restant à payer.');
@@ -34,7 +56,11 @@ function validateHotelPayment({ amount, balanceDue, currentCredit = 0, methods, 
     if (method === 'GRATUIT' && !canAuthorizeFree) {
       throw new Error('Seule la direction peut autoriser une gratuité.');
     }
-    return { moyen_paiement: method, montant: methodCents / 100, cents: methodCents };
+    const creditPerson = method === 'CREDIT' ? String(item?.credit_person || '').trim() : '';
+    if (method === 'CREDIT' && !creditPerson) {
+      throw new Error('Indiquez le nom de la personne pour le paiement à crédit.');
+    }
+    return { moyen_paiement: method, montant: methodCents / 100, cents: methodCents, credit_person: creditPerson || null };
   });
 
   const allocatedCents = normalizedMethods.reduce((sum, item) => sum + item.cents, 0);
