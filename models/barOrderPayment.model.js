@@ -148,10 +148,15 @@ async function recordBarOrderPayments({ orderId, payments, user }) {
   const actorId = Number(user?.id_admin ?? user?.id) || null;
   return withTransaction(async (conn) => {
     const [[order]] = await conn.query(
-      'SELECT id, montant_total, statut, table_id FROM bar_orders WHERE id = ? FOR UPDATE',
+      'SELECT id, montant_total, statut, table_id, observation, hotel_reservation_id, room_id FROM bar_orders WHERE id = ? FOR UPDATE',
       [orderId]
     );
     if (!order) throw ApiError.notFound('Commande Bar introuvable.');
+    if (String(order.observation || '').trim().toUpperCase() === 'CHAMBRE'
+        || Number(order.hotel_reservation_id) > 0
+        || Number(order.room_id) > 0) {
+      throw ApiError.conflict('Les commandes Chambre sont ajoutées au compte Hôtel et ne peuvent pas être encaissées au Bar.');
+    }
     const role = String(user?.role || '').toLowerCase();
     const status = String(order.statut).toUpperCase();
     if (status !== 'SERVIE') {

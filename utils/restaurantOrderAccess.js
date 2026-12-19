@@ -50,6 +50,8 @@ function canModifyRestaurantOrderMetadata(order, actorRole, actorUserId, updates
     && sameText(updates.notes, order?.notes)
     && sameText(updates.locationType, order?.location_type)
     && sameText(updates.specialPersonName, order?.special_person_name)
+    && Number(updates.hotelReservationId || 0) === Number(order?.hotel_reservation_id || 0)
+    && Number(updates.roomId || 0) === Number(order?.room_id || 0)
     && samePaymentMethod;
 }
 

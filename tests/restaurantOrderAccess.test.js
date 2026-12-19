@@ -59,24 +59,29 @@ test('permet à une autre hôtesse d’ajouter des articles sans changer les inf
   const order = {
     created_by: 12,
     client_id: null,
-    table_id: 7,
+    table_id: null,
     moyen_paiement_prevu: 'ESPECES',
     notes: 'Sans sauce',
-    location_type: null,
-    special_person_name: null,
+    location_type: 'Chambre',
+    special_person_name: 'Aina Rabe — Chambre 101',
+    hotel_reservation_id: 25,
+    room_id: 3,
   };
   const unchanged = {
     clientId: 0,
-    tableId: 7,
+    tableId: 0,
     moyenPaiementPrevu: 'ESPECES',
     notes: 'Sans sauce',
-    locationType: undefined,
-    specialPersonName: undefined,
+    locationType: 'Chambre',
+    specialPersonName: 'Aina Rabe — Chambre 101',
+    hotelReservationId: 25,
+    roomId: 3,
   };
 
   assert.equal(canModifyRestaurantOrderMetadata(order, 'hotesse', 15, unchanged), true);
   assert.equal(canModifyRestaurantOrderMetadata(order, 'hotesse', 15, { ...unchanged, notes: 'Avec sauce' }), false);
   assert.equal(canModifyRestaurantOrderMetadata(order, 'hotesse', 15, { ...unchanged, tableId: 8 }), false);
+  assert.equal(canModifyRestaurantOrderMetadata(order, 'hotesse', 15, { ...unchanged, hotelReservationId: 26 }), false);
 });
 
 test('n’autorise l’ajout que sur une commande Restaurant encore active', () => {

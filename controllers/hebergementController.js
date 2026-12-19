@@ -1,5 +1,8 @@
 // controllers/hebergementController.js
 const heb = require('../models/hebergementModel');
+const restaurantModel = require('../models/restaurantModel');
+const barOrderModel = require('../models/barOrder.model');
+const { ensureBarOrderPaymentSchema } = require('../models/barOrderPayment.model');
 const hotelReport = require('../models/hotelReport.model');
 const hotelReservationReport = require('../models/hotelReservationReport.model');
 const whatsappModel = require('../models/hotelReportWhatsapp.model');
@@ -477,6 +480,26 @@ const roomMinibarCrud = createCrudController(heb.RoomMinibar, { filterable: ['ro
 const roomStatusHistoryCrud = createCrudController(heb.RoomStatusHistory, { filterable: ['room_id'] });
 const reservationsCrud = createCrudController(heb.Reservations, { filterable: ['client_id', 'room_id', 'statut'] });
 
+async function activeRoomGuestsHandler(req, res) {
+  const [rows] = await pool.query(
+    `SELECT r.id AS reservation_id, r.client_id, r.room_id,
+            rm.numero AS room_numero,
+            c.nom AS client_nom, c.prenom AS client_prenom,
+            rg.nom AS guest_nom, rg.prenom AS guest_prenom
+       FROM reservations r
+       LEFT JOIN rooms rm ON rm.id = r.room_id
+       LEFT JOIN clients c ON c.id = r.client_id
+       LEFT JOIN reservation_guests rg ON rg.reservation_id = r.id
+      WHERE UPPER(COALESCE(r.statut, '')) IN ('EN_COURS', 'CHECKED_IN')
+        AND (
+          EXISTS (SELECT 1 FROM stays s WHERE s.reservation_id = r.id AND s.checkout_at IS NULL)
+          OR NOT EXISTS (SELECT 1 FROM stays s WHERE s.reservation_id = r.id)
+        )
+      ORDER BY rm.numero, c.nom, c.prenom, rg.nom, rg.prenom`
+  );
+  return ok(res, rows);
+}
+
 // Transferts / excursions saisis manuellement : nettoie la liste reçue (tableau ou
 // chaîne JSON) et calcule leur total. Retourne { json: null, total: 0 } si vide.
 const EXTRA_SERVICE_TYPES = ['TRANSFERT', 'EXCURSION'];
@@ -674,6 +697,114 @@ async function createReservationHandler(req, res) {
 async function reservationPaymentsHandler(req, res) {
   const rows = await heb.listReservationPayments(req.params.id);
   return ok(res, rows);
+}
+
+async function reservationRoomOrdersHandler(req, res) {
+  const reservationId = Number(req.params.id);
+  if (!Number.isSafeInteger(reservationId) || reservationId <= 0) {
+    throw ApiError.badRequest('Identifiant de réservation invalide.');
+  }
+  const [[reservation]] = await pool.query(
+    `SELECT r.id, r.room_id, r.date_arrivee, r.date_depart, rm.numero AS room_numero
+       FROM reservations r
+       LEFT JOIN rooms rm ON rm.id = r.room_id
+      WHERE r.id = ? LIMIT 1`,
+    [reservationId]
+  );
+  if (!reservation) throw ApiError.notFound('Réservation introuvable.');
+
+  await Promise.all([
+    restaurantModel.ensureRestaurantSchema(),
+    barOrderModel.ensureBarOrderTables(),
+    ensureBarOrderPaymentSchema(),
+  ]);
+  const roomId = Number(reservation.room_id || 0);
+  const roomLabel = reservation.room_numero ? `Chambre ${reservation.room_numero}` : '';
+  const stayDates = [reservation.date_arrivee, reservation.date_depart];
+
+  const [barRows] = await pool.query(
+    `SELECT bo.id, bo.created_at, bo.montant_total, bo.statut,
+            COALESCE(paid.total, 0) AS montant_paye,
+            bi.nom AS item_nom, bi.quantite AS item_quantite, bi.prix AS item_prix
+       FROM bar_orders bo
+       LEFT JOIN (
+         SELECT order_id, SUM(montant) AS total FROM bar_order_payments GROUP BY order_id
+       ) paid ON paid.order_id = bo.id
+       LEFT JOIN bar_order_items bi ON bi.order_id = bo.id
+      WHERE COALESCE(bo.room_account_paid, 0) = 0
+        AND bo.statut NOT IN ('ANNULEE', 'CLOTUREE')
+        AND (
+          bo.hotel_reservation_id = ?
+          OR (bo.hotel_reservation_id IS NULL AND bo.room_id = ?
+              AND DATE(bo.created_at) BETWEEN DATE(?) AND DATE(?))
+        )
+      ORDER BY bo.created_at, bo.id, bi.id`,
+    [reservationId, roomId, ...stayDates]
+  );
+  const [restaurantRows] = await pool.query(
+    `SELECT o.id, o.created_at, o.montant_total, o.statut,
+            COALESCE(paid.total, 0) AS montant_paye,
+            COALESCE(oi.product_nom, p.nom, bp.nom, CONCAT('Article #', COALESCE(oi.source_product_id, oi.product_id))) AS item_nom,
+            oi.quantite AS item_quantite, oi.prix_unitaire AS item_prix
+       FROM orders o
+       LEFT JOIN (
+         SELECT order_id, SUM(montant) AS total FROM payments GROUP BY order_id
+       ) paid ON paid.order_id = o.id
+       LEFT JOIN order_items oi ON oi.order_id = o.id
+       LEFT JOIN products p ON p.id = oi.product_id
+       LEFT JOIN bar_products bp ON bp.id = oi.source_product_id AND oi.source_module = 'BAR'
+      WHERE o.source_module = 'RESTAURANT'
+        AND UPPER(COALESCE(o.location_type, '')) = 'CHAMBRE'
+        AND o.statut <> 'ANNULEE'
+        AND (
+          o.hotel_reservation_id = ?
+          OR (o.hotel_reservation_id IS NULL AND o.room_id = ?
+              AND DATE(o.created_at) BETWEEN DATE(?) AND DATE(?))
+          OR (o.hotel_reservation_id IS NULL AND o.room_id IS NULL
+              AND DATE(o.created_at) BETWEEN DATE(?) AND DATE(?)
+              AND ? <> '' AND LOCATE(?, COALESCE(o.special_person_name, '')) > 0)
+        )
+      ORDER BY o.created_at, o.id, oi.id`,
+    [reservationId, roomId, ...stayDates, ...stayDates, roomLabel, roomLabel]
+  );
+
+  const groupOrders = (rows, module) => {
+    const orders = new Map();
+    for (const row of rows) {
+      const id = Number(row.id);
+      let order = orders.get(id);
+      if (!order) {
+        const total = Math.max(0, Number(row.montant_total || 0) - Number(row.montant_paye || 0));
+        if (total <= 0) continue;
+        order = {
+          id,
+          module,
+          created_at: row.created_at,
+          total,
+          items: [],
+        };
+        orders.set(id, order);
+      }
+      if (row.item_nom) {
+        const quantity = Number(row.item_quantite || 0);
+        const unitPrice = Number(row.item_prix || 0);
+        order.items.push({
+          name: row.item_nom,
+          quantity,
+          unitPrice,
+          total: quantity * unitPrice,
+        });
+      }
+    }
+    return [...orders.values()];
+  };
+
+  return ok(res, {
+    orders: [
+      ...groupOrders(barRows, 'BAR'),
+      ...groupOrders(restaurantRows, 'RESTAURANT'),
+    ].sort((first, second) => new Date(first.created_at).getTime() - new Date(second.created_at).getTime()),
+  });
 }
 
 async function createReservationPaymentHandler(req, res) {
@@ -1236,7 +1367,7 @@ module.exports = {
   roomTypesCrud, roomsCrud, equipmentsCrud, roomEquipmentsCrud, roomMaintenanceCrud, maintenanceWorkersCrud,
   roomMinibarCrud, roomStatusHistoryCrud, reservationsCrud, reservationGuestsCrud,
   staysCrud, housekeepingCrud, lostAndFoundCrud, minibarConsumptionsCrud,
-  availabilityHandler, availableRoomsHandler, updateRoomHandler, updateRoomTypeHandler, createReservationHandler, validateReservationDiscountHandler, reservationPaymentsHandler, createReservationPaymentHandler, createMaintenanceHandler, checkInHandler, checkOutHandler,
+  availabilityHandler, availableRoomsHandler, updateRoomHandler, updateRoomTypeHandler, createReservationHandler, validateReservationDiscountHandler, activeRoomGuestsHandler, reservationPaymentsHandler, reservationRoomOrdersHandler, createReservationPaymentHandler, createMaintenanceHandler, checkInHandler, checkOutHandler,
   updateMaintenanceStatusHandler, maintenanceStatsHandler, reservationStatsHandler,
   reservationCollectionReportHandler, saveReservationCollectionReportHandler,
   updateRoomStatusHandler, equipmentByCodeHandler, equipmentCategoriesHandler, createEquipmentHandler, updateEquipmentHandler,
