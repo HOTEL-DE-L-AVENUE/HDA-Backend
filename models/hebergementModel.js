@@ -644,7 +644,11 @@ async function applyReservationPaymentTransaction(conn, reservationId, {
       credit: payment.creditBalance,
       free: Number(reservation.montant_gratuit || 0) + payment.amountFree,
     });
-    const methodsForStorage = payment.methods.map(({ moyen_paiement, montant }) => ({ moyen_paiement, montant }));
+    const methodsForStorage = payment.methods.map(({ moyen_paiement, montant, credit_person }) => ({
+      moyen_paiement,
+      montant,
+      ...(credit_person ? { credit_person } : {}),
+    }));
     const details = {
       montant_total: effectiveTotal,
       laundry_price: reservation.laundry_included ? Number(reservation.laundry_price || 0) : 0,
@@ -687,9 +691,13 @@ async function applyReservationPaymentTransaction(conn, reservationId, {
               montant_encaisse = montant_encaisse + ?,
               montant_gratuit = montant_gratuit + ?,
               montant_credit = ?,
-              statut = CASE WHEN ? <= 0 AND statut IN ('CHECKED_IN', 'EN_COURS') THEN 'TERMINEE' ELSE statut END
+              statut = CASE
+                WHEN statut IN ('CHECKED_IN', 'EN_COURS', 'CONFIRMEE')
+                  THEN 'TERMINEE'
+                ELSE statut
+              END
         WHERE id = ?`,
-      [effectiveTotal, covered, payment.amountCollected, payment.amountFree, nextCredit, payment.remainingDue, reservation.id]
+      [effectiveTotal, covered, payment.amountCollected, payment.amountFree, nextCredit, reservation.id]
     );
 
     if (payment.remainingDue <= 0) {

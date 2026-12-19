@@ -81,7 +81,7 @@ test('refuse une répartition inférieure au montant à encaisser', () => {
 
 // 8. Crédit comptabilisé comme dette, pas comme argent reçu.
 test('le crédit ne constitue pas un encaissement et reste dû', () => {
-  const payment = validateHotelPayment({ amount: 200, balanceDue: 200, methods: [mode('CREDIT', 200)] });
+  const payment = validateHotelPayment({ amount: 200, balanceDue: 200, methods: [{ ...mode('CREDIT', 200), credit_person: 'Aina' }] });
   assert.equal(payment.amountCollected, 0);
   assert.equal(payment.amountCredit, 200);
   assert.equal(payment.remainingDue, 200);
@@ -174,13 +174,13 @@ test('deux confirmations concurrentes de la même opération ne créent qu’un 
         return [[{ total: 0 }], []];
       }
       if (normalized.startsWith('UPDATE reservations')) {
-        const [effectiveTotal, covered, collected, free, credit, remaining, id] = params;
+        const [effectiveTotal, covered, collected, free, credit, id] = params;
         state.reservation.montant_total = effectiveTotal;
         state.reservation.montant_paye += covered;
         state.reservation.montant_encaisse += collected;
         state.reservation.montant_gratuit += free;
         state.reservation.montant_credit = credit;
-        if (remaining <= 0 && ['CHECKED_IN', 'EN_COURS'].includes(state.reservation.statut)) state.reservation.statut = 'TERMINEE';
+        if (['CHECKED_IN', 'EN_COURS', 'CONFIRMEE'].includes(state.reservation.statut)) state.reservation.statut = 'TERMINEE';
         assert.equal(id, state.reservation.id);
         return [{ affectedRows: 1 }, []];
       }

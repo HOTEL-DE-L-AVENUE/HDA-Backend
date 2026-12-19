@@ -56,7 +56,11 @@ function validateHotelPayment({ amount, balanceDue, currentCredit = 0, methods, 
     if (method === 'GRATUIT' && !canAuthorizeFree) {
       throw new Error('Seule la direction peut autoriser une gratuité.');
     }
-    return { moyen_paiement: method, montant: methodCents / 100, cents: methodCents };
+    const creditPerson = method === 'CREDIT' ? String(item?.credit_person || '').trim() : '';
+    if (method === 'CREDIT' && !creditPerson) {
+      throw new Error('Indiquez le nom de la personne pour le paiement à crédit.');
+    }
+    return { moyen_paiement: method, montant: methodCents / 100, cents: methodCents, credit_person: creditPerson || null };
   });
 
   const allocatedCents = normalizedMethods.reduce((sum, item) => sum + item.cents, 0);
