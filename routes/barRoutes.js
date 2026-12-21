@@ -9,6 +9,7 @@ const router = express.Router();
 const managementRoles = requireRole('admin', 'manager');
 const adminOnly = requireRole('admin');
 const cashierRoles = requireRole('admin', 'manager', 'caisse', 'caissier');
+const barHistoryRoles = requireRole('admin', 'caisse', 'caissier', 'hotesse', 'serveur');
 const paymentCorrectionRoles = requireRole('admin', 'caisse', 'caissier');
 
 const mergeOrderRoles = (req, res, next) => {
@@ -72,11 +73,12 @@ router.use(requireAuth, (req, res, next) => {
 		return next(require('../utils/ApiError').forbidden('Le rÃ´le caisse est limitÃ© aux chiffres et aux opÃ©rations dâ€™encaissement du Bar'));
 	}
 	const canViewProducts = method === 'GET' && (/^\/products(?:\/\d+)?$/.test(path) || path === '/stock' || path === '/tables');
+	const canReadOwnPaidOrderHistory = method === 'GET' && path === '/history';
 	const canManageOrders = /^\/orders(?:\/\d+)?(?:\/status)?$/.test(path) && (
 		method === 'GET' || method === 'POST' && path === '/orders' || method === 'PUT'
 	) || method === 'GET' && /^\/orders\/active-by-table\/\d+$/.test(path)
 		|| method === 'POST' && /^\/orders\/active-table\/\d+\/items$/.test(path);
-	if (canViewProducts || canManageOrders) return next();
+	if (canViewProducts || canManageOrders || canReadOwnPaidOrderHistory) return next();
 	return next(require('../utils/ApiError').forbidden('Le rÃ´le serveur est limitÃ© aux produits et aux commandes'));
 });
 
@@ -120,7 +122,7 @@ router.use('/sessions', managementRoles, createCrudRouter(ctrl.sessionsCrud));
 
 // Commandes bar
 router.get('/sales-report/:year', cashierRoles, ctrl.getMonthlySalesReportHandler);
-router.get('/history', cashierRoles, ctrl.listBarHistoryHandler);
+router.get('/history', barHistoryRoles, ctrl.listBarHistoryHandler);
 router.get('/history/exclusions', managementRoles, ctrl.listBarHistoryExclusionsHandler);
 router.delete('/history/exclusions', managementRoles, ctrl.hideBarHistoryEntryHandler);
 router.get('/reports/:date', cashierRoles, ctrl.getBarReportHandler);

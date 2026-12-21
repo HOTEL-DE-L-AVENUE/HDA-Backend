@@ -958,7 +958,9 @@ async function createOrderHandler(req, res) {
     hotelReservationId: roomLink.hotelReservationId,
     roomId: roomLink.roomId,
     moyenPaiementPrevu: moyen_paiement || null,
-    createdBy: req.user?.id_admin ?? null,
+    createdBy: req.user?.id_admin ?? req.user?.id ?? null,
+    actorRole: req.user?.role,
+    actorUserId: req.user?.id_admin ?? req.user?.id,
   });
   return created(res, order);
 }
@@ -1034,7 +1036,7 @@ async function updateOrderHandler(req, res) {
     roomId: roomLink.roomId,
     moyenPaiementPrevu: moyen_paiement || null,
     actorRole: req.user?.role,
-    actorUserId: req.user?.id_admin,
+    actorUserId: req.user?.id_admin ?? req.user?.id,
   });
   if (!order) throw ApiError.notFound(`Commande #${req.params.id} introuvable`);
   return ok(res, order);
@@ -1700,15 +1702,36 @@ async function removeOrderHandler(req, res) {
   return noContent(res);
 }
 
+async function mergeRestaurantOrdersHandler(req, res) {
+  const result = await resto.mergeRestaurantOrders(req.body?.source_order_id, req.body?.target_order_id);
+  return ok(res, result);
+}
+
 async function historyTotalHandler(req, res) {
   await resto.ensureRestaurantSchema();
   await ensureRestaurantSaleHides();
   const { dateFrom, dateTo } = getRestaurantHistoryDateRange(req.query);
+  const role = String(req.user?.role || '').trim().toLowerCase();
+  const userId = Number(req.user?.id_admin ?? req.user?.id);
   const conditions = [
     "o.source_module = 'RESTAURANT'",
     'NOT EXISTS (SELECT 1 FROM restaurant_sale_hidden_orders hidden WHERE hidden.order_id = o.id)',
   ];
   const params = [];
+  if (role !== 'admin') {
+    if (!Number.isSafeInteger(userId) || userId < 1) {
+      throw ApiError.forbidden('Identifiant utilisateur invalide pour consulter cet historique.');
+    }
+    if (['caisse', 'caissier'].includes(role)) {
+      conditions.push('p.created_by = ?');
+      params.push(userId);
+    } else if (['hotesse', 'serveur'].includes(role)) {
+      conditions.push('o.created_by = ?');
+      params.push(userId);
+    } else {
+      throw ApiError.forbidden('Vous ne pouvez consulter que l’historique de paiement qui vous est attribué.');
+    }
+  }
   if (dateFrom) {
     conditions.push('COALESCE(p.date_paiement, o.created_at) >= ?');
     params.push(`${dateFrom} 00:00:00`);
@@ -1724,15 +1747,19 @@ async function historyTotalHandler(req, res) {
             p.montant, p.moyen_paiement, p.credit_person, t.numero AS table_numero, o.location_type,
             p.payment_group_id, p.reversal_of_payment_id, p.correction_of_payment_id, p.correction_reason,
             p.created_by, p.cashier_session_id,
+            o.created_by AS order_created_by,
+            creator.nom AS creator_nom, creator.prenom AS creator_prenom,
+            cashier.nom AS cashier_nom, cashier.prenom AS cashier_prenom,
             EXISTS(SELECT 1 FROM payments reversed WHERE reversed.reversal_of_payment_id = p.id) AS is_reversed
        FROM payments p
        JOIN orders o ON o.id = p.order_id
        LEFT JOIN tables_restaurant t ON t.id = o.table_id
+       LEFT JOIN users creator ON creator.id_admin = o.created_by
+       LEFT JOIN users cashier ON cashier.id_admin = p.created_by
       WHERE ${conditions.join(' AND ')}
       ORDER BY COALESCE(p.date_paiement, o.created_at) DESC, p.id DESC`,
     params
   );
-  const userId = Number(req.user?.id_admin);
   let activeSession = null;
   if (['caisse', 'caissier'].includes(String(req.user?.role || '').toLowerCase()) && userId > 0) {
     const [[session]] = await pool.query(
@@ -2084,7 +2111,7 @@ module.exports = {
   adjustRestaurantStockHandler, removeRestaurantStockHandler, consumeRestaurantPortionHandler,
   getRestaurantPurchasesHandler, getRestaurantPurchaseByIdHandler,
   listRestaurantPurchasesHandler, restaurantPurchaseDetailHandler, createRestaurantPurchaseHandler,
-  menuHandler, updateOrderStatusHandler, kitchenOrdersHandler, markKitchenOrderItemReadyHandler, updateRestaurantOrderItemStatusHandler, removeOrderHandler, historyTotalHandler, openCashierHandler, closeCashierHandler,
+  menuHandler, updateOrderStatusHandler, kitchenOrdersHandler, markKitchenOrderItemReadyHandler, updateRestaurantOrderItemStatusHandler, removeOrderHandler, mergeRestaurantOrdersHandler, historyTotalHandler, openCashierHandler, closeCashierHandler,
   isAllowedRestaurantStatusTransition,
   cashierStatusHandler, processPaymentHandler, correctPaymentHandler, billToRoomHandler, statsHandler,
   saveRestaurantProductRecipe, nextRestaurantProductCode,

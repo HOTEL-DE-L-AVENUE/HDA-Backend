@@ -8,6 +8,11 @@ const {
   canModifyRestaurantOrderMetadata,
   isEditableRestaurantOrderStatus,
 } = require('../utils/restaurantOrderAccess');
+const {
+  normalizeDiscountedItem,
+  canApplyOrderItemDiscount,
+  assertOrderItemDiscountAllowed,
+} = require('../utils/orderItemDiscount');
 
 let restaurantSchemaReady;
 let standardRestaurantTablesReady;
@@ -127,6 +132,13 @@ async function ensureRestaurantSchema() {
       }
       if (!orderItemColumns.some((column) => column.Field === 'consommation')) {
         await pool.query('ALTER TABLE order_items ADD COLUMN consommation TEXT NULL AFTER cuisson');
+      }
+      if (!orderItemColumns.some((column) => column.Field === 'prix_catalogue')) {
+        await pool.query('ALTER TABLE order_items ADD COLUMN prix_catalogue DECIMAL(10,2) NULL AFTER prix_unitaire');
+        await pool.query('UPDATE order_items SET prix_catalogue = prix_unitaire WHERE prix_catalogue IS NULL');
+      }
+      if (!orderItemColumns.some((column) => column.Field === 'remise_pourcentage')) {
+        await pool.query('ALTER TABLE order_items ADD COLUMN remise_pourcentage DECIMAL(5,2) NOT NULL DEFAULT 0 AFTER prix_catalogue');
       }
       if (!orderItemColumns.some((column) => column.Field === 'source_module')) {
         await pool.query("ALTER TABLE order_items ADD COLUMN source_module VARCHAR(20) NOT NULL DEFAULT 'RESTAURANT' AFTER cuisson");
@@ -422,7 +434,6 @@ function getOrderItemIdentity(item) {
     productId,
     String(item.cuisson || '').trim().toLowerCase(),
     Number(item.quantite),
-    Number(item.prix_unitaire),
   ].join(':');
 }
 
@@ -469,14 +480,16 @@ async function insertRestaurantOrderItems(conn, orderId, items, previousItems = 
     if (envoyerEnCuisine && statutCuisine !== 'PRETE') pendingKitchenItems += 1;
     await conn.query(
       `INSERT INTO order_items
-        (order_id, product_id, quantite, prix_unitaire, cuisson, consommation, source_module, source_product_id,
+        (order_id, product_id, quantite, prix_unitaire, prix_catalogue, remise_pourcentage, cuisson, consommation, source_module, source_product_id,
          product_nom, statut_cuisine, is_addition, statut_service, requires_preparation)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       [
         orderId,
         sourceModule === 'BAR' ? null : item.product_id,
         item.quantite,
         item.prix_unitaire,
+        item.prix_catalogue ?? item.prix_unitaire,
+        item.remise_pourcentage || 0,
         item.cuisson || null,
         item.consommation || null,
         sourceModule,
@@ -899,8 +912,10 @@ const RestaurantSessions = createCrudModel({
 // --- Logique métier -------------------------------------------------------
 
 // Crée une commande + ses lignes, calcule le montant_total automatiquement.
-async function createOrderWithItems({ clientId, tableId, items, notes, locationType, specialPersonName, hotelReservationId = null, roomId = null, moyenPaiementPrevu = null, createdBy = null }) {
+async function createOrderWithItems({ clientId, tableId, items, notes, locationType, specialPersonName, hotelReservationId = null, roomId = null, moyenPaiementPrevu = null, createdBy = null, actorRole = null, actorUserId = null }) {
   await ensureRestaurantSchema();
+  items = (items || []).map((item) => normalizeDiscountedItem(item, 'prix_unitaire'));
+  assertOrderItemDiscountAllowed(items, actorRole, actorUserId, createdBy);
   return withTransaction(async (conn) => {
     const montantTotal = items.reduce((sum, it) => sum + Number(it.quantite) * Number(it.prix_unitaire), 0);
     if (tableId) {
@@ -929,7 +944,10 @@ async function createOrderWithItems({ clientId, tableId, items, notes, locationT
 
     const pendingKitchenItems = await insertRestaurantOrderItems(conn, orderId, items);
     if (pendingKitchenItems > 0) {
-      await conn.query("UPDATE orders SET statut = 'EN_COURS' WHERE id = ?", [orderId]);
+      await conn.query(
+        "UPDATE orders SET statut = 'EN_COURS', started_at = NOW(), started_by = ? WHERE id = ?",
+        [createdBy ?? actorUserId ?? null, orderId]
+      );
     }
     await syncBarDrinkStock(conn, [], items, orderId, `Vente boisson Restaurant #${orderId}`);
     await syncOrderIngredients(conn, {
@@ -950,7 +968,7 @@ async function createOrderWithItems({ clientId, tableId, items, notes, locationT
 async function updateOrderWithItems({ orderId, clientId, tableId, items, notes, locationType, specialPersonName, hotelReservationId = null, roomId = null, moyenPaiementPrevu = null, actorRole = null, actorUserId = null }) {
   await ensureRestaurantSchema();
   return withTransaction(async (conn) => {
-    const montantTotal = items.reduce((sum, item) => sum + Number(item.quantite) * Number(item.prix_unitaire), 0);
+    items = (items || []).map((item) => normalizeDiscountedItem(item, 'prix_unitaire'));
     const [existingRows] = await conn.query(
       `SELECT id, table_id, statut, created_by, client_id, moyen_paiement_prevu, notes, location_type, special_person_name,
               hotel_reservation_id, room_id,
@@ -976,6 +994,41 @@ async function updateOrderWithItems({ orderId, clientId, tableId, items, notes, 
     })) {
       throw ApiError.forbidden('Vous pouvez ajouter des articles à cette commande, mais seul son créateur peut modifier ses informations.');
     }
+    const discountIdentity = (item) => [
+      String(item.source_module || 'RESTAURANT').toUpperCase(),
+      Number(item.source_product_id ?? item.product_id),
+      String(item.cuisson || '').trim().toLowerCase(),
+    ].join(':');
+    const previousDiscounts = new Map();
+    const [discountRows] = await conn.query(
+      'SELECT product_id, source_module, source_product_id, cuisson, quantite, remise_pourcentage FROM order_items WHERE order_id = ?',
+      [orderId]
+    );
+    for (const item of discountRows) {
+      const key = discountIdentity(item);
+      const discounts = previousDiscounts.get(key) || [];
+      discounts.push({ rate: Number(item.remise_pourcentage || 0), quantity: Number(item.quantite || 0) });
+      previousDiscounts.set(key, discounts);
+    }
+    const canChangeDiscount = canApplyOrderItemDiscount(actorRole, actorUserId, existingRows[0].created_by);
+    let discountChanged = false;
+    for (const item of items) {
+      const previous = previousDiscounts.get(discountIdentity(item))?.shift();
+      if ((previous === undefined && Number(item.remise_pourcentage) > 0)
+          || (previous !== undefined && (
+            previous.rate !== Number(item.remise_pourcentage)
+            || (previous.rate > 0 && Number(item.quantite) > previous.quantity)
+          ))) {
+        discountChanged = true;
+      }
+    }
+    if ([...previousDiscounts.values()].some((discounts) => discounts.some((discount) => discount.rate > 0))) {
+      discountChanged = true;
+    }
+    if (discountChanged && !canChangeDiscount) {
+      throw ApiError.forbidden('Seul le créateur de la commande ou un administrateur peut modifier une remise.');
+    }
+    const montantTotal = items.reduce((sum, item) => sum + Number(item.quantite) * Number(item.prix_unitaire), 0);
     if (nextTableId && nextTableId !== previousTableId) {
       const [[tableRow]] = await conn.query(
         'SELECT id, statut FROM tables_restaurant WHERE id = ? LIMIT 1 FOR UPDATE',
@@ -994,7 +1047,7 @@ async function updateOrderWithItems({ orderId, clientId, tableId, items, notes, 
     }
     // Seul l'écart entre l'ancienne et la nouvelle commande passe dans le stock.
     const [previousItems] = await conn.query(
-      `SELECT oi.product_id, oi.quantite, oi.prix_unitaire, oi.cuisson, oi.source_module, oi.source_product_id,
+      `SELECT oi.product_id, oi.quantite, oi.prix_unitaire, oi.prix_catalogue, oi.remise_pourcentage, oi.cuisson, oi.source_module, oi.source_product_id,
               GREATEST(COALESCE(oi.requires_preparation, 0), COALESCE(p.envoyer_en_cuisine, 0)) AS envoyer_en_cuisine,
               oi.statut_cuisine, oi.statut_service
          FROM order_items oi
@@ -1025,9 +1078,10 @@ async function updateOrderWithItems({ orderId, clientId, tableId, items, notes, 
       const requestedByKey = new Map();
       for (const item of items) {
         const key = getItemKey(item);
-        const current = requestedByKey.get(key) || { quantity: 0, price: Number(item.prix_unitaire) };
+        const catalogPrice = Number(item.prix_catalogue ?? item.prix_unitaire);
+        const current = requestedByKey.get(key) || { quantity: 0, price: catalogPrice };
         current.quantity += Number(item.quantite);
-        if (current.price !== Number(item.prix_unitaire)) {
+        if (current.price !== catalogPrice) {
           throw ApiError.badRequest('Le prix d’un article déjà présent ne peut pas être modifié.');
         }
         requestedByKey.set(key, current);
@@ -1035,13 +1089,15 @@ async function updateOrderWithItems({ orderId, clientId, tableId, items, notes, 
       const existingByKey = new Map();
       for (const item of previousItems) {
         const key = getItemKey(item);
-        const current = existingByKey.get(key) || { quantity: 0, price: Number(item.prix_unitaire) };
+        const current = existingByKey.get(key) || { quantity: 0, price: Number(item.prix_catalogue ?? item.prix_unitaire) };
         current.quantity += Number(item.quantite);
         existingByKey.set(key, current);
       }
       for (const [key, existing] of existingByKey) {
         const requested = requestedByKey.get(key);
-        if (!requested || requested.quantity < existing.quantity || requested.price !== existing.price) {
+        if (!requested || requested.quantity < existing.quantity || requested.price !== existing.price
+            || (existing.price > 0 && requested.quantity > existing.quantity
+              && previousItems.some((item) => getItemKey(item) === key && Number(item.remise_pourcentage) > 0))) {
           throw ApiError.forbidden('Vous pouvez ajouter des articles, mais pas retirer ou modifier ceux de la commande.');
         }
       }
@@ -1134,6 +1190,107 @@ async function updateOrderWithItems({ orderId, clientId, tableId, items, notes, 
       [orderId]
     );
     return { ...orders[0], items: orderItems };
+  });
+}
+
+async function mergeRestaurantOrders(sourceOrderId, targetOrderId) {
+  const sourceId = Number(sourceOrderId);
+  const targetId = Number(targetOrderId);
+  if (!Number.isSafeInteger(sourceId) || sourceId < 1 || !Number.isSafeInteger(targetId) || targetId < 1 || sourceId === targetId) {
+    throw ApiError.badRequest('Sélectionnez deux commandes différentes.');
+  }
+  await ensureRestaurantSchema();
+  return withTransaction(async (conn) => {
+    const [orders] = await conn.query(
+      `SELECT id, table_id, statut, montant_total, notes, location_type, hotel_reservation_id, room_id, started_at, started_by
+         FROM orders
+        WHERE id IN (?, ?) AND source_module = 'RESTAURANT'
+        ORDER BY id FOR UPDATE`,
+      [sourceId, targetId]
+    );
+    if (orders.length !== 2) throw ApiError.notFound('Une des deux commandes est introuvable.');
+    const source = orders.find((order) => Number(order.id) === sourceId);
+    const target = orders.find((order) => Number(order.id) === targetId);
+    const activeStatuses = new Set(['EN_ATTENTE', 'EN_COURS', 'PRETE', 'SERVIE']);
+    if (![source, target].every((order) => activeStatuses.has(String(order.statut || '').toUpperCase()))) {
+      throw ApiError.conflict('Seules deux commandes actives et non encaissées peuvent être fusionnées.');
+    }
+    const sourceTableId = Number(source.table_id || 0);
+    const targetTableId = Number(target.table_id || 0);
+    if (!sourceTableId || !targetTableId || sourceTableId === targetTableId
+        || source.hotel_reservation_id || target.hotel_reservation_id
+        || source.room_id || target.room_id
+        || String(source.location_type || '').toUpperCase() === 'CHAMBRE'
+        || String(target.location_type || '').toUpperCase() === 'CHAMBRE') {
+      throw ApiError.badRequest('Les deux commandes doivent appartenir à des tables différentes.');
+    }
+
+    const [[paymentCount]] = await conn.query(
+      'SELECT COUNT(*) AS total FROM payments WHERE order_id IN (?, ?)',
+      [sourceId, targetId]
+    );
+    if (Number(paymentCount.total) > 0) {
+      throw ApiError.conflict('Une commande avec un paiement enregistré ne peut pas être fusionnée.');
+    }
+    const [tables] = await conn.query(
+      'SELECT id FROM tables_restaurant WHERE id IN (?, ?) ORDER BY id FOR UPDATE',
+      [sourceTableId, targetTableId]
+    );
+    if (tables.length !== 2) throw ApiError.badRequest('Une des tables sélectionnées n’existe plus.');
+
+    await conn.query('UPDATE order_items SET order_id = ? WHERE order_id = ?', [targetId, sourceId]);
+    await conn.query(
+      "UPDATE bar_stock_movements SET reference_id = ? WHERE source_module = 'VENTE_BAR' AND reference_id = ?",
+      [targetId, sourceId]
+    );
+    await conn.query(
+      "UPDATE stock_movements SET reference_id = ? WHERE source_module IN ('VENTE_BAR_FRIGO', 'RESTAURANT') AND reference_id = ?",
+      [targetId, sourceId]
+    );
+    await conn.query(
+      "UPDATE restaurant_ingredient_stock_movements SET reference_id = ? WHERE source_module = 'RESTAURANT' AND reference_id = ?",
+      [targetId, sourceId]
+    );
+
+    const statusRank = { EN_ATTENTE: 0, EN_COURS: 1, PRETE: 2, SERVIE: 3 };
+    const sourceStatus = String(source.statut).toUpperCase();
+    const targetStatus = String(target.statut).toUpperCase();
+    const mergedStatus = statusRank[sourceStatus] < statusRank[targetStatus] ? sourceStatus : targetStatus;
+    const total = Number(source.montant_total || 0) + Number(target.montant_total || 0);
+    const mergeNote = `Fusion de la commande #${sourceId} depuis la table #${sourceTableId}.`;
+    const targetNotes = [target.notes, mergeNote].filter(Boolean).join('\n');
+    const sourceNotes = [source.notes, `Fusionnée dans la commande #${targetId} (table #${targetTableId}).`].filter(Boolean).join('\n');
+    const startedOrder = !source.started_at ? target : !target.started_at ? source
+      : new Date(source.started_at) < new Date(target.started_at) ? source : target;
+
+    await conn.query(
+      'UPDATE orders SET montant_total = ?, statut = ?, notes = ?, started_at = ?, started_by = ? WHERE id = ?',
+      [total, mergedStatus, targetNotes, startedOrder.started_at || null, startedOrder.started_by || null, targetId]
+    );
+    await conn.query(
+      "UPDATE orders SET table_id = NULL, montant_total = 0, statut = 'ANNULEE', notes = ? WHERE id = ?",
+      [sourceNotes, sourceId]
+    );
+    await conn.query('UPDATE tables_restaurant SET statut = "OCCUPEE" WHERE id = ?', [targetTableId]);
+    const [[remainingSourceOrder]] = await conn.query(
+      `SELECT id FROM orders
+        WHERE table_id = ? AND id <> ? AND source_module = 'RESTAURANT'
+          AND statut NOT IN ('PAYEE', 'PAYE', 'ANNULEE')
+        LIMIT 1`,
+      [sourceTableId, sourceId]
+    );
+    if (!remainingSourceOrder) {
+      await conn.query('UPDATE tables_restaurant SET statut = "LIBRE" WHERE id = ?', [sourceTableId]);
+    }
+
+    return {
+      source_order_id: sourceId,
+      target_order_id: targetId,
+      source_table_id: sourceTableId,
+      target_table_id: targetTableId,
+      montant_total: total,
+      statut: mergedStatus,
+    };
   });
 }
 
@@ -1513,7 +1670,7 @@ module.exports = {
   TablesRestaurant, Orders, OrderItems,
   RestaurantCashiers, RestaurantSessions,
   getMissingStandardRestaurantTableNumbers,
-  createOrderWithItems, updateOrderWithItems, orderWithItems, activeOrderByTable, ordersByTable, ensureRestaurantSchema, ingredientNeeds, restoreOrderIngredients,
+  createOrderWithItems, updateOrderWithItems, mergeRestaurantOrders, orderWithItems, activeOrderByTable, ordersByTable, ensureRestaurantSchema, ingredientNeeds, restoreOrderIngredients,
   getKitchenOrders, markRestaurantKitchenItemReady, updateRestaurantOrderItemStatus,
   syncOrderIngredients,
   recordRestaurantIngredientMovement, consumeRestaurantRecipeIngredients,

@@ -43,7 +43,7 @@ router.use(requireAuth, (req, res, next) => {
     if (method === 'POST' && path === '/orders') return next();
     if (method === 'GET' && (/^\/orders\/[^/]+\/(?:detail|invoice(?:\.pdf)?)$/.test(path) || /^\/orders\/active-by-table\/\d+$/.test(path))) return next();
     if (method === 'PUT' && (/^\/orders\/items\/\d+\/status$/.test(path) || /^\/orders\/[^/]+$/.test(path) || /^\/orders\/[^/]+\/status$/.test(path))) return next();
-    if (method === 'POST' && ['/payments', '/reports', '/orders/close-all', '/cashier/open', '/cashier/close'].includes(path)) return next();
+    if (method === 'POST' && ['/payments', '/reports', '/orders/close-all', '/orders/merge', '/cashier/open', '/cashier/close'].includes(path)) return next();
     if (method === 'POST' && /^\/payments\/\d+\/correct$/.test(path)) return next();
     return next(ApiError.forbidden('Le rôle caisse est limité aux chiffres et aux opérations d’encaissement du restaurant'));
   }
@@ -70,7 +70,7 @@ router.post('/reports', requireAuth, requireRole('admin', 'manager', 'caisse', '
 router.get('/product-history', requireAuth, requireRole('admin'), ctrl.getProductHistoryHandler);
 router.delete('/product-history', requireAuth, requireRole('admin', 'manager'), ctrl.hideProductHistoryEntryHandler);
 router.get('/history/exclusions', requireAuth, ctrl.getHiddenRestaurantOrderIdsHandler);
-router.delete('/history/orders/:orderId', requireAuth, requireRole('admin', 'manager'), ctrl.hideRestaurantOrderHandler);
+router.delete('/history/orders/:orderId', requireAuth, requireRole('admin'), ctrl.hideRestaurantOrderHandler);
 // Stock restaurant - same data as stock module, with labels needed for the interface.
 router.get('/stock', ctrl.restaurantStockHandler);
 router.get('/stock/movements', ctrl.restaurantStockMovementsHandler);
@@ -105,11 +105,12 @@ router.get('/menu', ctrl.menuHandler);
 
 // Orders - specific routes BEFORE CRUD
 router.post('/orders', ctrl.createOrderHandler);
+router.post('/orders/merge', requireRole('admin', 'caisse', 'caissier'), ctrl.mergeRestaurantOrdersHandler);
 router.post('/orders/close-all', ctrl.closeAllRestaurantOrdersHandler);
 router.get('/orders', ctrl.ordersCrud.list);
 router.get('/orders/in-progress', ctrl.ordersInProgressHandler);
 router.get('/orders/active-by-table/:tableId', ctrl.activeOrderByTableHandler);
-router.get('/orders/history-total', ctrl.historyTotalHandler);
+router.get('/orders/history-total', requireRole('admin', 'caisse', 'caissier', 'hotesse', 'serveur'), ctrl.historyTotalHandler);
 router.get('/kitchen/orders', requireRole('admin', 'cuisine'), ctrl.kitchenOrdersHandler);
 router.put('/kitchen/items/:itemId/ready', requireRole('admin', 'cuisine', 'caisse', 'caissier'), ctrl.markKitchenOrderItemReadyHandler);
 router.put('/orders/items/:itemId/status', requireRole('admin', 'caisse', 'caissier'), ctrl.updateRestaurantOrderItemStatusHandler);

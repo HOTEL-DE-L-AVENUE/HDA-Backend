@@ -301,7 +301,7 @@ async function listBarOrdersHandler(req, res) {
 }
 
 async function listBarHistoryHandler(req, res) {
-  return ok(res, await listBarHistory({ includeClosed: req.query.includeClosed === 'true' }));
+  return ok(res, await listBarHistory({ includeClosed: req.query.includeClosed === 'true', user: req.user }));
 }
 
 async function listBarHistoryExclusionsHandler(req, res) {
@@ -406,7 +406,9 @@ async function createBarOrderHandler(req, res) {
     moyenPaiement: normalized.moyen_paiement,
     observation: normalized.observation,
     items: normalized.items,
-    createdBy: req.user?.id_admin,
+    createdBy: req.user?.id_admin ?? req.user?.id,
+    actorRole: req.user?.role,
+    actorUserId: req.user?.id_admin ?? req.user?.id,
     hotelReservationId: normalized.hotel_reservation_id,
     roomId: normalized.room_id,
     roomGuestName: normalized.room_guest_name,
