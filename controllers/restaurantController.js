@@ -909,7 +909,7 @@ async function saveRestaurantProductRecipeHandler(req, res) {
 
 async function createOrderHandler(req, res) {
   console.debug('[restaurant] createOrderHandler body:', JSON.stringify(req.body));
-  const { client_id, table_id, items, notes, location_type, special_person_name, hotel_reservation_id, room_id, moyen_paiement } = req.body;
+  const { client_id, table_id, items, notes, location_type, special_person_name, hotel_reservation_id, room_id, moyen_paiement, remise_globale_pourcentage } = req.body;
   if (!items || !items.length) throw ApiError.badRequest('items requis (au moins une ligne)');
   const roomLink = await normalizeRestaurantRoomLink(location_type, hotel_reservation_id, room_id);
 
@@ -958,6 +958,7 @@ async function createOrderHandler(req, res) {
     hotelReservationId: roomLink.hotelReservationId,
     roomId: roomLink.roomId,
     moyenPaiementPrevu: moyen_paiement || null,
+    remiseGlobalePourcentage: remise_globale_pourcentage,
     createdBy: req.user?.id_admin ?? req.user?.id ?? null,
     actorRole: req.user?.role,
     actorUserId: req.user?.id_admin ?? req.user?.id,
@@ -1001,7 +1002,7 @@ async function activeOrderByTableHandler(req, res) {
 }
 
 async function updateOrderHandler(req, res) {
-  const { client_id, table_id, items, notes, location_type, special_person_name, hotel_reservation_id, room_id, moyen_paiement } = req.body;
+  const { client_id, table_id, items, notes, location_type, special_person_name, hotel_reservation_id, room_id, moyen_paiement, remise_globale_pourcentage } = req.body;
   if (!Array.isArray(items) || !items.length) throw ApiError.badRequest('items requis (au moins une ligne)');
   const roomLink = await normalizeRestaurantRoomLink(location_type, hotel_reservation_id, room_id);
 
@@ -1035,6 +1036,7 @@ async function updateOrderHandler(req, res) {
     hotelReservationId: roomLink.hotelReservationId,
     roomId: roomLink.roomId,
     moyenPaiementPrevu: moyen_paiement || null,
+    remiseGlobalePourcentage: remise_globale_pourcentage,
     actorRole: req.user?.role,
     actorUserId: req.user?.id_admin ?? req.user?.id,
   });

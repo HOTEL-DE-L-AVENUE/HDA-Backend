@@ -355,7 +355,7 @@ async function getMonthlySalesReportHandler(req, res) {
 }
 
 function normalizeBarOrderRequest(body = {}, { allowMissingTable = false } = {}) {
-  const { client, table, nombre_personnes, moyen_paiement, observation, items, hotel_reservation_id, room_id, room_guest_name, room_account_paid } = body;
+  const { client, table, nombre_personnes, moyen_paiement, observation, items, remise_globale_pourcentage, hotel_reservation_id, room_id, room_guest_name, room_account_paid } = body;
   const safeTableValue = Number(table);
   const safeGuestCount = Number(nombre_personnes || 1);
   const safePayment = String(moyen_paiement || 'ESPECES').trim().toUpperCase();
@@ -388,6 +388,7 @@ function normalizeBarOrderRequest(body = {}, { allowMissingTable = false } = {})
     nombre_personnes: safeGuestCount,
     moyen_paiement: safePayment,
     observation: typeof observation === 'string' ? observation.trim() : '',
+    remise_globale_pourcentage,
     items: safeItems,
     hotel_reservation_id: hotel_reservation_id ?? null,
     room_id: room_id ?? null,
@@ -406,6 +407,7 @@ async function createBarOrderHandler(req, res) {
     moyenPaiement: normalized.moyen_paiement,
     observation: normalized.observation,
     items: normalized.items,
+    remiseGlobalePourcentage: normalized.remise_globale_pourcentage,
     createdBy: req.user?.id_admin ?? req.user?.id,
     actorRole: req.user?.role,
     actorUserId: req.user?.id_admin ?? req.user?.id,
@@ -506,6 +508,7 @@ async function updateBarOrderHandler(req, res) {
     moyenPaiement: normalized.moyen_paiement,
     observation: normalized.observation,
     items: normalized.items,
+    remiseGlobalePourcentage: normalized.remise_globale_pourcentage,
     actorRole: req.user?.role,
     actorUserId: req.user?.id_admin ?? req.user?.id,
     hotelReservationId: normalized.hotel_reservation_id,
