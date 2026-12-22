@@ -538,7 +538,7 @@ const productsCrud = {
       await conn.query('DELETE FROM recipes WHERE product_id = ?', [id]);
       await conn.query('DELETE FROM stocks WHERE product_id = ?', [id]);
       await conn.query(
-        'UPDATE products SET actif = 0, archived_at = COALESCE(archived_at, NOW()) WHERE id = ? AND source_module = ?',
+        'DELETE FROM products WHERE id = ? AND source_module = ?',
         [id, 'RESTAURANT']
       );
     });

@@ -332,6 +332,15 @@ const migrations = [
     },
   },
   {
+    id: '20261222_restaurant_product_archive_support',
+    up: async () => {
+      const [columns] = await pool.query("SHOW COLUMNS FROM products LIKE 'archived_at'");
+      if (!columns.length) {
+        await pool.query('ALTER TABLE products ADD COLUMN archived_at DATETIME NULL DEFAULT NULL');
+      }
+    },
+  },
+  {
     id: '20261217_bar_product_archive_support',
     up: async () => {
       const [columns] = await pool.query("SHOW COLUMNS FROM bar_products LIKE 'archived_at'");
