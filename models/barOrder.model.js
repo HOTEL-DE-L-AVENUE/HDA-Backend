@@ -490,6 +490,7 @@ async function listBarHistory({ includeClosed = false, user } = {}) {
     observation: order.observation || '',
     statut: order.statut,
     total: Number(order.montant_total || 0),
+    remise_globale_pourcentage: Number(order.remise_globale_pourcentage || 0),
     payments: paymentMap.get(Number(order.id)) || [],
     created_by: order.created_by ?? null,
     creator_nom: order.creator_nom || null,
