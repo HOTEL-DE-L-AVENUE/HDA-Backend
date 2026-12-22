@@ -1,6 +1,6 @@
 const ORDER_OWNER_ROLES = new Set(['hotesse']);
 const ADMIN_ROLES = new Set(['admin', 'super_admin', 'superadmin', 'super admin']);
-const ORDER_START_ROLES = new Set([...ADMIN_ROLES, 'manager', 'receptioniste', 'caisse', 'caissier', 'barman', 'water', 'hotesse']);
+const ORDER_START_ROLES = new Set([...ADMIN_ROLES, 'manager', 'receptioniste', 'croupier', 'caisse', 'caissier', 'barman', 'water', 'hotesse']);
 const ORDER_READY_ROLES = new Set([...ADMIN_ROLES, 'manager', 'caisse', 'caissier']);
 const ORDER_SERVE_ROLES = new Set([...ADMIN_ROLES, 'manager', 'barman', 'water', 'caisse', 'caissier']);
 
