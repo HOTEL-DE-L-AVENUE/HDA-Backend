@@ -25,6 +25,9 @@ async function ensureRestaurantSchema() {
   if (!restaurantSchemaReady) {
     restaurantSchemaReady = (async () => {
       const [productColumns] = await pool.query('SHOW COLUMNS FROM products');
+      if (!productColumns.some((column) => column.Field === 'archived_at')) {
+        await pool.query('ALTER TABLE products ADD COLUMN archived_at DATETIME NULL DEFAULT NULL');
+      }
       if (!productColumns.some((column) => column.Field === 'afficher_dans_bar')) {
         throw new Error(
           'La migration Database/migrations/20261112_restaurant_products_bar_visibility.sql doit être appliquée avant d’utiliser le module Restaurant.'
