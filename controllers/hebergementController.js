@@ -816,6 +816,7 @@ async function createReservationPaymentHandler(req, res) {
       && !canAuthorizeFree) {
     throw ApiError.forbidden('Seule la direction peut autoriser une gratuité.');
   }
+
   try {
     const result = await heb.createReservationPayment(req.params.id, {
       amount: req.body?.montant,
@@ -831,6 +832,49 @@ async function createReservationPaymentHandler(req, res) {
     if (err?.statusCode === 404) throw ApiError.notFound(err.message);
     if (err?.code && String(err.code).startsWith('ER_')) throw err;
     throw ApiError.badRequest(err.message || 'Paiement invalide.');
+  }
+}
+
+async function payReservationCreditHandler(req, res) {
+  const reservationId = Number(req.params.id);
+  const paymentId = Number(req.params.paymentId);
+  const method = String(req.body?.moyen_paiement || '').trim().toUpperCase();
+  if (!Number.isSafeInteger(reservationId) || reservationId <= 0
+      || !Number.isSafeInteger(paymentId) || paymentId <= 0) {
+    throw ApiError.badRequest('Identifiant de crédit invalide.');
+  }
+  if (!['ESPECES', 'TPE', 'MVOLA', 'ORANGE_MONEY', 'CARTE', 'VIREMENT'].includes(method)) {
+    throw ApiError.badRequest('Choisissez un mode de paiement réel pour régler le crédit.');
+  }
+  const [[payment]] = await pool.query(
+    `SELECT p.id, p.reservation_id, p.montant_credit
+       FROM reservation_payments p
+      WHERE p.id = ? AND p.reservation_id = ? LIMIT 1`,
+    [paymentId, reservationId]
+  );
+  if (!payment) throw ApiError.notFound('Paiement crédit introuvable.');
+  const [[reservation]] = await pool.query(
+    'SELECT id, montant_credit FROM reservations WHERE id = ? LIMIT 1',
+    [reservationId]
+  );
+  const creditAmount = Number(reservation?.montant_credit || payment.montant_credit || 0);
+  if (creditAmount <= 0) throw ApiError.conflict('Ce crédit est déjà soldé.');
+  const key = String(req.body?.idempotency_key || '').trim()
+    || `hotel-credit-${reservationId}-${paymentId}-${Date.now()}`;
+  const role = String(req.user?.role || '').toLowerCase();
+  try {
+    const result = await heb.createReservationPayment(reservationId, {
+      amount: creditAmount,
+      methods: [{ moyen_paiement: method, montant: creditAmount }],
+      idempotencyKey: key,
+      createdBy: req.user?.id_admin || req.user?.id,
+      canAuthorizeFree: ['admin', 'manager'].includes(role),
+    });
+    return result.duplicate ? ok(res, result) : created(res, result);
+  } catch (err) {
+    if (err?.statusCode === 403) throw ApiError.forbidden(err.message);
+    if (err?.statusCode === 404) throw ApiError.notFound(err.message);
+    throw ApiError.badRequest(err.message || 'Paiement du crédit invalide.');
   }
 }
 
@@ -1368,7 +1412,7 @@ module.exports = {
   roomTypesCrud, roomsCrud, equipmentsCrud, roomEquipmentsCrud, roomMaintenanceCrud, maintenanceWorkersCrud,
   roomMinibarCrud, roomStatusHistoryCrud, reservationsCrud, reservationGuestsCrud,
   staysCrud, housekeepingCrud, lostAndFoundCrud, minibarConsumptionsCrud,
-  availabilityHandler, availableRoomsHandler, updateRoomHandler, updateRoomTypeHandler, createReservationHandler, validateReservationDiscountHandler, activeRoomGuestsHandler, reservationPaymentsHandler, reservationRoomOrdersHandler, createReservationPaymentHandler, createMaintenanceHandler, checkInHandler, checkOutHandler,
+  availabilityHandler, availableRoomsHandler, updateRoomHandler, updateRoomTypeHandler, createReservationHandler, validateReservationDiscountHandler, activeRoomGuestsHandler, reservationPaymentsHandler, reservationRoomOrdersHandler, createReservationPaymentHandler, payReservationCreditHandler, createMaintenanceHandler, checkInHandler, checkOutHandler,
   updateMaintenanceStatusHandler, maintenanceStatsHandler, reservationStatsHandler,
   reservationCollectionReportHandler, saveReservationCollectionReportHandler,
   updateRoomStatusHandler, equipmentByCodeHandler, equipmentCategoriesHandler, createEquipmentHandler, updateEquipmentHandler,

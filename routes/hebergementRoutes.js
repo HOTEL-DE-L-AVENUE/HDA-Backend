@@ -40,6 +40,7 @@ router.post('/reservations', ctrl.createReservationHandler);             // POST
 router.get('/reservations/active-room-guests', ctrl.activeRoomGuestsHandler);
 router.post('/reservations/:id/validate-discount', ctrl.validateReservationDiscountHandler);
 router.post('/reservations/:id/payments', ctrl.createReservationPaymentHandler); // POST encaissement partiel/multi-modes
+router.post('/reservations/:id/payments/:paymentId/pay-credit', ctrl.payReservationCreditHandler);
 router.get('/reservations/:id/payments', ctrl.reservationPaymentsHandler);   // GET /api/hebergement/reservations/:id/payments
 router.get('/reservations/:id/room-orders', ctrl.reservationRoomOrdersHandler);
 router.get('/reservations/stats', ctrl.reservationStatsHandler);         // GET /api/hebergement/reservations/stats

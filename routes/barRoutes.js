@@ -34,6 +34,9 @@ const orderStatusRoles = (req, res, next) => {
 
 router.use(requireAuth, (req, res, next) => {
 	const role = String(req.user?.role || '').toLowerCase();
+	if (role === 'receptioniste') {
+		return next(require('../utils/ApiError').forbidden('Le rôle réceptionniste est limité au PAF dans le module Bar'));
+	}
 	if (!['serveur', 'hotesse', 'caisse', 'caissier'].includes(role)) return next();
 	let modules = req.user?.module;
 	if (typeof modules === 'string') {

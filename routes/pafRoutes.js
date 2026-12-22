@@ -3,7 +3,7 @@ const ctrl = require('../controllers/pafController');
 const { requireAuth, requireRole } = require('../middlewares/auth');
 
 const router = express.Router();
-const cashierRoles = requireRole('admin', 'manager', 'caisse', 'caissier');
+const cashierRoles = requireRole('admin', 'manager', 'caisse', 'caissier', 'receptioniste');
 
 router.use(requireAuth);
 router.get('/current', ctrl.currentHandler);

@@ -6,6 +6,14 @@ const { requireAuth, requireRole } = require('../middlewares/auth');
 
 const router = express.Router();
 router.use(requireAuth);
+router.use((req, res, next) => {
+  const role = String(req.user?.role || '').trim().toLowerCase();
+  if (role === 'receptioniste') {
+    const ApiError = require('../utils/ApiError');
+    return next(ApiError.forbidden('Le rôle réceptionniste ne peut pas accéder au Stock'));
+  }
+  return next();
+});
 const managementRoles = requireRole('admin', 'super_admin', 'superadmin', 'super admin', 'manager', 'stock_manager');
 
 router.delete('/stocks/:id', managementRoles, ctrl.stocksCrud.remove);  // DELETE /api/stock/stocks/:id
