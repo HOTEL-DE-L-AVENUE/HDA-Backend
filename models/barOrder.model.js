@@ -65,10 +65,11 @@ async function validateRestaurantMenuItems(conn, items) {
   const [products] = await conn.query(
     `SELECT p.id
        FROM products p
-       JOIN categories c ON c.id = p.category_id
-      WHERE p.id IN (?) AND p.actif = 1 AND p.type_produit = 'PRODUIT_FINI'
+      WHERE p.id IN (?)
+        AND p.actif = 1
+        AND p.type_produit = 'PRODUIT_FINI'
         AND (p.source_module = 'RESTAURANT' OR p.source_module IS NULL)
-        AND UPPER(TRIM(c.nom)) IN ('PIZZA', 'CARTE SELECTIONNER', 'CARTE SELECTIONNEE', 'ACCOMPAGNEMENTS', 'PLAT DU JOUR')`,
+        AND COALESCE(p.afficher_dans_bar, 0) = 1`,
     [productIds]
   );
   const validIds = new Set(products.map((product) => Number(product.id)));
