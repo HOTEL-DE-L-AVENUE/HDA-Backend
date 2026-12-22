@@ -8,13 +8,13 @@ const ApiError = require('../utils/ApiError');
 const router = express.Router();
 const managementRoles = requireRole('admin', 'manager');
 const adminOnly = requireRole('admin');
-const cashierRoles = requireRole('admin', 'manager', 'caisse', 'caissier');
-const barHistoryRoles = requireRole('admin', 'caisse', 'caissier', 'hotesse', 'serveur');
-const paymentCorrectionRoles = requireRole('admin', 'caisse', 'caissier');
+const cashierRoles = requireRole('admin', 'manager', 'croupier', 'caisse', 'caissier');
+const barHistoryRoles = requireRole('admin', 'manager', 'caisse', 'caissier', 'croupier', 'hotesse', 'serveur');
+const paymentCorrectionRoles = requireRole('admin', 'croupier', 'caisse', 'caissier');
 
 const mergeOrderRoles = (req, res, next) => {
 	const role = String(req.user?.role || '').trim().toLowerCase();
-	if (['caisse', 'caissier', 'admin', 'super_admin', 'superadmin', 'super admin'].includes(role)) return next();
+	if (['caisse', 'caissier', 'croupier', 'admin', 'super_admin', 'superadmin', 'super admin'].includes(role)) return next();
 	return next(ApiError.forbidden('Seuls la caisse et le super administrateur peuvent fusionner deux factures.'));
 };
 	const orderRoles = requireRole('admin', 'manager', 'receptioniste', 'croupier', 'caisse', 'caissier', 'water', 'barman', 'hotesse');
@@ -23,11 +23,11 @@ const mergeOrderRoles = (req, res, next) => {
 const orderStatusRoles = (req, res, next) => {
 	const statut = String(req.body?.statut || '').toUpperCase();
 	const rolesByStatus = {
-		ENCAISSEE: ['admin', 'manager', 'caisse', 'caissier'],
-		EN_PREPARATION: ['admin', 'manager', 'receptioniste', 'barman', 'water', 'hotesse', 'caisse', 'caissier'],
-		PRETE: ['admin', 'manager', 'caisse', 'caissier'],
-		SERVIE: ['admin', 'manager', 'barman', 'water', 'caisse', 'caissier'],
-		ANNULEE: ['admin', 'manager'],
+		ENCAISSEE: ['admin', 'manager', 'croupier', 'caisse', 'caissier'],
+		EN_PREPARATION: ['admin', 'manager', 'receptioniste', 'croupier', 'barman', 'water', 'hotesse', 'caisse', 'caissier'],
+		PRETE: ['admin', 'manager', 'croupier', 'caisse', 'caissier'],
+		SERVIE: ['admin', 'manager', 'croupier', 'barman', 'water', 'caisse', 'caissier'],
+		ANNULEE: ['admin', 'manager', 'croupier'],
 	};
 	const middleware = requireRole(...(rolesByStatus[statut] || ['admin', 'manager']));
 	return middleware(req, res, next);
@@ -142,7 +142,7 @@ router.post('/orders/merge', mergeOrderRoles, ctrl.mergeBarOrdersHandler);
 router.post('/orders/active-table/:tableId/items', createOrderRoles, ctrl.appendActiveTableItemsHandler);
 router.put('/orders/:id', orderRoles, ctrl.updateBarOrderHandler);
 router.delete('/orders/:id/items/:itemId', requireRole('admin', 'manager'), ctrl.deleteBarOrderItemHandler);
-router.put('/orders/items/:itemId/status', requireRole('admin', 'caisse', 'caissier', 'barman'), ctrl.updateBarOrderItemStatusHandler);
+router.put('/orders/items/:itemId/status', requireRole('admin', 'croupier', 'caisse', 'caissier', 'barman'), ctrl.updateBarOrderItemStatusHandler);
 router.put('/orders/:id/status', orderStatusRoles, ctrl.updateBarOrderStatusHandler);
 router.get('/orders/:id/payments', cashierRoles, ctrl.getBarOrderPaymentsHandler);
 router.post('/orders/:id/payments', cashierRoles, ctrl.recordBarOrderPaymentsHandler);

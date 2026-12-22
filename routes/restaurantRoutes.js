@@ -108,21 +108,21 @@ router.get('/menu', ctrl.menuHandler);
 
 // Orders - specific routes BEFORE CRUD
 router.post('/orders', ctrl.createOrderHandler);
-router.post('/orders/merge', requireRole('admin', 'caisse', 'caissier'), ctrl.mergeRestaurantOrdersHandler);
+router.post('/orders/merge', requireRole('admin', 'caisse', 'caissier', 'croupier'), ctrl.mergeRestaurantOrdersHandler);
 router.post('/orders/close-all', ctrl.closeAllRestaurantOrdersHandler);
 router.get('/orders', ctrl.ordersCrud.list);
 router.get('/orders/in-progress', ctrl.ordersInProgressHandler);
 router.get('/orders/active-by-table/:tableId', ctrl.activeOrderByTableHandler);
 router.get('/orders/history-total', requireRole('admin', 'caisse', 'caissier', 'hotesse', 'serveur'), ctrl.historyTotalHandler);
 router.get('/kitchen/orders', requireRole('admin', 'cuisine'), ctrl.kitchenOrdersHandler);
-router.put('/kitchen/items/:itemId/ready', requireRole('admin', 'cuisine', 'caisse', 'caissier'), ctrl.markKitchenOrderItemReadyHandler);
-router.put('/orders/items/:itemId/status', requireRole('admin', 'caisse', 'caissier'), ctrl.updateRestaurantOrderItemStatusHandler);
-router.get('/orders/:id/invoice', requireRole('admin', 'manager', 'caisse', 'caissier'), ctrl.orderInvoiceHandler);
-router.get('/orders/:id/invoice.pdf', requireRole('admin', 'manager', 'caisse', 'caissier'), ctrl.orderInvoicePdfHandler);
+router.put('/kitchen/items/:itemId/ready', requireRole('admin', 'cuisine', 'croupier', 'caisse', 'caissier'), ctrl.markKitchenOrderItemReadyHandler);
+router.put('/orders/items/:itemId/status', requireRole('admin', 'croupier', 'caisse', 'caissier'), ctrl.updateRestaurantOrderItemStatusHandler);
+router.get('/orders/:id/invoice', requireRole('admin', 'manager', 'croupier', 'caisse', 'caissier'), ctrl.orderInvoiceHandler);
+router.get('/orders/:id/invoice.pdf', requireRole('admin', 'manager', 'croupier', 'caisse', 'caissier'), ctrl.orderInvoicePdfHandler);
 router.get('/orders/:id/detail', ctrl.orderDetailHandler);
 router.get('/orders/:id(\\d+)', ctrl.orderByIdHandler);
 router.put('/orders/:id', ctrl.updateOrderHandler);
-router.put('/orders/:id/status', requireRole('admin', 'manager', 'receptioniste', 'caisse', 'caissier', 'hotesse', 'serveur'), ctrl.updateOrderStatusHandler);
+router.put('/orders/:id/status', requireRole('admin', 'manager', 'receptioniste', 'croupier', 'caisse', 'caissier', 'hotesse', 'serveur'), ctrl.updateOrderStatusHandler);
 router.delete('/orders/:id', requireRole('admin'), ctrl.removeOrderHandler);
 router.use('/orders', createCrudRouter(ctrl.ordersCrud));
 router.use('/order-items', createCrudRouter(ctrl.orderItemsCrud));
@@ -138,7 +138,7 @@ router.use('/sessions', createCrudRouter(ctrl.sessionsCrud));
 
 // Payments
 router.post('/payments', ctrl.processPaymentHandler);
-router.post('/payments/:paymentId/correct', requireRole('admin', 'caisse', 'caissier'), ctrl.correctPaymentHandler);
+router.post('/payments/:paymentId/correct', requireRole('admin', 'croupier', 'caisse', 'caissier'), ctrl.correctPaymentHandler);
 router.post('/bill-to-room', ctrl.billToRoomHandler);
 
 // Stats
