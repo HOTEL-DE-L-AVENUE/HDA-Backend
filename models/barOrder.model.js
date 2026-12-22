@@ -68,8 +68,7 @@ async function validateRestaurantMenuItems(conn, items) {
       WHERE p.id IN (?)
         AND p.actif = 1
         AND p.type_produit = 'PRODUIT_FINI'
-        AND (p.source_module = 'RESTAURANT' OR p.source_module IS NULL)
-        AND COALESCE(p.afficher_dans_bar, 0) = 1`,
+        AND (p.source_module = 'RESTAURANT' OR p.source_module IS NULL)`,
     [productIds]
   );
   const validIds = new Set(products.map((product) => Number(product.id)));
