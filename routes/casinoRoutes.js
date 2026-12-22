@@ -108,8 +108,8 @@ router.use('/visits', createCrudRouter(ctrl.visitsCrud));                   // /
 router.get('/players', ctrl.playersCrud.list);                              // consultation du registre durable
 router.get('/players/:id', ctrl.playersCrud.getOne);
 router.post('/players', requireRole('admin', 'manager', 'croupier'), ctrl.playersCrud.create); // création par l'admin, le manager ou le croupier
-router.put('/players/:id', requireRole('admin'), ctrl.playersCrud.update);   // modification réservée à l'admin
-router.delete('/players/:id', requireRole('admin'), ctrl.playersCrud.remove); // suppression réservée à l'admin
+router.put('/players/:id', requireRole('admin', 'manager', 'croupier'), ctrl.playersCrud.update);   // gestion complète par le croupier
+router.delete('/players/:id', requireRole('admin', 'manager', 'croupier'), ctrl.playersCrud.remove); // gestion complète par le croupier
 router.post('/players/:id/play', requireRole('admin', 'manager', 'croupier'), ctrl.playCasinoPlayerHandler); // ajout à une partie par l'admin, le manager ou le croupier
 
 // =====================================================================
@@ -122,7 +122,7 @@ router.post('/tables-jeu/:id/fermer', ctrl.fermerTableHandler);              // 
 router.post('/tables-jeu/:id/caves', ctrl.addCaveHandler);                   // POST /api/casino/tables-jeu/:id/caves      { session_id, client_id?|client_libre?, numero_adherent?, montant, statut_paiement, moyen_paiement? }
 router.get('/tables-jeu/:id/caves', ctrl.listCavesHandler);                  // GET  /api/casino/tables-jeu/:id/caves?date=
 router.get('/tables-jeu/:id/feuille', ctrl.feuilleTableHandler);             // GET  /api/casino/tables-jeu/:id/feuille?date=  (feuille de table consolidée)
-router.get('/player-sheets/final-results', requireRole('admin', 'manager', 'caissier', 'caisse'), ctrl.finalResultsHandler); // GET /api/casino/player-sheets/final-results?date_from=&date_to=
+router.get('/player-sheets/final-results', requireRole('admin', 'manager', 'caissier', 'caisse', 'croupier'), ctrl.finalResultsHandler); // GET /api/casino/player-sheets/final-results?date_from=&date_to=
 router.get('/player-sheets', requireRole('admin', 'manager', 'caissier', 'caisse', 'croupier'), ctrl.getPlayerSheetHandler); // GET /api/casino/player-sheets?date=&table_name=
 router.put('/player-sheets', requireRole('admin', 'manager', 'caissier', 'caisse', 'croupier'), ctrl.savePlayerSheetHandler); // PUT /api/casino/player-sheets
 router.post('/player-sheets/whatsapp', requireRole('admin', 'manager', 'caissier', 'caisse', 'croupier'), ctrl.sendPlayerSheetWhatsappHandler); // envoi de la capture de fiche au WhatsApp du joueur

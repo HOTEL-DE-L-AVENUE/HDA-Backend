@@ -2338,18 +2338,6 @@ exports.savePlayerSheetHandler = async (req, res, next) => {
     if (!date || !tableName || !Array.isArray(players)) {
       throw ApiError.badRequest('La date, la table et les joueurs sont obligatoires');
     }
-    if (req.user.role === 'croupier') {
-      const [[existingSheet]] = await pool.query(
-        `SELECT sheet_data FROM casino_player_sheets WHERE sheet_date = ? AND table_name = ? LIMIT 1`,
-        [date, tableName]
-      );
-      if (existingSheet) {
-        const previousData = typeof existingSheet.sheet_data === 'string' ? JSON.parse(existingSheet.sheet_data) : existingSheet.sheet_data;
-        const incomingLineIds = new Set(players.map((player) => String(player.id)));
-        const removedLine = (previousData.players || []).find((player) => !incomingLineIds.has(String(player.id)));
-        if (removedLine) throw ApiError.forbidden('Un croupier ne peut pas supprimer une ligne de joueur');
-      }
-    }
     const [[existingSheet]] = await pool.query(
       `SELECT sheet_data FROM casino_player_sheets WHERE sheet_date = ? AND table_name = ? LIMIT 1`,
       [date, tableName]
