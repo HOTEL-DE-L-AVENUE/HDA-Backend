@@ -40,6 +40,11 @@ const {
   canCorrectRestaurantPayment,
   getRestaurantPaymentStatus,
 } = require('../utils/restaurantPaymentRules');
+const {
+  normalizeOrderDiscountPercent,
+  calculateDiscountedOrderTotal,
+  canManageOrderDiscount,
+} = require('../utils/orderItemDiscount');
 
 // Simple HTML escaper for values interpolated into the invoice template
 function escapeHtml(input) {
@@ -1839,12 +1844,18 @@ async function cashierStatusHandler(req, res) {
 }
 
 async function processPaymentHandler(req, res) {
-  const { order_id, moyen_paiement, montant, payments: requestedPayments } = req.body;
+  const {
+    order_id,
+    moyen_paiement,
+    montant,
+    payments: requestedPayments,
+    remise_globale_pourcentage: requestedDiscount,
+  } = req.body;
   await resto.ensureRestaurantSchema();
   const actorId = Number(req.user?.id_admin) || null;
   const result = await withTransaction(async (conn) => {
     const [[order]] = await conn.query(
-      'SELECT id, table_id, montant_total, statut, location_type, hotel_reservation_id, room_id FROM orders WHERE id = ? AND source_module = "RESTAURANT" FOR UPDATE',
+      'SELECT id, table_id, montant_total, remise_globale_pourcentage, statut, location_type, hotel_reservation_id, room_id FROM orders WHERE id = ? AND source_module = "RESTAURANT" FOR UPDATE',
       [order_id]
     );
     if (!order) throw ApiError.notFound('Commande introuvable');
@@ -1859,10 +1870,60 @@ async function processPaymentHandler(req, res) {
     }
 
     const [[paymentSummary]] = await conn.query(
-      'SELECT COALESCE(SUM(montant), 0) AS montant_paye FROM payments WHERE order_id = ?',
+      'SELECT COALESCE(SUM(montant), 0) AS montant_paye, COUNT(*) AS payment_count FROM payments WHERE order_id = ?',
       [order_id]
     );
     const montantPaye = Number(paymentSummary.montant_paye || 0);
+    if (requestedDiscount !== undefined) {
+      if (!canManageOrderDiscount(req.user?.role)) {
+        throw ApiError.forbidden('Seuls la caisse et les administrateurs peuvent appliquer une remise.');
+      }
+      let discountPercent;
+      try {
+        discountPercent = normalizeOrderDiscountPercent(requestedDiscount);
+      } catch (error) {
+        throw ApiError.badRequest(error.message);
+      }
+      if (Number(paymentSummary.payment_count) > 0
+          && discountPercent !== Number(order.remise_globale_pourcentage || 0)) {
+        throw ApiError.conflict('La remise ne peut plus être modifiée après un premier encaissement.');
+      }
+      const [[itemsSubtotal]] = await conn.query(
+        'SELECT COALESCE(SUM(quantite * prix_unitaire), 0) AS subtotal FROM order_items WHERE order_id = ?',
+        [order_id]
+      );
+      const total = calculateDiscountedOrderTotal(Number(itemsSubtotal.subtotal || 0), discountPercent);
+      await conn.query(
+        'UPDATE orders SET montant_total = ?, remise_globale_pourcentage = ? WHERE id = ?',
+        [total, discountPercent, order_id]
+      );
+      order.montant_total = total;
+      order.remise_globale_pourcentage = discountPercent;
+      if (total === 0 && Number(paymentSummary.payment_count) === 0) {
+        const nouveauStatut = getRestaurantPaymentStatus(order.statut, 0);
+        await conn.query(
+          'UPDATE orders SET statut = ?, paid_at = NOW(), paid_by = ? WHERE id = ?',
+          [nouveauStatut, actorId, order_id]
+        );
+        if (order.table_id) {
+          const [[activeOrder]] = await conn.query(
+            `SELECT COUNT(*) AS total FROM orders
+             WHERE table_id = ? AND id <> ? AND source_module = 'RESTAURANT'
+               AND statut NOT IN ('PAYEE', 'PAYE', 'ANNULEE')`,
+            [order.table_id, order_id]
+          );
+          if (Number(activeOrder.total) === 0) {
+            await conn.query('UPDATE tables_restaurant SET statut = "LIBRE" WHERE id = ?', [order.table_id]);
+          }
+        }
+        return {
+          payment_ids: [],
+          montant_encaisse: 0,
+          solde_restant: 0,
+          payee: true,
+        };
+      }
+    }
     const soldeRestant = Math.max(0, Number(order.montant_total || 0) - montantPaye);
     if (soldeRestant <= 0) throw ApiError.conflict('Cette commande est déjà entièrement réglée.');
 

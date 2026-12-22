@@ -606,6 +606,7 @@ async function recordBarOrderPaymentsHandler(req, res) {
     orderId,
     payments: req.body?.payments,
     user: req.user,
+    remiseGlobalePourcentage: req.body?.remise_globale_pourcentage,
   });
   return created(res, result);
 }
