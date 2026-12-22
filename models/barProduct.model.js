@@ -167,9 +167,15 @@ async function deleteBarProductWithStock(id) {
       [id]
     );
     if (Number(sales.total) > 0) {
-      throw new Error(
-        `« ${products[0].nom} » a déjà été vendu : mettez sa quantité à 0 au lieu de le supprimer, pour conserver l'historique des ventes.`
+      await conn.query(
+        'UPDATE bar_stock SET quantite = 0 WHERE product_id = ?',
+        [id]
       );
+      await conn.query(
+        'UPDATE bar_products SET archived_at = COALESCE(archived_at, NOW()) WHERE id = ?',
+        [id]
+      );
+      return { id, archived: true };
     }
 
     await conn.query('DELETE FROM bar_stock_movements WHERE product_id = ?', [id]);
