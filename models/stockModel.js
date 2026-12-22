@@ -1025,10 +1025,32 @@ async function deleteStockItem(cle, userId = null) {
     if (kind === 'BAR') {
       const [[product]] = await conn.query('SELECT id, nom FROM bar_products WHERE id = ? FOR UPDATE', [id]);
       if (!product) throw ApiError.notFound('Article introuvable');
-      // Un produit déjà vendu reste en base pour ne pas fausser l'historique des ventes.
       const [[sales]] = await conn.query('SELECT COUNT(*) AS total FROM bar_transactions WHERE product_id = ?', [id]);
       if (Number(sales.total) > 0) {
-        throw ApiError.badRequest(`« ${product.nom} » a déjà été vendu : mettez sa quantité à 0 au lieu de le supprimer, pour conserver l'historique des ventes.`);
+        const [[stock]] = await conn.query(
+          'SELECT quantite FROM bar_stock WHERE product_id = ? FOR UPDATE',
+          [id]
+        );
+        const remaining = Number(stock?.quantite || 0);
+        if (remaining > 0) {
+          await recordBarMovement({
+            productId: id,
+            locationId: 3,
+            type: 'SORTIE',
+            quantite: remaining,
+            sourceModule: 'SUPPRESSION_ARTICLE_STOCK',
+            motif: 'Suppression de l’article avec historique conservé',
+            userId,
+            allowNegative: false,
+            conn,
+          });
+        }
+        await conn.query('UPDATE bar_stock SET quantite = 0 WHERE product_id = ?', [id]);
+        await conn.query(
+          'UPDATE bar_products SET archived_at = COALESCE(archived_at, NOW()) WHERE id = ?',
+          [id]
+        );
+        return { cle, archived: true };
       }
       await conn.query('DELETE FROM bar_stock_movements WHERE product_id = ?', [id]);
       await conn.query('DELETE FROM bar_stock WHERE product_id = ?', [id]);

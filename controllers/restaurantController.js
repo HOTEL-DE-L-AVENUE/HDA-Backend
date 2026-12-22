@@ -515,8 +515,37 @@ const productsCrud = {
       throw ApiError.notFound(`Produit restaurant #${req.params.id} introuvable`);
     }
 
-    // Keep purchase and minibar history intact while allowing the catalog
-    // product to be physically removed. These tables predate product snapshots.
+    await withTransaction(async (conn) => {
+      await conn.query(
+        `UPDATE order_items
+            SET product_nom = COALESCE(NULLIF(product_nom, ''), ?), product_id = NULL
+          WHERE product_id = ?`,
+        [product.nom || `Produit #${id}`, id]
+      );
+      await conn.query(
+        `UPDATE stock_movements
+            SET motif = CONCAT('Produit retiré : ', ?, CASE WHEN motif IS NULL OR motif = '' THEN '' ELSE CONCAT(' — ', motif) END),
+                product_id = NULL
+          WHERE product_id = ?`,
+        [product.nom || `Produit #${id}`, id]
+      );
+      await conn.query(
+        `DELETE ri FROM recipe_items ri
+          JOIN recipes r ON r.id = ri.recipe_id
+         WHERE r.product_id = ?`,
+        [id]
+      );
+      await conn.query('DELETE FROM recipes WHERE product_id = ?', [id]);
+      await conn.query('DELETE FROM stocks WHERE product_id = ?', [id]);
+      await conn.query(
+        'UPDATE products SET actif = 0, archived_at = COALESCE(archived_at, NOW()) WHERE id = ? AND source_module = ?',
+        [id, 'RESTAURANT']
+      );
+    });
+    return ok(res, { message: 'Produit supprimé de la vente, historique conservé', id: Number(id) });
+
+    /*
+    // Ancienne suppression physique conservée pour référence.
     for (const tableName of ['purchase_items', 'minibar_consumptions']) {
       const [columns] = await pool.query(`SHOW COLUMNS FROM \`${tableName}\``);
       if (!columns.some((column) => column.Field === 'product_nom')) {
@@ -655,6 +684,7 @@ const productsCrud = {
         [req.params.id]
       );
     });
+    */
     return noContent(res);
   }
 };

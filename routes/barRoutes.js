@@ -148,7 +148,7 @@ router.get('/orders/:id/payments', cashierRoles, ctrl.getBarOrderPaymentsHandler
 router.post('/orders/:id/payments', cashierRoles, ctrl.recordBarOrderPaymentsHandler);
 router.post('/orders/:id/payments/:paymentId/correct', paymentCorrectionRoles, ctrl.correctBarOrderPaymentHandler);
 router.post('/orders/close-all', cashierRoles, ctrl.closeAllBarOrdersHandler);
-router.delete('/orders/:id', adminOnly, ctrl.deleteBarOrderHandler);
+router.delete('/orders/:id', requireRole('admin', 'manager', 'croupier'), ctrl.deleteBarOrderHandler);
 
 // Transactions â€” commandes caisse
 router.get('/transactions', ctrl.listTransactionsHandler);
