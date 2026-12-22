@@ -1,7 +1,7 @@
 const ORDER_OWNER_ROLES = new Set(['hotesse', 'serveur']);
 const ADMIN_ROLES = new Set(['admin', 'super_admin', 'superadmin', 'super admin']);
-const ORDER_START_ROLES = new Set([...ADMIN_ROLES, 'manager', 'caisse', 'caissier', 'hotesse', 'serveur']);
-const ORDER_SERVE_ROLES = new Set([...ADMIN_ROLES, 'manager', 'hotesse', 'serveur', 'caisse', 'caissier']);
+const ORDER_START_ROLES = new Set([...ADMIN_ROLES, 'manager', 'caisse', 'caissier', 'croupier', 'hotesse', 'serveur']);
+const ORDER_SERVE_ROLES = new Set([...ADMIN_ROLES, 'manager', 'hotesse', 'serveur', 'caisse', 'caissier', 'croupier']);
 
 function getRestaurantOrderOwnerId(user) {
   const role = String(user?.role || '').toLowerCase();
@@ -63,7 +63,7 @@ function canCancelRestaurantOrder(order, user) {
   const role = String(user?.role || '').toLowerCase();
   const status = String(order?.statut || '').toUpperCase();
   if (!['EN_ATTENTE', 'EN_COURS', 'PRETE', 'SERVIE'].includes(status)) return false;
-  if (ADMIN_ROLES.has(role) || role === 'manager') return true;
+  if (ADMIN_ROLES.has(role) || ['manager', 'croupier'].includes(role)) return true;
   return false;
 }
 

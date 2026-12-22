@@ -1,8 +1,8 @@
 const ORDER_OWNER_ROLES = new Set(['hotesse']);
 const ADMIN_ROLES = new Set(['admin', 'super_admin', 'superadmin', 'super admin']);
 const ORDER_START_ROLES = new Set([...ADMIN_ROLES, 'manager', 'receptioniste', 'croupier', 'caisse', 'caissier', 'barman', 'water', 'hotesse']);
-const ORDER_READY_ROLES = new Set([...ADMIN_ROLES, 'manager', 'caisse', 'caissier']);
-const ORDER_SERVE_ROLES = new Set([...ADMIN_ROLES, 'manager', 'barman', 'water', 'caisse', 'caissier']);
+const ORDER_READY_ROLES = new Set([...ADMIN_ROLES, 'manager', 'caisse', 'caissier', 'croupier']);
+const ORDER_SERVE_ROLES = new Set([...ADMIN_ROLES, 'manager', 'barman', 'water', 'caisse', 'caissier', 'croupier']);
 
 function getUserId(user) {
   const id = Number(user?.id_admin ?? user?.id);
@@ -11,7 +11,7 @@ function getUserId(user) {
 
 function canViewBarOrder(order, user) {
   const role = String(user?.role || '').toLowerCase();
-  if (ADMIN_ROLES.has(role) || ['manager', 'caisse', 'caissier', 'barman', 'water'].includes(role)) return true;
+  if (ADMIN_ROLES.has(role) || ['manager', 'caisse', 'caissier', 'croupier', 'barman', 'water'].includes(role)) return true;
   if (role !== 'hotesse') return false;
 
   const userId = getUserId(user);
@@ -33,6 +33,7 @@ function getBarOrderVisibilityFilter(user) {
 function getBarOrderHistoryVisibilityFilter(user) {
   const role = String(user?.role || '').trim().toLowerCase();
   if (ADMIN_ROLES.has(role)) return { sql: '1 = 1', values: [] };
+  if (role === 'croupier') return { sql: '1 = 1', values: [] };
 
   const userId = getUserId(user);
   if (userId === null) return null;
@@ -110,7 +111,7 @@ function canCancelBarOrder(order, user) {
   const status = String(order?.statut || '').toUpperCase();
   const hasPayments = Boolean(order?.has_payments) || Number(order?.montant_paye || 0) > 0;
   if (hasPayments || !['EN_ATTENTE', 'EN_PREPARATION', 'PRETE', 'SERVIE'].includes(status)) return false;
-  if (ADMIN_ROLES.has(role) || role === 'manager') return true;
+  if (ADMIN_ROLES.has(role) || ['manager', 'croupier'].includes(role)) return true;
 
   return false;
 }

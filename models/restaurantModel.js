@@ -1615,7 +1615,7 @@ async function markRestaurantKitchenItemReady(itemId, actor = null) {
 async function updateRestaurantOrderItemStatus(itemId, nextItemStatus, actor) {
   await ensureRestaurantSchema();
   const role = String(actor?.role || '').toLowerCase();
-  if (!['admin', 'super_admin', 'superadmin', 'super admin', 'caisse', 'caissier'].includes(role)) {
+  if (!['admin', 'super_admin', 'superadmin', 'super admin', 'croupier', 'caisse', 'caissier'].includes(role)) {
     throw ApiError.forbidden('Seule la caisse peut mettre à jour la préparation et le service des articles.');
   }
   const status = String(nextItemStatus || '').toUpperCase();

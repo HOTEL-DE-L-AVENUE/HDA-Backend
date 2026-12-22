@@ -452,7 +452,7 @@ async function listBarHistory({ includeClosed = false, user } = {}) {
     throw ApiError.forbidden('Vous ne pouvez consulter que l’historique de paiement qui vous est attribué.');
   }
   const statusFilter = includeClosed
-    ? "IN ('ENCAISSEE', 'CLOTUREE', 'PAYEE')"
+    ? "IN ('EN_ATTENTE', 'EN_PREPARATION', 'PRETE', 'SERVIE', 'ENCAISSEE', 'CLOTUREE', 'PAYEE', 'ANNULEE')"
     : "IN ('ENCAISSEE', 'PAYEE')";
   const [orders] = await pool.query(
     `SELECT bo.*, u.nom AS creator_nom, u.prenom AS creator_prenom

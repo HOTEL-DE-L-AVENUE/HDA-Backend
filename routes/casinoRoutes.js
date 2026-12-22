@@ -92,7 +92,7 @@ router.use('/credits', createCrudRouter(ctrl.creditsCrud));                 // /
 
 // Scoring de crédit (configurable, jamais bloquant à lui seul)
 router.get('/scoring/config', ctrl.getScoringConfigHandler);                // GET  /api/casino/scoring/config                (seuils & poids, paramétrables par la direction)
-router.put('/scoring/config', requireRole('admin', 'manager'), ctrl.updateScoringConfigHandler); // PUT /api/casino/scoring/config { cle, valeur } — direction uniquement (ajuste les rôles à ton système réel)
+router.put('/scoring/config', requireRole('admin', 'manager', 'croupier'), ctrl.updateScoringConfigHandler);
 router.post('/scoring/:clientId/compute', ctrl.computeScoreHandler);        // POST /api/casino/scoring/:clientId/compute     (recalcul, renvoie score + catégorie + facteurs)
 router.get('/scoring/:clientId/history', ctrl.scoreHistoryHandler);         // GET  /api/casino/scoring/:clientId/history
 router.post('/scoring/:scoreId/decision', ctrl.scoreDecisionHandler);       // POST /api/casino/scoring/:scoreId/decision     { decision: 'VALIDEE'|'CONTESTEE'|'ANNULEE', commentaire } — décision humaine obligatoire

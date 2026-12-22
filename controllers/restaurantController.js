@@ -1594,7 +1594,7 @@ async function updateOrderStatusHandler(req, res) {
     if (statut === 'EN_COURS' && !canUserStartRestaurantOrder(req.user)) {
       throw ApiError.forbidden('Votre rôle ne permet pas de démarrer une commande.');
     }
-    if (statut === 'PRETE' && !['admin', 'manager', 'caisse', 'caissier'].includes(String(req.user?.role || '').toLowerCase())) {
+    if (statut === 'PRETE' && !['admin', 'manager', 'croupier', 'caisse', 'caissier'].includes(String(req.user?.role || '').toLowerCase())) {
       throw ApiError.forbidden('La caisse, la direction ou l’administrateur peut marquer la commande prête.');
     }
     if (statut === 'SERVIE' && !canUserServeRestaurantOrder(req.user)) {
