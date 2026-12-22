@@ -75,6 +75,7 @@ function mapReport(row) {
       np: numberValue(row.financial_np),
       credit: numberValue(row.financial_credit),
       bouteilles: numberValue(row.financial_bouteille),
+      pourboire: numberValue(row.financial_pourboire),
     },
     createdBy: row.created_by === null ? null : Number(row.created_by),
     createdAt: row.created_at,
