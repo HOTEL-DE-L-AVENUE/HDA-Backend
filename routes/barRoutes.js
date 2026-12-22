@@ -16,8 +16,8 @@ const mergeOrderRoles = (req, res, next) => {
 	if (['caisse', 'caissier', 'admin', 'super_admin', 'superadmin', 'super admin'].includes(role)) return next();
 	return next(ApiError.forbidden('Seuls la caisse et le super administrateur peuvent fusionner deux factures.'));
 };
-	const orderRoles = requireRole('admin', 'manager', 'receptioniste', 'caisse', 'caissier', 'water', 'barman', 'hotesse');
-	const createOrderRoles = requireRole('admin', 'manager', 'receptioniste', 'caisse', 'caissier', 'water', 'barman', 'hotesse');
+	const orderRoles = requireRole('admin', 'manager', 'receptioniste', 'croupier', 'caisse', 'caissier', 'water', 'barman', 'hotesse');
+	const createOrderRoles = requireRole('admin', 'manager', 'receptioniste', 'croupier', 'caisse', 'caissier', 'water', 'barman', 'hotesse');
 
 const orderStatusRoles = (req, res, next) => {
 	const statut = String(req.body?.statut || '').toUpperCase();
@@ -34,6 +34,9 @@ const orderStatusRoles = (req, res, next) => {
 
 router.use(requireAuth, (req, res, next) => {
 	const role = String(req.user?.role || '').toLowerCase();
+	if (role === 'receptioniste') {
+		return next(require('../utils/ApiError').forbidden('Le rôle réceptionniste est limité au PAF dans le module Bar'));
+	}
 	if (!['serveur', 'hotesse', 'caisse', 'caissier'].includes(role)) return next();
 	let modules = req.user?.module;
 	if (typeof modules === 'string') {
