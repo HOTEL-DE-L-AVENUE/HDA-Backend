@@ -7,7 +7,7 @@ function getRestaurantOrderOwnerId(user) {
   const role = String(user?.role || '').toLowerCase();
   if (!ORDER_OWNER_ROLES.has(role)) return undefined;
 
-  const userId = Number(user?.id_admin);
+  const userId = Number(user?.id_admin ?? user?.id);
   return Number.isSafeInteger(userId) && userId > 0 ? userId : null;
 }
 
