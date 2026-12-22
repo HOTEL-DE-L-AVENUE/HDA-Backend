@@ -40,6 +40,11 @@ const {
   canCorrectRestaurantPayment,
   getRestaurantPaymentStatus,
 } = require('../utils/restaurantPaymentRules');
+const {
+  normalizeOrderDiscountPercent,
+  calculateDiscountedOrderTotal,
+  canManageOrderDiscount,
+} = require('../utils/orderItemDiscount');
 
 // Simple HTML escaper for values interpolated into the invoice template
 function escapeHtml(input) {
@@ -909,7 +914,7 @@ async function saveRestaurantProductRecipeHandler(req, res) {
 
 async function createOrderHandler(req, res) {
   console.debug('[restaurant] createOrderHandler body:', JSON.stringify(req.body));
-  const { client_id, table_id, items, notes, location_type, special_person_name, hotel_reservation_id, room_id, moyen_paiement } = req.body;
+  const { client_id, table_id, items, notes, location_type, special_person_name, hotel_reservation_id, room_id, moyen_paiement, remise_globale_pourcentage } = req.body;
   if (!items || !items.length) throw ApiError.badRequest('items requis (au moins une ligne)');
   const roomLink = await normalizeRestaurantRoomLink(location_type, hotel_reservation_id, room_id);
 
@@ -958,7 +963,10 @@ async function createOrderHandler(req, res) {
     hotelReservationId: roomLink.hotelReservationId,
     roomId: roomLink.roomId,
     moyenPaiementPrevu: moyen_paiement || null,
-    createdBy: req.user?.id_admin ?? null,
+    remiseGlobalePourcentage: remise_globale_pourcentage,
+    createdBy: req.user?.id_admin ?? req.user?.id ?? null,
+    actorRole: req.user?.role,
+    actorUserId: req.user?.id_admin ?? req.user?.id,
   });
   return created(res, order);
 }
@@ -999,7 +1007,7 @@ async function activeOrderByTableHandler(req, res) {
 }
 
 async function updateOrderHandler(req, res) {
-  const { client_id, table_id, items, notes, location_type, special_person_name, hotel_reservation_id, room_id, moyen_paiement } = req.body;
+  const { client_id, table_id, items, notes, location_type, special_person_name, hotel_reservation_id, room_id, moyen_paiement, remise_globale_pourcentage } = req.body;
   if (!Array.isArray(items) || !items.length) throw ApiError.badRequest('items requis (au moins une ligne)');
   const roomLink = await normalizeRestaurantRoomLink(location_type, hotel_reservation_id, room_id);
 
@@ -1033,8 +1041,9 @@ async function updateOrderHandler(req, res) {
     hotelReservationId: roomLink.hotelReservationId,
     roomId: roomLink.roomId,
     moyenPaiementPrevu: moyen_paiement || null,
+    remiseGlobalePourcentage: remise_globale_pourcentage,
     actorRole: req.user?.role,
-    actorUserId: req.user?.id_admin,
+    actorUserId: req.user?.id_admin ?? req.user?.id,
   });
   if (!order) throw ApiError.notFound(`Commande #${req.params.id} introuvable`);
   return ok(res, order);
@@ -1700,15 +1709,36 @@ async function removeOrderHandler(req, res) {
   return noContent(res);
 }
 
+async function mergeRestaurantOrdersHandler(req, res) {
+  const result = await resto.mergeRestaurantOrders(req.body?.source_order_id, req.body?.target_order_id);
+  return ok(res, result);
+}
+
 async function historyTotalHandler(req, res) {
   await resto.ensureRestaurantSchema();
   await ensureRestaurantSaleHides();
   const { dateFrom, dateTo } = getRestaurantHistoryDateRange(req.query);
+  const role = String(req.user?.role || '').trim().toLowerCase();
+  const userId = Number(req.user?.id_admin ?? req.user?.id);
   const conditions = [
     "o.source_module = 'RESTAURANT'",
     'NOT EXISTS (SELECT 1 FROM restaurant_sale_hidden_orders hidden WHERE hidden.order_id = o.id)',
   ];
   const params = [];
+  if (role !== 'admin') {
+    if (!Number.isSafeInteger(userId) || userId < 1) {
+      throw ApiError.forbidden('Identifiant utilisateur invalide pour consulter cet historique.');
+    }
+    if (['caisse', 'caissier'].includes(role)) {
+      conditions.push('p.created_by = ?');
+      params.push(userId);
+    } else if (['hotesse', 'serveur'].includes(role)) {
+      conditions.push('o.created_by = ?');
+      params.push(userId);
+    } else {
+      throw ApiError.forbidden('Vous ne pouvez consulter que l’historique de paiement qui vous est attribué.');
+    }
+  }
   if (dateFrom) {
     conditions.push('COALESCE(p.date_paiement, o.created_at) >= ?');
     params.push(`${dateFrom} 00:00:00`);
@@ -1724,15 +1754,19 @@ async function historyTotalHandler(req, res) {
             p.montant, p.moyen_paiement, p.credit_person, t.numero AS table_numero, o.location_type,
             p.payment_group_id, p.reversal_of_payment_id, p.correction_of_payment_id, p.correction_reason,
             p.created_by, p.cashier_session_id,
+            o.created_by AS order_created_by,
+            creator.nom AS creator_nom, creator.prenom AS creator_prenom,
+            cashier.nom AS cashier_nom, cashier.prenom AS cashier_prenom,
             EXISTS(SELECT 1 FROM payments reversed WHERE reversed.reversal_of_payment_id = p.id) AS is_reversed
        FROM payments p
        JOIN orders o ON o.id = p.order_id
        LEFT JOIN tables_restaurant t ON t.id = o.table_id
+       LEFT JOIN users creator ON creator.id_admin = o.created_by
+       LEFT JOIN users cashier ON cashier.id_admin = p.created_by
       WHERE ${conditions.join(' AND ')}
       ORDER BY COALESCE(p.date_paiement, o.created_at) DESC, p.id DESC`,
     params
   );
-  const userId = Number(req.user?.id_admin);
   let activeSession = null;
   if (['caisse', 'caissier'].includes(String(req.user?.role || '').toLowerCase()) && userId > 0) {
     const [[session]] = await pool.query(
@@ -1810,12 +1844,18 @@ async function cashierStatusHandler(req, res) {
 }
 
 async function processPaymentHandler(req, res) {
-  const { order_id, moyen_paiement, montant, payments: requestedPayments } = req.body;
+  const {
+    order_id,
+    moyen_paiement,
+    montant,
+    payments: requestedPayments,
+    remise_globale_pourcentage: requestedDiscount,
+  } = req.body;
   await resto.ensureRestaurantSchema();
   const actorId = Number(req.user?.id_admin) || null;
   const result = await withTransaction(async (conn) => {
     const [[order]] = await conn.query(
-      'SELECT id, table_id, montant_total, statut, location_type, hotel_reservation_id, room_id FROM orders WHERE id = ? AND source_module = "RESTAURANT" FOR UPDATE',
+      'SELECT id, table_id, montant_total, remise_globale_pourcentage, statut, location_type, hotel_reservation_id, room_id FROM orders WHERE id = ? AND source_module = "RESTAURANT" FOR UPDATE',
       [order_id]
     );
     if (!order) throw ApiError.notFound('Commande introuvable');
@@ -1830,10 +1870,60 @@ async function processPaymentHandler(req, res) {
     }
 
     const [[paymentSummary]] = await conn.query(
-      'SELECT COALESCE(SUM(montant), 0) AS montant_paye FROM payments WHERE order_id = ?',
+      'SELECT COALESCE(SUM(montant), 0) AS montant_paye, COUNT(*) AS payment_count FROM payments WHERE order_id = ?',
       [order_id]
     );
     const montantPaye = Number(paymentSummary.montant_paye || 0);
+    if (requestedDiscount !== undefined) {
+      if (!canManageOrderDiscount(req.user?.role)) {
+        throw ApiError.forbidden('Seuls la caisse et les administrateurs peuvent appliquer une remise.');
+      }
+      let discountPercent;
+      try {
+        discountPercent = normalizeOrderDiscountPercent(requestedDiscount);
+      } catch (error) {
+        throw ApiError.badRequest(error.message);
+      }
+      if (Number(paymentSummary.payment_count) > 0
+          && discountPercent !== Number(order.remise_globale_pourcentage || 0)) {
+        throw ApiError.conflict('La remise ne peut plus être modifiée après un premier encaissement.');
+      }
+      const [[itemsSubtotal]] = await conn.query(
+        'SELECT COALESCE(SUM(quantite * prix_unitaire), 0) AS subtotal FROM order_items WHERE order_id = ?',
+        [order_id]
+      );
+      const total = calculateDiscountedOrderTotal(Number(itemsSubtotal.subtotal || 0), discountPercent);
+      await conn.query(
+        'UPDATE orders SET montant_total = ?, remise_globale_pourcentage = ? WHERE id = ?',
+        [total, discountPercent, order_id]
+      );
+      order.montant_total = total;
+      order.remise_globale_pourcentage = discountPercent;
+      if (total === 0 && Number(paymentSummary.payment_count) === 0) {
+        const nouveauStatut = getRestaurantPaymentStatus(order.statut, 0);
+        await conn.query(
+          'UPDATE orders SET statut = ?, paid_at = NOW(), paid_by = ? WHERE id = ?',
+          [nouveauStatut, actorId, order_id]
+        );
+        if (order.table_id) {
+          const [[activeOrder]] = await conn.query(
+            `SELECT COUNT(*) AS total FROM orders
+             WHERE table_id = ? AND id <> ? AND source_module = 'RESTAURANT'
+               AND statut NOT IN ('PAYEE', 'PAYE', 'ANNULEE')`,
+            [order.table_id, order_id]
+          );
+          if (Number(activeOrder.total) === 0) {
+            await conn.query('UPDATE tables_restaurant SET statut = "LIBRE" WHERE id = ?', [order.table_id]);
+          }
+        }
+        return {
+          payment_ids: [],
+          montant_encaisse: 0,
+          solde_restant: 0,
+          payee: true,
+        };
+      }
+    }
     const soldeRestant = Math.max(0, Number(order.montant_total || 0) - montantPaye);
     if (soldeRestant <= 0) throw ApiError.conflict('Cette commande est déjà entièrement réglée.');
 
@@ -2084,7 +2174,7 @@ module.exports = {
   adjustRestaurantStockHandler, removeRestaurantStockHandler, consumeRestaurantPortionHandler,
   getRestaurantPurchasesHandler, getRestaurantPurchaseByIdHandler,
   listRestaurantPurchasesHandler, restaurantPurchaseDetailHandler, createRestaurantPurchaseHandler,
-  menuHandler, updateOrderStatusHandler, kitchenOrdersHandler, markKitchenOrderItemReadyHandler, updateRestaurantOrderItemStatusHandler, removeOrderHandler, historyTotalHandler, openCashierHandler, closeCashierHandler,
+  menuHandler, updateOrderStatusHandler, kitchenOrdersHandler, markKitchenOrderItemReadyHandler, updateRestaurantOrderItemStatusHandler, removeOrderHandler, mergeRestaurantOrdersHandler, historyTotalHandler, openCashierHandler, closeCashierHandler,
   isAllowedRestaurantStatusTransition,
   cashierStatusHandler, processPaymentHandler, correctPaymentHandler, billToRoomHandler, statsHandler,
   saveRestaurantProductRecipe, nextRestaurantProductCode,

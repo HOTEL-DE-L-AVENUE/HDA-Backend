@@ -30,6 +30,28 @@ function getBarOrderVisibilityFilter(user) {
   };
 }
 
+function getBarOrderHistoryVisibilityFilter(user) {
+  const role = String(user?.role || '').trim().toLowerCase();
+  if (ADMIN_ROLES.has(role)) return { sql: '1 = 1', values: [] };
+
+  const userId = getUserId(user);
+  if (userId === null) return null;
+
+  if (['caisse', 'caissier'].includes(role)) {
+    return {
+      sql: `(bo.paid_by = ? OR EXISTS (
+        SELECT 1 FROM bar_order_payments own_payment
+         WHERE own_payment.order_id = bo.id AND own_payment.created_by = ?
+      ))`,
+      values: [userId, userId],
+    };
+  }
+  if (['hotesse', 'serveur'].includes(role)) {
+    return { sql: 'bo.created_by = ?', values: [userId] };
+  }
+  return null;
+}
+
 function canAppendToBarOrder(orderStatus) {
   return ['EN_ATTENTE', 'EN_PREPARATION', 'PRETE', 'SERVIE'].includes(String(orderStatus || '').toUpperCase());
 }
@@ -101,6 +123,7 @@ function canHardDeleteBarOrder(order) {
 module.exports = {
   canViewBarOrder,
   getBarOrderVisibilityFilter,
+  getBarOrderHistoryVisibilityFilter,
   canAppendToBarOrder,
   canAppendToBarOrderByUser,
   canModifyBarOrderMetadata,

@@ -4,6 +4,11 @@ const {
   normalizeBarOrderPayments,
   normalizeBarOrderPaymentCorrection,
 } = require('../utils/barPaymentRules');
+const {
+  normalizeOrderDiscountPercent,
+  calculateDiscountedOrderTotal,
+  canManageOrderDiscount,
+} = require('../utils/orderItemDiscount');
 
 let schemaReady;
 
@@ -143,12 +148,12 @@ async function getOpenCashierSession(conn, userId) {
   return session || null;
 }
 
-async function recordBarOrderPayments({ orderId, payments, user }) {
+async function recordBarOrderPayments({ orderId, payments, user, remiseGlobalePourcentage }) {
   await ensureBarOrderPaymentSchema();
   const actorId = Number(user?.id_admin ?? user?.id) || null;
   return withTransaction(async (conn) => {
     const [[order]] = await conn.query(
-      'SELECT id, montant_total, statut, table_id, observation, hotel_reservation_id, room_id FROM bar_orders WHERE id = ? FOR UPDATE',
+      'SELECT id, montant_total, remise_globale_pourcentage, statut, table_id, observation, hotel_reservation_id, room_id FROM bar_orders WHERE id = ? FOR UPDATE',
       [orderId]
     );
     if (!order) throw ApiError.notFound('Commande Bar introuvable.');
@@ -164,11 +169,62 @@ async function recordBarOrderPayments({ orderId, payments, user }) {
     }
 
     const [[summary]] = await conn.query(
-      'SELECT COALESCE(SUM(montant), 0) AS montant_paye FROM bar_order_payments WHERE order_id = ?',
+      'SELECT COALESCE(SUM(montant), 0) AS montant_paye, COUNT(*) AS payment_count FROM bar_order_payments WHERE order_id = ?',
       [orderId]
     );
     const paid = Number(summary.montant_paye || 0);
+    if (remiseGlobalePourcentage !== undefined) {
+      if (!canManageOrderDiscount(user?.role)) {
+        throw ApiError.forbidden('Seuls la caisse et les administrateurs peuvent appliquer une remise.');
+      }
+      let discountPercent;
+      try {
+        discountPercent = normalizeOrderDiscountPercent(remiseGlobalePourcentage);
+      } catch (error) {
+        throw ApiError.badRequest(error.message);
+      }
+      if (Number(summary.payment_count) > 0
+          && discountPercent !== Number(order.remise_globale_pourcentage || 0)) {
+        throw ApiError.conflict('La remise ne peut plus être modifiée après un premier encaissement.');
+      }
+      const [[itemsSubtotal]] = await conn.query(
+        'SELECT COALESCE(SUM(quantite * prix), 0) AS subtotal FROM bar_order_items WHERE order_id = ?',
+        [orderId]
+      );
+      const total = calculateDiscountedOrderTotal(Number(itemsSubtotal.subtotal || 0), discountPercent);
+      await conn.query(
+        'UPDATE bar_orders SET montant_total = ?, remise_globale_pourcentage = ? WHERE id = ?',
+        [total, discountPercent, orderId]
+      );
+      order.montant_total = total;
+      order.remise_globale_pourcentage = discountPercent;
+    }
     const balanceDue = Math.max(0, Number(order.montant_total || 0) - paid);
+    if (balanceDue === 0 && Number(summary.payment_count) === 0) {
+      await conn.query(
+        'UPDATE bar_orders SET statut = ?, moyen_paiement = ?, paid_at = NOW(), paid_by = ? WHERE id = ?',
+        ['ENCAISSEE', 'GRATUIT', actorId, orderId]
+      );
+      await conn.query("UPDATE bar_transactions SET statut = 'PAYEE' WHERE order_id = ?", [orderId]);
+      if (order.table_id) {
+        const [[active]] = await conn.query(
+          `SELECT COUNT(*) AS total FROM bar_orders
+            WHERE table_id = ? AND id <> ?
+              AND statut NOT IN ('ENCAISSEE', 'CLOTUREE', 'ANNULEE')`,
+          [order.table_id, orderId]
+        );
+        if (Number(active.total) === 0) {
+          await conn.query('UPDATE bar_tables SET statut = "LIBRE" WHERE id = ?', [order.table_id]);
+        }
+      }
+      return {
+        payment_ids: [],
+        montant_encaisse: 0,
+        montant_paye: 0,
+        solde_restant: 0,
+        payee: true,
+      };
+    }
     let normalized;
     try {
       normalized = normalizeBarOrderPayments(payments, balanceDue);

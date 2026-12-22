@@ -10,6 +10,7 @@ const {
 } = require('./barOrderPayment.model');
 const {
   getBarOrderVisibilityFilter,
+  getBarOrderHistoryVisibilityFilter,
   canAppendToBarOrder,
   canAppendToBarOrderByUser,
   canModifyBarOrderMetadata,
@@ -19,8 +20,21 @@ const {
   canCancelBarOrder,
   canHardDeleteBarOrder,
 } = require('../utils/barOrderAccess');
+const {
+  normalizeDiscountedItem,
+  normalizeOrderDiscountPercent,
+  calculateDiscountedOrderTotal,
+  canManageOrderDiscount,
+} = require('../utils/orderItemDiscount');
 
 const isRestaurantItem = (item) => String(item.source_module || '').toUpperCase() === 'RESTAURANT';
+const getOrderItemIdentity = (item) => {
+  const sourceModule = isRestaurantItem(item) ? 'RESTAURANT' : 'BAR';
+  const productId = Number(item.product_id ?? item.source_product_id);
+  return productId > 0
+    ? `${sourceModule}:${productId}`
+    : `${sourceModule}:name:${String(item.nom || '').trim().toLowerCase()}`;
+};
 
 async function releaseBarTableIfFree(conn, tableId, excludeOrderId = null) {
   if (!tableId) return;
@@ -269,9 +283,19 @@ async function applyBarOrderTablesSchema() {
   for (const [name, definition] of [['ready_at', 'DATETIME NULL'], ['ready_by', 'BIGINT UNSIGNED NULL'], ['served_at', 'DATETIME NULL'], ['served_by', 'BIGINT UNSIGNED NULL']]) {
     if (!existingItemColumns.has(name)) await pool.query(`ALTER TABLE bar_order_items ADD COLUMN ${name} ${definition}`);
   }
+  if (!existingItemColumns.has('prix_catalogue')) {
+    await pool.query('ALTER TABLE bar_order_items ADD COLUMN prix_catalogue DECIMAL(10,2) NULL AFTER prix');
+    await pool.query('UPDATE bar_order_items SET prix_catalogue = prix WHERE prix_catalogue IS NULL');
+  }
+  if (!existingItemColumns.has('remise_pourcentage')) {
+    await pool.query('ALTER TABLE bar_order_items ADD COLUMN remise_pourcentage DECIMAL(5,2) NOT NULL DEFAULT 0 AFTER prix_catalogue');
+  }
 
   const [columns] = await pool.query('SHOW COLUMNS FROM bar_orders');
   const existing = new Set(columns.map((column) => column.Field));
+  if (!existing.has('remise_globale_pourcentage')) {
+    await pool.query('ALTER TABLE bar_orders ADD COLUMN remise_globale_pourcentage DECIMAL(5,2) NOT NULL DEFAULT 0 AFTER montant_total');
+  }
   if (!existing.has('nombre_personnes')) {
     await pool.query('ALTER TABLE bar_orders ADD COLUMN nombre_personnes INT UNSIGNED NOT NULL DEFAULT 1 AFTER table_id');
   }
@@ -374,6 +398,7 @@ async function listBarOrders({ createdBy, user } = {}) {
       observation: order.observation || '',
       statut: order.statut,
       total,
+      remise_globale_pourcentage: Number(order.remise_globale_pourcentage || 0),
       montant_paye: paid,
       solde_restant: Math.max(0, total - paid),
       payments,
@@ -402,6 +427,8 @@ async function listBarOrders({ createdBy, user } = {}) {
         consommation: item.consommation || null,
         unite_consommation: item.unite_consommation || null,
         prix: Number(item.prix || 0),
+        prix_catalogue: item.prix_catalogue == null ? Number(item.prix || 0) : Number(item.prix_catalogue),
+        remise_pourcentage: Number(item.remise_pourcentage || 0),
         is_addition: Boolean(Number(item.is_addition)),
         requires_preparation: Boolean(Number(item.kitchen_required ?? item.requires_preparation)),
         statut_traitement: item.statut_traitement || 'EN_ATTENTE',
@@ -416,9 +443,14 @@ async function listBarOrders({ createdBy, user } = {}) {
   });
 }
 
-async function listBarHistory({ includeClosed = false } = {}) {
+async function listBarHistory({ includeClosed = false, user } = {}) {
   await ensureBarOrderTables();
   await ensureBarHistoryExclusions();
+  await ensureBarOrderPaymentSchema();
+  const visibility = getBarOrderHistoryVisibilityFilter(user);
+  if (!visibility) {
+    throw ApiError.forbidden('Vous ne pouvez consulter que l’historique de paiement qui vous est attribué.');
+  }
   const statusFilter = includeClosed
     ? "IN ('ENCAISSEE', 'CLOTUREE', 'PAYEE')"
     : "IN ('ENCAISSEE', 'PAYEE')";
@@ -430,7 +462,9 @@ async function listBarHistory({ includeClosed = false } = {}) {
         ON hidden.entry_type = 'cash_order' AND hidden.entry_key = CAST(bo.id AS CHAR)
       WHERE UPPER(bo.statut) ${statusFilter}
         AND hidden.entry_key IS NULL
-      ORDER BY COALESCE(bo.cloture_at, bo.paid_at, bo.created_at) DESC, bo.created_at DESC`
+        AND (${visibility.sql})
+      ORDER BY COALESCE(bo.cloture_at, bo.paid_at, bo.created_at) DESC, bo.created_at DESC`,
+    visibility.values
   );
   const orderIds = orders.map((order) => order.id);
   if (!orderIds.length) return [];
@@ -456,6 +490,7 @@ async function listBarHistory({ includeClosed = false } = {}) {
     observation: order.observation || '',
     statut: order.statut,
     total: Number(order.montant_total || 0),
+    remise_globale_pourcentage: Number(order.remise_globale_pourcentage || 0),
     payments: paymentMap.get(Number(order.id)) || [],
     created_by: order.created_by ?? null,
     creator_nom: order.creator_nom || null,
@@ -475,6 +510,8 @@ async function listBarHistory({ includeClosed = false } = {}) {
       consommation: item.consommation || null,
       unite_consommation: item.unite_consommation || null,
       prix: Number(item.prix || 0),
+      prix_catalogue: item.prix_catalogue == null ? Number(item.prix || 0) : Number(item.prix_catalogue),
+      remise_pourcentage: Number(item.remise_pourcentage || 0),
     })),
   }));
 }
@@ -545,11 +582,16 @@ async function appendItemsToActiveBarOrder(tableId, items, actorRole = null, act
   });
 }
 
-async function createBarOrder({ clientName, tableId, nombrePersonnes = 1, moyenPaiement = 'ESPECES', observation = '', items, createdBy = null, hotelReservationId = null, roomId = null, roomGuestName = null, roomAccountPaid = false }) {
+async function createBarOrder({ clientName, tableId, nombrePersonnes = 1, moyenPaiement = 'ESPECES', observation = '', items, remiseGlobalePourcentage = 0, createdBy = null, actorRole = null, actorUserId = null, hotelReservationId = null, roomId = null, roomGuestName = null, roomAccountPaid = false }) {
   await ensureBarOrderTables();
   await ensureBarTransactionsSchema();
   await stockModel.ensureBarStockMovementsSchema();
   await stockModel.ensureStockMovementsSchema();
+  items = (items || []).map((item) => normalizeDiscountedItem(item, 'prix'));
+  const discountPercent = normalizeOrderDiscountPercent(remiseGlobalePourcentage);
+  if (discountPercent > 0 && !canManageOrderDiscount(actorRole)) {
+    throw ApiError.forbidden('Seuls la caisse et les administrateurs peuvent appliquer une remise.');
+  }
 
   return withTransaction(async (conn) => {
     if (tableId) {
@@ -600,11 +642,12 @@ async function createBarOrder({ clientName, tableId, nombrePersonnes = 1, moyenP
     }
 
     const clientId = await findOrCreateClient(clientName, conn);
-    const total = (items || []).reduce((sum, item) => sum + Number(item.quantite || 1) * Number(item.prix || 0), 0);
+    const subtotal = (items || []).reduce((sum, item) => sum + Number(item.quantite || 1) * Number(item.prix || 0), 0);
+    const total = calculateDiscountedOrderTotal(subtotal, discountPercent);
 
     const [result] = await conn.query(
-      'INSERT INTO bar_orders (client_name, table_id, nombre_personnes, moyen_paiement, observation, hotel_reservation_id, room_id, room_guest_name, room_account_paid, statut, montant_total, created_by, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NOW())',
-      [clientName || null, tableId || null, Number(nombrePersonnes) || 1, moyenPaiement || 'ESPECES', observation || null, hotelReservationId ?? null, roomId ?? null, roomGuestName || null, roomAccountPaid ? 1 : 0, 'EN_ATTENTE', total, createdBy]
+      'INSERT INTO bar_orders (client_name, table_id, nombre_personnes, moyen_paiement, observation, hotel_reservation_id, room_id, room_guest_name, room_account_paid, statut, montant_total, remise_globale_pourcentage, created_by, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NOW())',
+      [clientName || null, tableId || null, Number(nombrePersonnes) || 1, moyenPaiement || 'ESPECES', observation || null, hotelReservationId ?? null, roomId ?? null, roomGuestName || null, roomAccountPaid ? 1 : 0, 'EN_ATTENTE', total, discountPercent, createdBy]
     );
     if (tableId) {
       await conn.query('UPDATE bar_tables SET statut = "OCCUPEE" WHERE id = ?', [tableId]);
@@ -670,8 +713,8 @@ async function createBarOrder({ clientName, tableId, nombrePersonnes = 1, moyenP
         }
       }
       await conn.query(
-        'INSERT INTO bar_order_items (order_id, nom, quantite, prix, source_module, source_product_id, fridge_stock_location_id, fridge_stock_product_id, consommation, requires_preparation, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NOW())',
-        [orderId, item.nom || null, Number(item.quantite || 1), Number(item.prix || 0), isRestaurantItem(item) ? 'RESTAURANT' : 'BAR', Number(item.product_id ?? item.source_product_id ?? item.id) || null, fridgeAssignments.get(Number(item.product_id ?? item.source_product_id ?? item.id))?.locationId || null, fridgeAssignments.get(Number(item.product_id ?? item.source_product_id ?? item.id))?.stockProductId || null, item.consommation || null, requiresPreparation]
+        'INSERT INTO bar_order_items (order_id, nom, quantite, prix, prix_catalogue, remise_pourcentage, source_module, source_product_id, fridge_stock_location_id, fridge_stock_product_id, consommation, requires_preparation, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NOW())',
+        [orderId, item.nom || null, Number(item.quantite || 1), Number(item.prix || 0), Number(item.prix_catalogue ?? item.prix ?? 0), Number(item.remise_pourcentage || 0), isRestaurantItem(item) ? 'RESTAURANT' : 'BAR', Number(item.product_id ?? item.source_product_id ?? item.id) || null, fridgeAssignments.get(Number(item.product_id ?? item.source_product_id ?? item.id))?.locationId || null, fridgeAssignments.get(Number(item.product_id ?? item.source_product_id ?? item.id))?.stockProductId || null, item.consommation || null, requiresPreparation]
       );
     }
 
@@ -684,6 +727,7 @@ async function createBarOrder({ clientName, tableId, nombrePersonnes = 1, moyenP
       observation: observation || '',
       statut: 'EN_ATTENTE',
       total,
+      remise_globale_pourcentage: discountPercent,
       items: (items || []).map((item) => ({
         product_id: Number(item.product_id ?? item.id),
         source_module: isRestaurantItem(item) ? 'RESTAURANT' : 'BAR',
@@ -691,6 +735,8 @@ async function createBarOrder({ clientName, tableId, nombrePersonnes = 1, moyenP
         quantite: Number(item.quantite || 1),
         consommation: item.consommation || null,
         prix: Number(item.prix || 0),
+        prix_catalogue: Number(item.prix_catalogue ?? item.prix ?? 0),
+        remise_pourcentage: Number(item.remise_pourcentage || 0),
       })),
       transaction_ids: transactionResult.ids,
       client_id: clientId,
@@ -698,7 +744,7 @@ async function createBarOrder({ clientName, tableId, nombrePersonnes = 1, moyenP
   });
 }
 
-async function updateBarOrder(id, { clientName, tableId, nombrePersonnes = 1, moyenPaiement = 'ESPECES', observation = '', items, createdBy, actorRole = null, actorUserId = null, appendOnly = false, hotelReservationId = null, roomId = null, roomGuestName = null, roomAccountPaid = false }) {
+async function updateBarOrder(id, { clientName, tableId, nombrePersonnes = 1, moyenPaiement = 'ESPECES', observation = '', items, remiseGlobalePourcentage, createdBy, actorRole = null, actorUserId = null, appendOnly = false, hotelReservationId = null, roomId = null, roomGuestName = null, roomAccountPaid = false }) {
   await ensureBarOrderTables();
   await ensureBarTransactionsSchema();
   await stockModel.ensureBarStockMovementsSchema();
@@ -709,6 +755,15 @@ async function updateBarOrder(id, { clientName, tableId, nombrePersonnes = 1, mo
     if (!orders.length) return null;
     if (!canAppendToBarOrder(orders[0].statut)) {
       throw ApiError.conflict('Une commande encaissée ou annulée ne peut plus être modifiée.');
+    }
+    const discountPercent = normalizeOrderDiscountPercent(
+      remiseGlobalePourcentage === undefined
+        ? orders[0].remise_globale_pourcentage
+        : remiseGlobalePourcentage
+    );
+    if (discountPercent !== Number(orders[0].remise_globale_pourcentage || 0)
+        && !canManageOrderDiscount(actorRole)) {
+      throw ApiError.forbidden('Seuls la caisse et les administrateurs peuvent modifier une remise.');
     }
     const normalizedActorRole = String(actorRole || '').toLowerCase();
     const isOrderOwner = Number.isSafeInteger(Number(actorUserId)) && Number(actorUserId) > 0
@@ -749,9 +804,11 @@ async function updateBarOrder(id, { clientName, tableId, nombrePersonnes = 1, mo
     }
 
     const [existingOrderItems] = await conn.query(
-      'SELECT nom, quantite, prix, source_module, source_product_id FROM bar_order_items WHERE order_id = ?',
+      'SELECT * FROM bar_order_items WHERE order_id = ? ORDER BY id FOR UPDATE',
       [id]
     );
+
+    items = (items || []).map((item) => normalizeDiscountedItem(item, 'prix'));
 
     const addOnlyRoles = ['hotesse', 'barman', 'water'];
     const isAddOnlyRole = appendOnly || (addOnlyRoles.includes(String(actorRole || '').toLowerCase())
@@ -767,6 +824,8 @@ async function updateBarOrder(id, { clientName, tableId, nombrePersonnes = 1, mo
         nom: item.nom,
         quantite: Number(item.quantite || 1),
         prix: Number(item.prix_unitaire ?? item.prix ?? 0),
+        prix_catalogue: Number(item.prix_catalogue ?? item.prix_unitaire ?? item.prix ?? 0),
+        remise_pourcentage: Number(item.remise_pourcentage || 0),
         consommation: String(item.consommation || '').trim() || null,
       }))
       .filter((item) => item.nom && item.quantite > 0);
@@ -775,32 +834,22 @@ async function updateBarOrder(id, { clientName, tableId, nombrePersonnes = 1, mo
       throw ApiError.badRequest('Au moins un article est requis pour modifier la commande.');
     }
 
-    const existingByName = new Map();
-    const existingByProduct = new Map();
-    for (const row of existingOrderItems || []) {
-      const key = String(row.nom || '').trim().toLowerCase();
-      existingByName.set(key, (existingByName.get(key) || 0) + Number(row.quantite || 0));
-      if (row.source_product_id != null) {
-        const productKey = `${row.source_module || 'BAR'}:${Number(row.source_product_id)}`;
-        existingByProduct.set(productKey, (existingByProduct.get(productKey) || 0) + Number(row.quantite || 0));
-      }
-    }
-
     if (isAddOnlyRole) {
       const requestedByProduct = new Map();
       const requestedByName = new Map();
       for (const item of normalizedItems) {
         const nameKey = String(item.nom || '').trim().toLowerCase();
-        const namedItem = requestedByName.get(nameKey) || { quantity: 0, price: item.prix };
-        if (namedItem.price !== item.prix) {
+        const catalogPrice = Number(item.prix_catalogue ?? item.prix);
+        const namedItem = requestedByName.get(nameKey) || { quantity: 0, price: catalogPrice };
+        if (namedItem.price !== catalogPrice) {
           namedItem.price = null;
         }
         namedItem.quantity += item.quantite;
         requestedByName.set(nameKey, namedItem);
         const productKey = `${item.source_module}:${item.product_id}`;
         if (item.product_id > 0) {
-          const current = requestedByProduct.get(productKey) || { quantity: 0, price: item.prix };
-          if (current.price !== item.prix) {
+          const current = requestedByProduct.get(productKey) || { quantity: 0, price: catalogPrice };
+          if (current.price !== catalogPrice) {
             throw ApiError.badRequest('Le prix d’un article déjà présent ne peut pas être modifié.');
           }
           current.quantity += item.quantite;
@@ -817,7 +866,7 @@ async function updateBarOrder(id, { clientName, tableId, nombrePersonnes = 1, mo
           : `${sourceModule}:${productId}`;
         const current = existingByIdentity.get(identity) || {
           quantity: 0,
-          price: Number(row.prix),
+          price: Number(row.prix_catalogue ?? row.prix),
           sourceProductId: productId,
           name: String(row.nom || '').trim().toLowerCase(),
           sourceModule,
@@ -835,17 +884,23 @@ async function updateBarOrder(id, { clientName, tableId, nombrePersonnes = 1, mo
       }
     }
 
-    const additions = normalizedItems
-      .map((item) => {
-        const key = `${item.source_module}:${item.product_id}`;
-        const legacyNameKey = String(item.nom || '').trim().toLowerCase();
-        const alreadyAdded = existingByProduct.get(key)
-          ?? (!isRestaurantItem(item) ? existingByName.get(legacyNameKey) : 0)
-          ?? 0;
-        const increment = Math.max(0, item.quantite - alreadyAdded);
-        return increment > 0 ? { ...item, quantite: increment } : null;
-      })
-      .filter(Boolean);
+    const remainingExistingByIdentity = new Map();
+    for (const row of existingOrderItems) {
+      const key = getOrderItemIdentity(row);
+      remainingExistingByIdentity.set(
+        key,
+        (remainingExistingByIdentity.get(key) || 0) + Number(row.quantite || 0)
+      );
+    }
+    const additions = [];
+    for (const item of normalizedItems) {
+      const key = getOrderItemIdentity(item);
+      const existingQuantity = remainingExistingByIdentity.get(key) || 0;
+      const retainedQuantity = Math.min(existingQuantity, item.quantite);
+      remainingExistingByIdentity.set(key, existingQuantity - retainedQuantity);
+      const increment = item.quantite - retainedQuantity;
+      if (increment > 0) additions.push({ ...item, quantite: increment });
+    }
 
     for (const item of normalizedItems) {
       const existingRows = (existingOrderItems || []).filter((row) => (
@@ -859,8 +914,14 @@ async function updateBarOrder(id, { clientName, tableId, nombrePersonnes = 1, mo
 
     await validateRestaurantMenuItems(conn, additions);
 
+    const [[currentItemsTotal]] = await conn.query(
+      'SELECT COALESCE(SUM(quantite * COALESCE(prix_catalogue, prix)), 0) AS total FROM bar_order_items WHERE order_id = ?',
+      [id]
+    );
+    const totalNewItems = additions.reduce((sum, item) => sum + item.quantite * item.prix, 0);
     if (!additions.length) {
       const currentOrder = orders[0];
+      const nextTotal = calculateDiscountedOrderTotal(Number(currentItemsTotal.total || 0), discountPercent);
       const clientValue = isAddOnlyRole ? currentOrder.client_name : clientName !== undefined ? (clientName || null) : currentOrder.client_name;
       const tableValue = isAddOnlyRole ? currentOrder.table_id : tableId !== undefined ? (tableId || null) : currentOrder.table_id;
       const guestValue = isAddOnlyRole ? Number(currentOrder.nombre_personnes || 1) : Number(nombrePersonnes || currentOrder.nombre_personnes || 1);
@@ -874,8 +935,8 @@ async function updateBarOrder(id, { clientName, tableId, nombrePersonnes = 1, mo
       const roomGuestNameValue = isAddOnlyRole ? currentOrder.room_guest_name : roomGuestName !== null ? (roomGuestName || null) : currentOrder.room_guest_name ?? null;
       const roomAccountPaidValue = isAddOnlyRole ? (currentOrder.room_account_paid ? 1 : 0) : roomAccountPaid !== false ? (roomAccountPaid ? 1 : 0) : (currentOrder.room_account_paid ? 1 : 0);
       await conn.query(
-        'UPDATE bar_orders SET client_name = ?, table_id = ?, nombre_personnes = ?, moyen_paiement = ?, observation = ?, hotel_reservation_id = ?, room_id = ?, room_guest_name = ?, room_account_paid = ? WHERE id = ?',
-        [clientValue, tableValue, guestValue, paymentValue, observationValue, hotelReservationValue, roomIdValue, roomGuestNameValue, roomAccountPaidValue, id]
+        'UPDATE bar_orders SET client_name = ?, table_id = ?, nombre_personnes = ?, moyen_paiement = ?, observation = ?, hotel_reservation_id = ?, room_id = ?, room_guest_name = ?, room_account_paid = ?, montant_total = ?, remise_globale_pourcentage = ? WHERE id = ?',
+        [clientValue, tableValue, guestValue, paymentValue, observationValue, hotelReservationValue, roomIdValue, roomGuestNameValue, roomAccountPaidValue, nextTotal, discountPercent, id]
       );
       if (previousTableId && previousTableId !== nextTableId) await releaseBarTableIfFree(conn, previousTableId, id);
       if (nextTableId) await conn.query('UPDATE bar_tables SET statut = "OCCUPEE" WHERE id = ?', [nextTableId]);
@@ -887,7 +948,8 @@ async function updateBarOrder(id, { clientName, tableId, nombrePersonnes = 1, mo
         moyen_paiement: paymentValue,
         observation: observationValue || '',
         statut: currentOrder.statut,
-        total: Number(currentOrder.montant_total || 0),
+        total: nextTotal,
+        remise_globale_pourcentage: discountPercent,
         created_at: currentOrder.created_at,
         items: normalizedItems.map((item) => ({ nom: item.nom, quantite: item.quantite, prix: item.prix, consommation: item.consommation })),
       };
@@ -917,9 +979,8 @@ async function updateBarOrder(id, { clientName, tableId, nombrePersonnes = 1, mo
       }
     }
 
-    const totalNewItems = additions.reduce((sum, item) => sum + item.quantite * item.prix, 0);
     const currentOrder = orders[0];
-    const nextTotal = Number(currentOrder.montant_total || 0) + totalNewItems;
+    const nextTotal = calculateDiscountedOrderTotal(Number(currentItemsTotal.total || 0) + totalNewItems, discountPercent);
 
     const clientValue = isAddOnlyRole ? currentOrder.client_name : clientName !== undefined ? (clientName || null) : currentOrder.client_name;
     const tableValue = isAddOnlyRole ? currentOrder.table_id : tableId !== undefined ? (tableId || null) : currentOrder.table_id;
@@ -935,8 +996,8 @@ async function updateBarOrder(id, { clientName, tableId, nombrePersonnes = 1, mo
       : currentOrder.statut;
 
     await conn.query(
-      'UPDATE bar_orders SET client_name = ?, table_id = ?, nombre_personnes = ?, moyen_paiement = ?, observation = ?, hotel_reservation_id = ?, room_id = ?, room_guest_name = ?, room_account_paid = ?, montant_total = ?, statut = ? WHERE id = ?',
-      [clientValue, tableValue, guestValue, paymentValue, observationValue, hotelReservationValue, roomIdValue, roomGuestNameValue, roomAccountPaidValue, nextTotal, nextStatus, id]
+      'UPDATE bar_orders SET client_name = ?, table_id = ?, nombre_personnes = ?, moyen_paiement = ?, observation = ?, hotel_reservation_id = ?, room_id = ?, room_guest_name = ?, room_account_paid = ?, montant_total = ?, remise_globale_pourcentage = ?, statut = ? WHERE id = ?',
+      [clientValue, tableValue, guestValue, paymentValue, observationValue, hotelReservationValue, roomIdValue, roomGuestNameValue, roomAccountPaidValue, nextTotal, discountPercent, nextStatus, id]
     );
     if (previousTableId && previousTableId !== nextTableId) await releaseBarTableIfFree(conn, previousTableId, id);
     if (nextTableId) await conn.query('UPDATE bar_tables SET statut = "OCCUPEE" WHERE id = ?', [nextTableId]);
@@ -952,8 +1013,8 @@ async function updateBarOrder(id, { clientName, tableId, nombrePersonnes = 1, mo
         requiresPreparation = Number(product?.envoyer_en_cuisine) === 1 ? 1 : 0;
       }
       await conn.query(
-        'INSERT INTO bar_order_items (order_id, nom, quantite, prix, source_module, source_product_id, fridge_stock_location_id, fridge_stock_product_id, consommation, is_addition, requires_preparation, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, NOW())',
-        [id, item.nom || null, item.quantite, item.prix, item.source_module, item.product_id, fridgeAssignments.get(item.product_id)?.locationId || null, fridgeAssignments.get(item.product_id)?.stockProductId || null, item.consommation || null, requiresPreparation]
+        'INSERT INTO bar_order_items (order_id, nom, quantite, prix, prix_catalogue, remise_pourcentage, source_module, source_product_id, fridge_stock_location_id, fridge_stock_product_id, consommation, is_addition, requires_preparation, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, NOW())',
+        [id, item.nom || null, item.quantite, item.prix, item.prix_catalogue, item.remise_pourcentage, item.source_module, item.product_id, fridgeAssignments.get(item.product_id)?.locationId || null, fridgeAssignments.get(item.product_id)?.stockProductId || null, item.consommation || null, requiresPreparation]
       );
     }
 
@@ -1019,6 +1080,7 @@ async function updateBarOrder(id, { clientName, tableId, nombrePersonnes = 1, mo
       observation: observationValue || '',
       statut: nextStatus,
       total: Number(nextTotal),
+      remise_globale_pourcentage: discountPercent,
       created_at: currentOrder.created_at,
       items: normalizedItems.map((item) => ({
         product_id: item.product_id,
@@ -1099,7 +1161,7 @@ async function deleteBarOrderItem(orderId, itemId) {
   await restaurantModel.ensureRestaurantSchema();
 
   return withTransaction(async (conn) => {
-    const [[order]] = await conn.query('SELECT id, table_id, statut FROM bar_orders WHERE id = ? FOR UPDATE', [orderId]);
+    const [[order]] = await conn.query('SELECT id, table_id, statut, remise_globale_pourcentage FROM bar_orders WHERE id = ? FOR UPDATE', [orderId]);
     if (!order) throw ApiError.notFound(`Commande #${orderId} introuvable`);
     if (!['EN_ATTENTE', 'EN_PREPARATION', 'PRETE', 'SERVIE'].includes(String(order.statut || '').toUpperCase())) {
       throw ApiError.conflict('Les articles d’une commande encaissée ou annulée ne peuvent plus être supprimés.');
@@ -1145,17 +1207,21 @@ async function deleteBarOrderItem(orderId, itemId) {
     await conn.query('DELETE FROM bar_order_items WHERE id = ?', [itemId]);
     const [[totals]] = await conn.query(
       `SELECT COUNT(*) AS item_count,
-              COALESCE(SUM(quantite * prix), 0) AS total,
+              COALESCE(SUM(quantite * prix), 0) AS subtotal,
               COALESCE(SUM(CASE WHEN source_module = 'BAR' THEN quantite * prix ELSE 0 END), 0) AS bar_total
          FROM bar_order_items WHERE order_id = ?`,
       [orderId]
+    );
+    const total = calculateDiscountedOrderTotal(
+      Number(totals.subtotal || 0),
+      Number(order.remise_globale_pourcentage || 0)
     );
     if (Number(totals.item_count) === 0) {
       await conn.query("UPDATE bar_orders SET montant_total = 0, statut = 'ANNULEE' WHERE id = ?", [orderId]);
       await conn.query("UPDATE bar_transactions SET statut = 'ANNULEE' WHERE order_id = ?", [orderId]);
       if (order.table_id) await releaseBarTableIfFree(conn, Number(order.table_id), orderId);
     } else {
-      await conn.query('UPDATE bar_orders SET montant_total = ? WHERE id = ?', [Number(totals.total), orderId]);
+      await conn.query('UPDATE bar_orders SET montant_total = ? WHERE id = ?', [total, orderId]);
     }
 
     await stockModel.removeBarSaleMovements(conn, orderId);
@@ -1173,7 +1239,7 @@ async function deleteBarOrderItem(orderId, itemId) {
     } else {
       await conn.query("DELETE FROM financial_transactions WHERE module = 'BAR' AND ref_flux_global = ?", [stockReference]);
     }
-    return { orderId: Number(orderId), itemId: Number(itemId), total: Number(totals.total) };
+    return { orderId: Number(orderId), itemId: Number(itemId), total };
   });
 }
 
@@ -1270,14 +1336,23 @@ async function mergeBarOrders({ sourceOrderId, targetOrderId, user } = {}) {
       ? `${targetClient} / ${sourceClient}`.slice(0, 150)
       : targetClient || sourceClient || null;
     const guestCount = Number(source.nombre_personnes || 1) + Number(target.nombre_personnes || 1);
-    const total = Number(source.montant_total || 0) + Number(target.montant_total || 0);
+    const netTotal = Number(source.montant_total || 0) + Number(target.montant_total || 0);
+    const [[itemsSubtotal]] = await conn.query(
+      'SELECT COALESCE(SUM(quantite * prix), 0) AS subtotal FROM bar_order_items WHERE order_id = ?',
+      [targetId]
+    );
+    const subtotal = Number(itemsSubtotal.subtotal || 0);
+    const discountPercent = subtotal > 0
+      ? Math.round((100 * (1 - netTotal / subtotal) + Number.EPSILON) * 100) / 100
+      : 0;
+    const total = calculateDiscountedOrderTotal(subtotal, discountPercent);
     const mergeNote = `Fusion de la commande #${sourceId} depuis la table #${sourceTableId}.`;
     const targetObservation = [target.observation, mergeNote].filter(Boolean).join('\n');
     const sourceObservation = [source.observation, `Fusionnée dans la commande #${targetId} (table #${targetTableId}).`].filter(Boolean).join('\n');
 
     await conn.query(
-      'UPDATE bar_orders SET client_name = ?, nombre_personnes = ?, montant_total = ?, statut = ?, observation = ? WHERE id = ?',
-      [mergedClient, guestCount, total, mergedStatus, targetObservation, targetId]
+      'UPDATE bar_orders SET client_name = ?, nombre_personnes = ?, montant_total = ?, remise_globale_pourcentage = ?, statut = ?, observation = ? WHERE id = ?',
+      [mergedClient, guestCount, total, discountPercent, mergedStatus, targetObservation, targetId]
     );
     await conn.query(
       "UPDATE bar_orders SET table_id = NULL, montant_total = 0, statut = 'ANNULEE', observation = ? WHERE id = ?",
