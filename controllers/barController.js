@@ -99,8 +99,10 @@ const productsCrud = {
   archive: async (req, res) => ok(res, await barProductModel.archiveBarProduct(req.params.id)),
   delete: async (req, res) => {
     const { id } = req.params;
-    await barProductModel.deleteBarProductWithStock(id);
-    return ok(res, { message: 'Supprimé' });
+    const result = await barProductModel.deleteBarProductWithStock(id);
+    return ok(res, result.archived
+      ? { message: 'Article archivé : historique conservé', ...result }
+      : { message: 'Supprimé', ...result });
   },
   remove: async (req, res) => {
     const { id } = req.params;
