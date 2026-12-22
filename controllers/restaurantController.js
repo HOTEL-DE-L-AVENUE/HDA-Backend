@@ -1584,14 +1584,15 @@ async function updateOrderStatusHandler(req, res) {
       [req.params.id]
     );
     if (!order) throw ApiError.notFound('Commande introuvable');
+    if (String(order.statut || '').toUpperCase() === statut) {
+      updatedStatus = statut;
+      return;
+    }
     if (statut === 'ANNULEE' && !canCancelRestaurantOrder(order, req.user)) {
       throw ApiError.forbidden('Seule l’hôtesse propriétaire peut annuler une commande en attente ; le manager ou l’admin peut annuler toute commande non payée.');
     }
     if (statut === 'EN_COURS' && !canUserStartRestaurantOrder(req.user)) {
       throw ApiError.forbidden('Votre rôle ne permet pas de démarrer une commande.');
-    }
-    if (statut === 'EN_COURS' && Number(order.created_by) !== Number(req.user?.id_admin ?? req.user?.id)) {
-      throw ApiError.forbidden('Vous pouvez uniquement démarrer une commande que vous avez créée.');
     }
     if (statut === 'PRETE' && !['admin', 'manager', 'caisse', 'caissier'].includes(String(req.user?.role || '').toLowerCase())) {
       throw ApiError.forbidden('La caisse, la direction ou l’administrateur peut marquer la commande prête.');

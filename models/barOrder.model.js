@@ -1546,14 +1546,11 @@ async function updateBarOrderStatus(id, statut, moyenPaiement, actor = null) {
     if (!orders.length) return null;
 
     const currentStatus = orders[0].statut;
+    if (String(currentStatus).toUpperCase() === statut) {
+      return { id: Number(id), statut, already_started: true };
+    }
     if (role && statut === 'EN_PREPARATION' && !isPreparationRole) {
       throw ApiError.forbidden('Votre rôle ne peut pas démarrer cette commande.');
-    }
-    if (statut === 'EN_PREPARATION' && !['admin', 'super_admin', 'superadmin', 'super admin', 'manager', 'caisse', 'caissier'].includes(role)) {
-      const actorId = Number(actorUser?.id_admin ?? actorUser?.id);
-      if (!Number.isSafeInteger(actorId) || actorId <= 0 || Number(orders[0].created_by) !== actorId) {
-        throw ApiError.forbidden('Vous pouvez uniquement démarrer une commande que vous avez créée.');
-      }
     }
     if (role && statut === 'PRETE' && !canMarkReady) {
       throw ApiError.forbidden('Seule la préparation peut marquer une commande comme prête.');
