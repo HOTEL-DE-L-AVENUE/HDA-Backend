@@ -1495,6 +1495,7 @@ async function closeAllRestaurantOrders(orderIds = []) {
         WHERE source_module = 'RESTAURANT'
           AND (
             UPPER(COALESCE(location_type, '')) = 'CHAMBRE'
+            OR UPPER(COALESCE(location_type, '')) LIKE 'CASINO%'
             OR hotel_reservation_id IS NOT NULL
             OR room_id IS NOT NULL
           )

@@ -123,7 +123,7 @@ router.get('/orders/:id/detail', ctrl.orderDetailHandler);
 router.get('/orders/:id(\\d+)', ctrl.orderByIdHandler);
 router.put('/orders/:id', ctrl.updateOrderHandler);
 router.put('/orders/:id/status', requireRole('admin', 'manager', 'receptioniste', 'croupier', 'caisse', 'caissier', 'hotesse', 'serveur'), ctrl.updateOrderStatusHandler);
-router.delete('/orders/:id', requireRole('admin'), ctrl.removeOrderHandler);
+router.delete('/orders/:id', requireRole('admin', 'manager', 'croupier'), ctrl.removeOrderHandler);
 router.use('/orders', createCrudRouter(ctrl.ordersCrud));
 router.use('/order-items', createCrudRouter(ctrl.orderItemsCrud));
 

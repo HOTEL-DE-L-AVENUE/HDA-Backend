@@ -1724,6 +1724,7 @@ async function closeAllBarOrders(orderIds = []) {
           UPPER(COALESCE(observation, '')) = 'CHAMBRE'
           OR hotel_reservation_id IS NOT NULL
           OR room_id IS NOT NULL
+          OR UPPER(COALESCE(observation, '')) LIKE 'CASINO%'
         )
         AND statut NOT IN ('ENCAISSEE', 'CLOTUREE', 'ANNULEE')`
     );
