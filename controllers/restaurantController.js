@@ -8,7 +8,11 @@ const { ok, created, noContent } = require('../utils/apiResponse');
 const { pool, withTransaction } = require('../config/db');
 const stock = require('../models/stockModel');
 const PDFDocument = require('pdfkit');
-const { getRestaurantReport, saveRestaurantReport } = require('../models/restaurantReport.model');
+const {
+  getRestaurantReport,
+  saveRestaurantReport,
+  getActiveRestaurantReport,
+} = require('../models/restaurantReport.model');
 const {
   ensureRestaurantSaleHides,
   getProductHistory,
@@ -122,6 +126,10 @@ function isAllowedRestaurantStatusTransition(currentStatus, nextStatus) {
 
 async function getRestaurantReportHandler(req, res) {
   return ok(res, await getRestaurantReport(req.params.date));
+}
+
+async function getActiveRestaurantReportHandler(req, res) {
+  return ok(res, await getActiveRestaurantReport());
 }
 
 async function saveRestaurantReportHandler(req, res) {
@@ -2195,7 +2203,7 @@ const listRestaurantPurchasesHandler = getRestaurantPurchasesHandler;
 const restaurantPurchaseDetailHandler = getRestaurantPurchaseByIdHandler;
 
 module.exports = {
-  getRestaurantReportHandler, saveRestaurantReportHandler,
+  getRestaurantReportHandler, getActiveRestaurantReportHandler, saveRestaurantReportHandler,
   getProductHistoryHandler, hideProductHistoryEntryHandler, hideRestaurantOrderHandler, getHiddenRestaurantOrderIdsHandler, getMonthlySalesReportHandler,
   tablesCrud, ordersCrud, orderItemsCrud, cashiersCrud, sessionsCrud, productsCrud,
   createOrderHandler, updateOrderHandler, orderDetailHandler, orderByIdHandler, activeOrderByTableHandler, orderInvoiceHandler, ordersInProgressHandler,

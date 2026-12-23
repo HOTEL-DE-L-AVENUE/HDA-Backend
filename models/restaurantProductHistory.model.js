@@ -2,6 +2,13 @@
 const { pool } = require('../config/db');
 const ApiError = require('../utils/ApiError');
 
+const restaurantInventoryOrderCondition = `UPPER(COALESCE(o.statut, '')) <> 'ANNULEE'
+  AND (
+    UPPER(COALESCE(o.statut, '')) IN ('PAYEE', 'PAYE', 'CLOTUREE')
+    OR COALESCE(o.cloturee, 0) = 1
+    OR o.cloture_at IS NOT NULL
+  )`;
+
 async function ensureRestaurantSaleHides() {
   await pool.query(`CREATE TABLE IF NOT EXISTS restaurant_sale_hidden_orders (
     order_id BIGINT UNSIGNED NOT NULL,
@@ -9,18 +16,25 @@ async function ensureRestaurantSaleHides() {
     deleted_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
     PRIMARY KEY (order_id)
   ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`);
+  await pool.query(`CREATE TABLE IF NOT EXISTS restaurant_sale_hidden_order_items (
+    order_id BIGINT UNSIGNED NOT NULL,
+    product_id BIGINT UNSIGNED NOT NULL,
+    deleted_by BIGINT UNSIGNED NULL,
+    deleted_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    PRIMARY KEY (order_id, product_id),
+    KEY idx_restaurant_hidden_order_items_product (product_id)
+  ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`);
 }
 
 /**
- * Récupère l'historique des produits vendus (commandes payées) entre deux dates.
- * Se base sur orders + order_items (statut = 'PAYEE') pour ne compter que le vendu réel.
+ * Récupère les articles des commandes payées ou clôturées entre deux dates.
  */
 async function getProductHistory({ dateFrom, dateTo, productName, paymentMethod } = {}) {
   await ensureRestaurantSaleHides();
   const params = [];
   const conditions = [
-    "o.source_module = 'RESTAURANT'",
-    "o.statut IN ('PAYEE', 'PAYE')",
+    "(o.source_module = 'RESTAURANT' OR o.source_module IS NULL)",
+    restaurantInventoryOrderCondition,
   ];
 
   if (dateFrom) {
@@ -95,7 +109,18 @@ async function getProductHistory({ dateFrom, dateTo, productName, paymentMethod 
     LEFT JOIN products p ON p.id = oi.product_id
     LEFT JOIN categories c ON c.id = p.category_id
     LEFT JOIN bar_products bp ON bp.id = oi.source_product_id AND oi.source_module = 'BAR'
-    WHERE ${conditions.join(' AND ')} AND hidden.order_id IS NULL
+    WHERE ${conditions.join(' AND ')}
+      AND (
+        hidden.order_id IS NULL
+        OR UPPER(COALESCE(o.statut, '')) = 'CLOTUREE'
+        OR COALESCE(o.cloturee, 0) = 1
+        OR o.cloture_at IS NOT NULL
+      )
+      AND NOT EXISTS (
+        SELECT 1 FROM restaurant_sale_hidden_order_items hidden_item
+         WHERE hidden_item.order_id = o.id
+           AND hidden_item.product_id = COALESCE(oi.source_product_id, oi.product_id)
+      )
     GROUP BY
       DATE(COALESCE(o.paid_at, o.cloture_at, o.created_at)),
       COALESCE(oi.source_product_id, oi.product_id),
@@ -127,11 +152,13 @@ async function hideRestaurantOrder({ orderId, userId } = {}) {
   await ensureRestaurantSaleHides();
   await pool.query(
     `INSERT IGNORE INTO restaurant_sale_hidden_orders (order_id, deleted_by)
-     SELECT id, ? FROM orders WHERE id = ? AND source_module = 'RESTAURANT' AND statut IN ('PAYEE', 'PAYE')`,
+     SELECT o.id, ? FROM orders o
+      WHERE o.id = ? AND o.source_module = 'RESTAURANT'
+        AND ${restaurantInventoryOrderCondition}`,
     [userId || null, id]
   );
   const [[hidden]] = await pool.query('SELECT order_id FROM restaurant_sale_hidden_orders WHERE order_id = ?', [id]);
-  if (!hidden) throw ApiError.notFound('Commande Restaurant payée introuvable.');
+  if (!hidden) throw ApiError.notFound("Commande Restaurant introuvable dans l'inventaire.");
   return { order_id: id, hidden: true };
 }
 
@@ -141,25 +168,27 @@ async function hideProductHistoryEntry({ productId, saleDate, userId } = {}) {
   if (!Number.isInteger(id) || id <= 0 || !/^\d{4}-\d{2}-\d{2}$/.test(date)) {
     throw ApiError.badRequest('Produit ou date invalide.');
   }
+  await require('./restaurantModel').ensureRestaurantSchema();
   await ensureRestaurantSaleHides();
-  const [result] = await pool.query(
-    `INSERT IGNORE INTO restaurant_sale_hidden_orders (order_id, deleted_by)
-     SELECT DISTINCT o.id, ?
+  const [[matching]] = await pool.query(
+    `SELECT o.id FROM orders o JOIN order_items oi ON oi.order_id = o.id
+      WHERE (o.source_module = 'RESTAURANT' OR o.source_module IS NULL)
+        AND ${restaurantInventoryOrderCondition}
+        AND DATE(COALESCE(o.paid_at, o.cloture_at, o.created_at)) = ?
+        AND COALESCE(oi.source_product_id, oi.product_id) = ? LIMIT 1`,
+    [date, id]
+  );
+  if (!matching) throw ApiError.notFound('Aucune vente correspondante.');
+  await pool.query(
+    `INSERT IGNORE INTO restaurant_sale_hidden_order_items (order_id, product_id, deleted_by)
+     SELECT DISTINCT o.id, COALESCE(oi.source_product_id, oi.product_id), ?
        FROM orders o JOIN order_items oi ON oi.order_id = o.id
-      WHERE o.source_module = 'RESTAURANT' AND o.statut IN ('PAYEE', 'PAYE')
-        AND DATE(o.created_at) = ? AND COALESCE(oi.source_product_id, oi.product_id) = ?`,
+      WHERE (o.source_module = 'RESTAURANT' OR o.source_module IS NULL)
+        AND ${restaurantInventoryOrderCondition}
+        AND DATE(COALESCE(o.paid_at, o.cloture_at, o.created_at)) = ?
+        AND COALESCE(oi.source_product_id, oi.product_id) = ?`,
     [userId || null, date, id]
   );
-  if (!result.affectedRows) {
-    const [[existing]] = await pool.query(
-      `SELECT h.order_id FROM restaurant_sale_hidden_orders h
-       JOIN orders o ON o.id = h.order_id JOIN order_items oi ON oi.order_id = o.id
-       WHERE o.source_module = 'RESTAURANT' AND DATE(o.created_at) = ?
-         AND COALESCE(oi.source_product_id, oi.product_id) = ? LIMIT 1`,
-      [date, id]
-    );
-    if (!existing) throw ApiError.notFound('Aucune vente correspondante.');
-  }
   return { product_id: id, date_vente: date, hidden: true };
 }
 

@@ -9,7 +9,7 @@ const router = express.Router();
 const managementRoles = requireRole('admin', 'manager');
 const adminOnly = requireRole('admin');
 const cashierRoles = requireRole('admin', 'manager', 'croupier', 'caisse', 'caissier');
-const barHistoryRoles = requireRole('admin', 'manager', 'caisse', 'caissier', 'croupier', 'hotesse', 'serveur');
+const barHistoryRoles = requireRole('admin', 'manager', 'caisse', 'caissier', 'croupier', 'hotesse', 'serveur', 'barman', 'water');
 const paymentCorrectionRoles = requireRole('admin', 'croupier', 'caisse', 'caissier');
 
 const mergeOrderRoles = (req, res, next) => {
@@ -128,11 +128,12 @@ router.get('/sales-report/:year', cashierRoles, ctrl.getMonthlySalesReportHandle
 router.get('/history', barHistoryRoles, ctrl.listBarHistoryHandler);
 router.get('/history/exclusions', managementRoles, ctrl.listBarHistoryExclusionsHandler);
 router.delete('/history/exclusions', managementRoles, ctrl.hideBarHistoryEntryHandler);
+router.get('/reports/current', cashierRoles, ctrl.getActiveBarReportHandler);
 router.get('/reports/:date', cashierRoles, ctrl.getBarReportHandler);
 router.post('/reports', cashierRoles, ctrl.saveBarReportHandler);
 
 // Historique produits (admin et manager)
-router.get('/product-history', managementRoles, ctrl.getProductHistoryHandler);
+router.get('/product-history', barHistoryRoles, ctrl.getProductHistoryHandler);
 router.delete('/product-history', managementRoles, ctrl.deleteProductHistoryEntryHandler);
 
 router.get('/orders', ctrl.listBarOrdersHandler);
