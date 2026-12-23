@@ -1,4 +1,5 @@
 const { createCrudModel } = require('./crudFactory');
+const { ensureActiveReportStateTable, clearActiveReportState } = require('./activeReportState.model');
 
 const BarCashiers = createCrudModel({
   table: 'bar_cashiers',
@@ -21,6 +22,7 @@ async function openCashierSession({ cashier_id, user_id, fond_initial }) {
 
 async function closeCashierSession(sessionId, fondFinal) {
   const { pool, withTransaction } = require('../config/db');
+  await ensureActiveReportStateTable();
   return withTransaction(async (conn) => {
     const [result] = await conn.query(
       `UPDATE bar_sessions SET fermeture_at = NOW(), fond_final = ?, ecart = ? - fond_initial WHERE id = ? AND fermeture_at IS NULL`,
@@ -31,6 +33,7 @@ async function closeCashierSession(sessionId, fondFinal) {
       if (sessions.length > 0) {
         await conn.query('UPDATE bar_cashiers SET statut = ? WHERE id = ?', ['FERMEE', sessions[0].cashier_id]);
       }
+      await clearActiveReportState('BAR', conn);
     }
     return result.affectedRows > 0;
   });

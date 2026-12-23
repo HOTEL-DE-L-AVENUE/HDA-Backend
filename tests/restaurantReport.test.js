@@ -7,9 +7,11 @@ const originalQuery = pool.query;
 test('restaurant reports are created, saved, updated and read from their dedicated table', async () => {
   const queries = [];
   const rowsByDate = new Map();
+  let activeReportState = null;
   pool.query = async (sql, params = []) => {
     queries.push({ sql, params });
     if (sql.includes('CREATE TABLE IF NOT EXISTS restaurant_daily_reports')) return [[]];
+    if (sql.includes('CREATE TABLE IF NOT EXISTS active_report_states')) return [[]];
     if (sql.startsWith('INSERT INTO restaurant_daily_reports')) {
       const [date, personnel, c1, mvola, tpe, np, credit, depense, bouteille, pourboire, freeItems, freeTotal, tablesOccupied, observations, createdBy] = params;
       rowsByDate.set(date, {
@@ -34,6 +36,11 @@ test('restaurant reports are created, saved, updated and read from their dedicat
       });
       return [{ affectedRows: 1 }];
     }
+    if (sql.startsWith('INSERT INTO active_report_states')) {
+      activeReportState = { personnel: params[1], manual: params[2] };
+      return [{ affectedRows: 1 }];
+    }
+    if (sql.includes('FROM active_report_states')) return [[activeReportState].filter(Boolean)];
     if (sql.includes('FROM restaurant_daily_reports')) return [[rowsByDate.get(params[0])].filter(Boolean)];
     throw new Error(`Unexpected query: ${sql}`);
   };
@@ -68,6 +75,9 @@ test('restaurant reports are created, saved, updated and read from their dedicat
     const loaded = await reportModel.getRestaurantReport('2026-01-01');
     assert.equal(loaded.manual.depense, '2000');
     assert.equal(loaded.createdBy, 8);
+    const active = await reportModel.getActiveRestaurantReport();
+    assert.equal(active.personnel.gerante, 'Mme B');
+    assert.equal(active.manual.depense, '2000');
     assert.ok(queries.some(({ sql }) => sql.includes('CREATE TABLE IF NOT EXISTS restaurant_daily_reports')));
     assert.ok(queries.filter(({ sql }) => sql.startsWith('INSERT INTO restaurant_daily_reports')).length >= 2);
     assert.ok(queries.every(({ sql }) => !sql.includes('bar_daily_reports')));

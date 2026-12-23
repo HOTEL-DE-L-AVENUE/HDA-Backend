@@ -4,7 +4,7 @@ const { BarCashiers, openCashierSession, closeCashierSession, getCurrentSession 
 const { BarSessions, sessionStats } = require('../models/barSession.model');
 const barProductModel = require('../models/barProduct.model');
 const { addTransaction } = require('../models/barTransaction.model');
-const { getBarReport, saveBarReport } = require('../models/barReport.model');
+const { getBarReport, saveBarReport, getActiveBarReport } = require('../models/barReport.model');
 const {
   listBarOrders,
   listBarHistory,
@@ -320,6 +320,10 @@ async function hideBarHistoryEntryHandler(req, res) {
 
 async function getBarReportHandler(req, res) {
   return ok(res, await getBarReport(req.params.date));
+}
+
+async function getActiveBarReportHandler(req, res) {
+  return ok(res, await getActiveBarReport());
 }
 
 async function saveBarReportHandler(req, res) {
@@ -646,7 +650,7 @@ module.exports = {
   currentSessionHandler, getBarStockHandler,
   addBarStockHandler, updateBarStockHandler, deleteBarStockHandler,
   addTransactionHandler, latestTransactionsByProductHandler, listTransactionsHandler,
-  listBarOrdersHandler, listBarHistoryHandler, listBarHistoryExclusionsHandler, hideBarHistoryEntryHandler, getBarReportHandler, saveBarReportHandler,
+  listBarOrdersHandler, listBarHistoryHandler, listBarHistoryExclusionsHandler, hideBarHistoryEntryHandler, getBarReportHandler, getActiveBarReportHandler, saveBarReportHandler,
   getProductHistoryHandler, deleteProductHistoryEntryHandler, getMonthlySalesReportHandler,
   createBarOrderHandler, activeOrderByTableHandler, appendActiveTableItemsHandler, updateBarOrderHandler, deleteBarOrderHandler, deleteBarOrderItemHandler, mergeBarOrdersHandler, updateBarOrderStatusHandler, updateBarOrderItemStatusHandler,
   getBarOrderPaymentsHandler, recordBarOrderPaymentsHandler, correctBarOrderPaymentHandler, closeAllBarOrdersHandler,

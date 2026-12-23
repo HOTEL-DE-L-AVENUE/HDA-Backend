@@ -4,6 +4,7 @@ const { createCrudModel } = require('./crudFactory');
 const stockModel = require('./stockModel');
 const { convertQuantity } = require('../utils/unitConversion');
 const ApiError = require('../utils/ApiError');
+const { ensureActiveReportStateTable, clearActiveReportState } = require('./activeReportState.model');
 const {
   canModifyRestaurantOrderMetadata,
   isEditableRestaurantOrderStatus,
@@ -1466,6 +1467,7 @@ async function updateOrderStatus(orderId, statut) {
 
 async function closeAllRestaurantOrders(orderIds = []) {
   await ensureRestaurantSchema();
+  await ensureActiveReportStateTable();
   return withTransaction(async (conn) => {
     const ids = [...new Set(orderIds.map(Number))];
     if (ids.some((id) => !Number.isInteger(id) || id <= 0)) {
@@ -1509,6 +1511,7 @@ async function closeAllRestaurantOrders(orderIds = []) {
     await conn.query(
       "UPDATE financial_transactions SET cloturee = 1, cloture_at = NOW() WHERE UPPER(COALESCE(module, '')) = 'RESTAURANT' AND (cloturee = 0 OR cloturee IS NULL)"
     );
+    await clearActiveReportState('RESTAURANT', conn);
 
     return { closed_orders: affectedRows, hidden_from_daily_caisse: true };
   });

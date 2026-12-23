@@ -128,6 +128,7 @@ router.get('/sales-report/:year', cashierRoles, ctrl.getMonthlySalesReportHandle
 router.get('/history', barHistoryRoles, ctrl.listBarHistoryHandler);
 router.get('/history/exclusions', managementRoles, ctrl.listBarHistoryExclusionsHandler);
 router.delete('/history/exclusions', managementRoles, ctrl.hideBarHistoryEntryHandler);
+router.get('/reports/current', cashierRoles, ctrl.getActiveBarReportHandler);
 router.get('/reports/:date', cashierRoles, ctrl.getBarReportHandler);
 router.post('/reports', cashierRoles, ctrl.saveBarReportHandler);
 

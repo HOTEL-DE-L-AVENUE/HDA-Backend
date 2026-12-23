@@ -68,6 +68,7 @@ router.use(requireAuth, (req, res, next) => {
   return next();
 });
 router.get('/sales-report/:year', requireAuth, requireRole('admin', 'manager', 'caisse', 'caissier'), ctrl.getMonthlySalesReportHandler);
+router.get('/reports/current', requireAuth, ctrl.getActiveRestaurantReportHandler);
 router.get('/reports/:date', requireAuth, ctrl.getRestaurantReportHandler);
 router.post('/reports', requireAuth, requireRole('admin', 'manager', 'caisse', 'caissier'), ctrl.saveRestaurantReportHandler);
 router.get('/product-history', requireAuth, requireRole('admin'), ctrl.getProductHistoryHandler);

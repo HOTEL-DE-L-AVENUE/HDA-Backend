@@ -1,5 +1,6 @@
 const { pool } = require('../config/db');
 const ApiError = require('../utils/ApiError');
+const { getActiveReportState, saveActiveReportState } = require('./activeReportState.model');
 
 let schemaReady;
 
@@ -83,7 +84,14 @@ async function saveBarReport({ reportDate, personnel, manual, metrics, createdBy
     [date, JSON.stringify(personnel), JSON.stringify(manual), JSON.stringify(metrics), createdBy ?? null]
   );
 
-  return getBarReport(date);
+  const saved = await getBarReport(date);
+  await saveActiveReportState('BAR', personnel, manual);
+  return saved;
 }
 
-module.exports = { ensureBarReportsTable, getBarReport, saveBarReport };
+module.exports = {
+  ensureBarReportsTable,
+  getBarReport,
+  saveBarReport,
+  getActiveBarReport: () => getActiveReportState('BAR'),
+};

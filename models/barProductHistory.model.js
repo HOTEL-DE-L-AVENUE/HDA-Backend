@@ -9,6 +9,10 @@ const barSalesUnionSql = `
   SELECT bt.id AS sale_id, bt.order_id, bt.product_id,
          bt.quantite, bt.prix_unitaire,
          COALESCE(bo.paid_at, bo.cloture_at, bt.created_at) AS sale_at,
+         CASE
+           WHEN UPPER(COALESCE(bo.statut, '')) = 'CLOTUREE' OR bo.cloture_at IS NOT NULL THEN 1
+           ELSE 0
+         END AS is_closed,
          payment_modes.modes_paiement AS modes_paiement,
          credit_modes.credit_details AS credit_details,
          bp.nom COLLATE utf8mb4_unicode_ci AS snapshot_nom,
@@ -44,7 +48,14 @@ const barSalesUnionSql = `
     LEFT JOIN bar_products bp ON bp.id = bt.product_id
    WHERE (
        (bt.order_id IS NULL AND bt.statut = 'PAYEE')
-       OR (bt.order_id IS NOT NULL AND UPPER(COALESCE(bo.statut, '')) IN ('ENCAISSEE', 'CLOTUREE', 'PAYEE'))
+       OR (
+         bt.order_id IS NOT NULL
+         AND UPPER(COALESCE(bo.statut, '')) <> 'ANNULEE'
+         AND (
+           UPPER(COALESCE(bo.statut, '')) IN ('ENCAISSEE', 'CLOTUREE', 'PAYEE')
+           OR bo.cloture_at IS NOT NULL
+         )
+       )
      )
      AND (bt.order_id IS NULL OR NOT EXISTS (
        SELECT 1 FROM bar_order_items i
@@ -65,6 +76,10 @@ const barSalesUnionSql = `
          ), -i.id) AS product_id,
          i.quantite, i.prix AS prix_unitaire,
          COALESCE(bo.paid_at, bo.cloture_at, bo.created_at) AS sale_at,
+         CASE
+           WHEN UPPER(COALESCE(bo.statut, '')) = 'CLOTUREE' OR bo.cloture_at IS NOT NULL THEN 1
+           ELSE 0
+         END AS is_closed,
          payment_modes.modes_paiement AS modes_paiement,
          credit_modes.credit_details AS credit_details,
          i.nom COLLATE utf8mb4_unicode_ci AS snapshot_nom,
@@ -98,7 +113,11 @@ const barSalesUnionSql = `
        GROUP BY payment.order_id
     ) credit_modes ON credit_modes.order_id = bo.id
    WHERE COALESCE(i.source_module, 'BAR') = 'BAR'
-     AND UPPER(COALESCE(bo.statut, '')) IN ('ENCAISSEE', 'CLOTUREE', 'PAYEE')`;
+     AND UPPER(COALESCE(bo.statut, '')) <> 'ANNULEE'
+     AND (
+       UPPER(COALESCE(bo.statut, '')) IN ('ENCAISSEE', 'CLOTUREE', 'PAYEE')
+       OR bo.cloture_at IS NOT NULL
+     )`;
 
 async function ensureProductHistoryExclusions() {
   const { ensureBarOrderPaymentSchema } = require('./barOrderPayment.model');
@@ -120,8 +139,7 @@ async function ensureProductHistoryExclusions() {
 }
 
 /**
- * Récupère l'historique des produits vendus (encaissés) entre deux dates.
- * Se base sur bar_transactions (statut = 'PAYEE') pour ne compter que le vendu réel.
+ * Récupère l'historique des produits des commandes encaissées ou clôturées.
  */
 async function getProductHistory({ dateFrom, dateTo, productName, paymentMethod } = {}) {
   const { ensureBarOrderTables } = require('./barOrder.model');
@@ -130,16 +148,22 @@ async function getProductHistory({ dateFrom, dateTo, productName, paymentMethod 
   await ensureBarTransactionsSchema();
   await ensureProductHistoryExclusions();
   const params = [];
-  const conditions = [`NOT EXISTS (
-    SELECT 1 FROM bar_history_exclusions deleted
-     WHERE deleted.entry_type = 'PRODUCT_SALE'
-       AND deleted.entry_key = CONCAT(DATE(s.sale_at), ':', s.product_id, ':', s.sale_id)
+  const conditions = [`(
+    s.is_closed = 1 OR NOT EXISTS (
+      SELECT 1 FROM bar_history_exclusions deleted
+       WHERE deleted.entry_type = 'PRODUCT_SALE'
+         AND deleted.entry_key = CONCAT(DATE(s.sale_at), ':', s.product_id, ':', s.sale_id)
+    )
   )`, `(
-    s.order_id IS NULL OR NOT EXISTS (
+    s.order_id IS NULL OR s.is_closed = 1 OR NOT EXISTS (
       SELECT 1 FROM bar_history_exclusions hidden_order
        WHERE hidden_order.entry_type = 'cash_order'
          AND hidden_order.entry_key = CAST(s.order_id AS CHAR)
     )
+  )`, `NOT EXISTS (
+    SELECT 1 FROM bar_history_exclusions explicit_delete
+     WHERE explicit_delete.entry_type = 'PRODUCT_SALE_EXPLICIT'
+       AND explicit_delete.entry_key = CONCAT(DATE(s.sale_at), ':', s.product_id, ':', s.sale_id)
   )`];
 
   if (dateFrom) {
@@ -245,6 +269,13 @@ async function hideProductHistoryEntry({ productId, saleDate, userId } = {}) {
     await conn.query(
       `INSERT IGNORE INTO bar_history_exclusions (entry_type, entry_key, deleted_by)
        SELECT 'PRODUCT_SALE', CONCAT(DATE(sale.sale_at), ':', sale.product_id, ':', sale.sale_id), ?
+         FROM (${barSalesUnionSql}) sale
+        WHERE sale.product_id = ? AND DATE(sale.sale_at) = ?`,
+      [userId || null, id, date]
+    );
+    await conn.query(
+      `INSERT IGNORE INTO bar_history_exclusions (entry_type, entry_key, deleted_by)
+       SELECT 'PRODUCT_SALE_EXPLICIT', CONCAT(DATE(sale.sale_at), ':', sale.product_id, ':', sale.sale_id), ?
          FROM (${barSalesUnionSql}) sale
         WHERE sale.product_id = ? AND DATE(sale.sale_at) = ?`,
       [userId || null, id, date]
