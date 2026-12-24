@@ -29,7 +29,6 @@ const { ensureHotelHiddenSales } = require('./hotelSalesHistory.model');
 const { ensureRestaurantSaleHides } = require('./restaurantProductHistory.model');
 const {
   ensureProductHistoryExclusions: ensureBarProductHistoryExclusions,
-  getProductHistory: getBarProductHistory,
 } = require('./barProductHistory.model');
 const { ensureBarOrderPaymentSchema } = require('./barOrderPayment.model');
 const stockModel = require('./stockModel');
@@ -249,13 +248,27 @@ async function buildMonthlyBuckets({ year } = {}) {
     }
   });
 
-  const barSales = await getBarProductHistory({
-    dateFrom: Number.isInteger(year) ? `${year}-01-01` : undefined,
-    dateTo: Number.isInteger(year) ? `${year}-12-31` : undefined,
-  });
-  barSales.forEach((row) => {
-    const [saleYear, saleMonth] = row.date_vente.split('-').map(Number);
-    getBucket('bar', saleYear, saleMonth).ca += Number(row.montant_total) || 0;
+  // Le CA Bar suit l'inventaire : seules les commandes clôturées comptent,
+  // avec leur montant final et leur date de clôture (date de paiement ou de
+  // création en secours pour les anciennes commandes sans cloture_at).
+  const barClosureDate = 'COALESCE(bo.cloture_at, bo.paid_at, bo.created_at)';
+  const barYearFilter = Number.isInteger(year) ? `AND YEAR(${barClosureDate}) = ?` : '';
+  const [barClosedOrders] = await pool.query(
+    `SELECT YEAR(${barClosureDate}) AS annee, MONTH(${barClosureDate}) AS mois,
+            COALESCE(SUM(bo.montant_total), 0) AS montant
+       FROM bar_orders bo
+       LEFT JOIN bar_history_exclusions hidden
+         ON hidden.entry_type = 'cash_order'
+        AND hidden.entry_key = CAST(bo.id AS CHAR)
+      WHERE UPPER(COALESCE(bo.statut, '')) = 'CLOTUREE'
+        AND hidden.entry_key IS NULL
+        AND ${barClosureDate} IS NOT NULL
+        ${barYearFilter}
+      GROUP BY YEAR(${barClosureDate}), MONTH(${barClosureDate})`,
+    yearParams
+  );
+  barClosedOrders.forEach((row) => {
+    getBucket('bar', row.annee, row.mois).ca += Number(row.montant) || 0;
   });
 
   // Charges du Bar : valoriser les produits vendus au prix d'achat, jamais au
@@ -511,16 +524,24 @@ async function periodDepartmentBreakdown({ period, department, startDate, endDat
     else if (module !== 'hotel' && module !== 'bar' && flux.startsWith('SORTIE')) bucket.charges += Number(row.montant) || 0;
   });
 
-  const barSales = await getBarProductHistory({ dateFrom: startDate, dateTo: endDate });
-  barSales.forEach((row) => {
-    const [year, month, day] = row.date_vente.split('-').map(Number);
-    const saleDate = new Date(Date.UTC(year, month - 1, day));
-    if (period === 'weekly') saleDate.setUTCDate(saleDate.getUTCDate() - ((saleDate.getUTCDay() + 6) % 7));
-    const periodStartDate = saleDate.toISOString().slice(0, 10);
-    const periodEndDate = period === 'daily'
-      ? periodStartDate
-      : new Date(saleDate.getTime() + 6 * 86400000).toISOString().slice(0, 10);
-    getBucket('bar', periodStartDate, periodEndDate).ca += Number(row.montant_total) || 0;
+  const barClosureDate = 'COALESCE(bo.cloture_at, bo.paid_at, bo.created_at)';
+  const [barClosedOrders] = await pool.query(
+    `SELECT DATE_FORMAT(${periodStart(barClosureDate)}, '%Y-%m-%d') AS period_start,
+            DATE_FORMAT(${periodEnd(barClosureDate)}, '%Y-%m-%d') AS period_end,
+            COALESCE(SUM(bo.montant_total), 0) AS montant
+       FROM bar_orders bo
+       LEFT JOIN bar_history_exclusions hidden
+         ON hidden.entry_type = 'cash_order'
+        AND hidden.entry_key = CAST(bo.id AS CHAR)
+      WHERE UPPER(COALESCE(bo.statut, '')) = 'CLOTUREE'
+        AND hidden.entry_key IS NULL
+        AND ${barClosureDate} IS NOT NULL
+        AND ${dateFilter(barClosureDate)}
+      GROUP BY ${periodStart(barClosureDate)}, ${periodEnd(barClosureDate)}`,
+    [startDate, endDate]
+  );
+  barClosedOrders.forEach((row) => {
+    getBucket('bar', row.period_start, row.period_end).ca += Number(row.montant) || 0;
   });
 
   const [barStockCosts] = await pool.query(
