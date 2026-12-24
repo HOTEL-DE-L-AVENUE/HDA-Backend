@@ -61,7 +61,19 @@ function escapeHtml(input) {
     .replace(/'/g, '&#039;');
 }
 
-const tablesCrud = createCrudController(resto.TablesRestaurant, { filterable: ['statut'] });
+const tablesCrud = {
+  ...createCrudController(resto.TablesRestaurant, { filterable: ['statut'] }),
+  list: async (req, res) => {
+    const { sql: whereSql, values: whereValues } = buildWhere(req.query, ['statut']);
+    const tables = await resto.TablesRestaurant.findAll({ whereSql, whereValues, orderBy: '`id` ASC' });
+    return ok(res, tables, {
+      page: 1,
+      limit: Math.max(tables.length, 1),
+      total: tables.length,
+      totalPages: 1,
+    });
+  },
+};
 const ordersCrudBase = createCrudController(resto.Orders, { filterable: ['client_id', 'statut', 'source_module', 'created_by'] });
 const orderFilters = ['client_id', 'statut', 'source_module', 'created_by'];
 const ordersCrud = {
