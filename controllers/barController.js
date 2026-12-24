@@ -32,6 +32,7 @@ const barEquipmentModel = require('../models/barEquipment.model');
 const { createCrudController } = require('./controllerFactory');
 const ApiError = require('../utils/ApiError');
 const { ok, created } = require('../utils/apiResponse');
+const { buildWhere } = require('../utils/queryHelpers');
 const { canViewBarOrder, canAppendToBarOrderByUser } = require('../utils/barOrderAccess');
 const { canCorrectBarOrderPayment } = require('../utils/barPaymentRules');
 
@@ -40,7 +41,14 @@ const tablesCrud = {
   list: async (req, res) => {
     await ensureDefaultBarTables();
     await reconcileBarTableStatuses();
-    return createCrudController(BarTables, { filterable: ['statut'] }).list(req, res);
+    const { sql: whereSql, values: whereValues } = buildWhere(req.query, ['statut']);
+    const tables = await BarTables.findAll({ whereSql, whereValues, orderBy: '`id` ASC' });
+    return ok(res, tables, {
+      page: 1,
+      limit: Math.max(tables.length, 1),
+      total: tables.length,
+      totalPages: 1,
+    });
   },
 };
 const cashiersCrud = createCrudController(BarCashiers, { filterable: ['statut'] });
