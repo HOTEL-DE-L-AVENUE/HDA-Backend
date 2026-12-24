@@ -153,17 +153,14 @@ async function financialSummary() {
     summary[field] += Number(amount) || 0;
   };
 
-  // Restaurant : seules les lignes de caisse réellement enregistrées comptent.
-  // Le statut PAYEE d'une ancienne commande ne constitue pas un encaissement.
-  const [restaurantPayments] = await pool.query(
-    `SELECT COALESCE(SUM(p.montant), 0) AS montant
-       FROM payments p
-       JOIN orders o ON o.id = p.order_id
-       LEFT JOIN restaurant_sale_hidden_orders hidden ON hidden.order_id = o.id
-      WHERE UPPER(COALESCE(o.source_module, '')) = 'RESTAURANT'
-        AND hidden.order_id IS NULL`
-  );
-  add('restaurant', 'entrees', restaurantPayments[0]?.montant);
+  // Les entrées Restaurant reprennent les ventes visibles dans l'inventaire,
+  // avec les mêmes commandes, articles masqués et montants de lignes.
+  const { getProductHistory: getRestaurantProductHistory } = require('./restaurantProductHistory.model');
+  const restaurantInventorySales = await getRestaurantProductHistory();
+  add('restaurant', 'entrees', restaurantInventorySales.reduce(
+    (sum, row) => sum + Number(row.montant_total || 0),
+    0
+  ));
   // Les flux Hébergement et Hôtel sont enregistrés directement dans le
   // grand livre financier (réservations et consommations minibar).
   const [hotelTransactions] = await pool.query(
@@ -211,11 +208,21 @@ async function financialSummary() {
     }
   });
 
-  // Le CA Bar reprend exactement les ventes visibles dans l'inventaire.
-  // Les suppressions faites dans l'inventaire sont deja prises en compte.
-  const { getProductHistory } = require('./barProductHistory.model');
-  const barInventorySales = await getProductHistory();
-  add('bar', 'entrees', barInventorySales.reduce((sum, row) => sum + Number(row.montant_total || 0), 0));
+  // Les entrees Bar reprennent le total des commandes cloturees de l'inventaire,
+  // avec le montant final de la commande (remises comprises).
+  const { ensureBarOrderTables, listBarHistoryExclusions } = require('./barOrder.model');
+  await ensureBarOrderTables();
+  await listBarHistoryExclusions();
+  const [[barClosedOrdersTotal]] = await pool.query(
+    `SELECT COALESCE(SUM(bo.montant_total), 0) AS montant
+       FROM bar_orders bo
+       LEFT JOIN bar_history_exclusions hidden
+         ON hidden.entry_type = 'cash_order'
+        AND hidden.entry_key = CAST(bo.id AS CHAR)
+      WHERE UPPER(COALESCE(bo.statut, '')) = 'CLOTUREE'
+        AND hidden.entry_key IS NULL`
+  );
+  add('bar', 'entrees', barClosedOrdersTotal?.montant);
 
   // Les sorties sont les montants d'achats fournisseur enregistrés, pas la
   // valeur du stock disponible ni les transferts internes entre services.
