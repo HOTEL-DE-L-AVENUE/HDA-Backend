@@ -52,7 +52,7 @@ const barSalesUnionSql = `
          bt.order_id IS NOT NULL
          AND UPPER(COALESCE(bo.statut, '')) <> 'ANNULEE'
          AND (
-           UPPER(COALESCE(bo.statut, '')) IN ('ENCAISSEE', 'CLOTUREE', 'PAYEE')
+           UPPER(COALESCE(bo.statut, '')) IN ('ENCAISSEE', 'ENCAISSE', 'CLOTUREE', 'PAYE', 'PAYEE')
            OR bo.cloture_at IS NOT NULL
          )
        )
@@ -115,7 +115,7 @@ const barSalesUnionSql = `
    WHERE COALESCE(i.source_module, 'BAR') = 'BAR'
      AND UPPER(COALESCE(bo.statut, '')) <> 'ANNULEE'
      AND (
-       UPPER(COALESCE(bo.statut, '')) IN ('ENCAISSEE', 'CLOTUREE', 'PAYEE')
+       UPPER(COALESCE(bo.statut, '')) IN ('ENCAISSEE', 'ENCAISSE', 'CLOTUREE', 'PAYE', 'PAYEE')
        OR bo.cloture_at IS NOT NULL
      )`;
 
@@ -135,6 +135,15 @@ async function ensureProductHistoryExclusions() {
     deleted_by BIGINT UNSIGNED NULL,
     deleted_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
     PRIMARY KEY (entry_type, entry_key)
+  ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`);
+  await pool.query(`CREATE TABLE IF NOT EXISTS bar_product_sale_hides (
+    sale_id BIGINT NOT NULL,
+    product_id BIGINT NOT NULL,
+    sale_date DATE NOT NULL,
+    deleted_by BIGINT UNSIGNED NULL,
+    deleted_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    PRIMARY KEY (sale_id, product_id, sale_date),
+    KEY idx_bar_product_sale_hides_product_date (product_id, sale_date)
   ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`);
 }
 
@@ -164,6 +173,11 @@ async function getProductHistory({ dateFrom, dateTo, productName, paymentMethod 
     SELECT 1 FROM bar_history_exclusions explicit_delete
      WHERE explicit_delete.entry_type = 'PRODUCT_SALE_EXPLICIT'
        AND explicit_delete.entry_key = CONCAT(DATE(s.sale_at), ':', s.product_id, ':', s.sale_id)
+  )`, `NOT EXISTS (
+    SELECT 1 FROM bar_product_sale_hides hidden_sale
+     WHERE hidden_sale.sale_id = s.sale_id
+       AND hidden_sale.product_id = s.product_id
+       AND hidden_sale.sale_date = DATE(s.sale_at)
   )`];
 
   if (dateFrom) {
@@ -267,24 +281,10 @@ async function hideProductHistoryEntry({ productId, saleDate, userId } = {}) {
     );
     if (!Number(matching.total)) return false;
     await conn.query(
-      `INSERT IGNORE INTO bar_history_exclusions (entry_type, entry_key, deleted_by)
-       SELECT 'PRODUCT_SALE', CONCAT(DATE(sale.sale_at), ':', sale.product_id, ':', sale.sale_id), ?
+      `INSERT IGNORE INTO bar_product_sale_hides (sale_id, product_id, sale_date, deleted_by)
+       SELECT sale.sale_id, sale.product_id, DATE(sale.sale_at), ?
          FROM (${barSalesUnionSql}) sale
         WHERE sale.product_id = ? AND DATE(sale.sale_at) = ?`,
-      [userId || null, id, date]
-    );
-    await conn.query(
-      `INSERT IGNORE INTO bar_history_exclusions (entry_type, entry_key, deleted_by)
-       SELECT 'PRODUCT_SALE_EXPLICIT', CONCAT(DATE(sale.sale_at), ':', sale.product_id, ':', sale.sale_id), ?
-         FROM (${barSalesUnionSql}) sale
-        WHERE sale.product_id = ? AND DATE(sale.sale_at) = ?`,
-      [userId || null, id, date]
-    );
-    await conn.query(
-      `INSERT IGNORE INTO bar_history_exclusions (entry_type, entry_key, deleted_by)
-       SELECT 'cash_order', CAST(sale.order_id AS CHAR), ?
-         FROM (${barSalesUnionSql}) sale
-        WHERE sale.product_id = ? AND DATE(sale.sale_at) = ? AND sale.order_id IS NOT NULL`,
       [userId || null, id, date]
     );
     return true;

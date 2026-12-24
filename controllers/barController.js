@@ -334,7 +334,7 @@ async function saveBarReportHandler(req, res) {
     manual,
     metrics,
     createdBy: req.user?.id_admin ?? null,
-  });
+  }); 
   return ok(res, report);
 }
 

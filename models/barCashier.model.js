@@ -23,16 +23,42 @@ async function openCashierSession({ cashier_id, user_id, fond_initial }) {
 async function closeCashierSession(sessionId, fondFinal) {
   const { pool, withTransaction } = require('../config/db');
   await ensureActiveReportStateTable();
+  const [financialColumns] = await pool.query('SHOW COLUMNS FROM financial_transactions');
+  const columns = new Set(financialColumns.map((column) => column.Field));
+  if (!columns.has('cloturee')) {
+    await pool.query('ALTER TABLE financial_transactions ADD COLUMN cloturee TINYINT(1) NOT NULL DEFAULT 0 AFTER statut_sync');
+  }
+  if (!columns.has('cloture_at')) {
+    await pool.query('ALTER TABLE financial_transactions ADD COLUMN cloture_at DATETIME NULL AFTER cloturee');
+  }
   return withTransaction(async (conn) => {
+    const [[session]] = await conn.query(
+      'SELECT id, cashier_id FROM bar_sessions WHERE id = ? AND fermeture_at IS NULL FOR UPDATE',
+      [sessionId]
+    );
+    if (!session) return false;
+
+    // Archive every paid Bar order and close all of its active ledger rows
+    // with the cashier session. The inventory and history retain these orders,
+    // while the open Transactions Bar list no longer returns them.
+    await conn.query(
+      `UPDATE bar_orders
+          SET statut = 'CLOTUREE', cloture_at = NOW()
+        WHERE UPPER(COALESCE(statut, '')) IN ('ENCAISSEE', 'PAYEE')`
+    );
+    await conn.query(
+      `UPDATE financial_transactions
+          SET cloturee = 1, cloture_at = NOW()
+        WHERE UPPER(COALESCE(module, '')) = 'BAR'
+          AND (cloturee = 0 OR cloturee IS NULL)`
+    );
+
     const [result] = await conn.query(
       `UPDATE bar_sessions SET fermeture_at = NOW(), fond_final = ?, ecart = ? - fond_initial WHERE id = ? AND fermeture_at IS NULL`,
       [fondFinal, fondFinal, sessionId]
     );
     if (result.affectedRows > 0) {
-      const [sessions] = await conn.query('SELECT cashier_id FROM bar_sessions WHERE id = ?', [sessionId]);
-      if (sessions.length > 0) {
-        await conn.query('UPDATE bar_cashiers SET statut = ? WHERE id = ?', ['FERMEE', sessions[0].cashier_id]);
-      }
+      await conn.query('UPDATE bar_cashiers SET statut = ? WHERE id = ?', ['FERMEE', session.cashier_id]);
       await clearActiveReportState('BAR', conn);
     }
     return result.affectedRows > 0;
