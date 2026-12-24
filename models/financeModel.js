@@ -153,17 +153,14 @@ async function financialSummary() {
     summary[field] += Number(amount) || 0;
   };
 
-  // Restaurant : seules les lignes de caisse réellement enregistrées comptent.
-  // Le statut PAYEE d'une ancienne commande ne constitue pas un encaissement.
-  const [restaurantPayments] = await pool.query(
-    `SELECT COALESCE(SUM(p.montant), 0) AS montant
-       FROM payments p
-       JOIN orders o ON o.id = p.order_id
-       LEFT JOIN restaurant_sale_hidden_orders hidden ON hidden.order_id = o.id
-      WHERE UPPER(COALESCE(o.source_module, '')) = 'RESTAURANT'
-        AND hidden.order_id IS NULL`
-  );
-  add('restaurant', 'entrees', restaurantPayments[0]?.montant);
+  // Les entrées Restaurant reprennent les ventes visibles dans l'inventaire,
+  // avec les mêmes commandes, articles masqués et montants de lignes.
+  const { getProductHistory: getRestaurantProductHistory } = require('./restaurantProductHistory.model');
+  const restaurantInventorySales = await getRestaurantProductHistory();
+  add('restaurant', 'entrees', restaurantInventorySales.reduce(
+    (sum, row) => sum + Number(row.montant_total || 0),
+    0
+  ));
   // Les flux Hébergement et Hôtel sont enregistrés directement dans le
   // grand livre financier (réservations et consommations minibar).
   const [hotelTransactions] = await pool.query(

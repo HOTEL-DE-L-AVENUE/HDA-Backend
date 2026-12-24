@@ -26,7 +26,10 @@
 
 const { pool } = require('../config/db');
 const { ensureHotelHiddenSales } = require('./hotelSalesHistory.model');
-const { ensureRestaurantSaleHides } = require('./restaurantProductHistory.model');
+const {
+  ensureRestaurantSaleHides,
+  getProductHistory: getRestaurantProductHistory,
+} = require('./restaurantProductHistory.model');
 const {
   ensureProductHistoryExclusions: ensureBarProductHistoryExclusions,
 } = require('./barProductHistory.model');
@@ -120,8 +123,8 @@ async function buildMonthlyBuckets({ year } = {}) {
   const yearFilter = Number.isInteger(year) ? 'AND YEAR(created_at) = ?' : '';
   const yearParams = Number.isInteger(year) ? [year] : [];
 
-  // 1) CA des modules pilotés par la table `orders` (Restaurant, Casino, ...).
-  //    Le Bar est exclu ici : son CA provient de l'historique d'inventaire.
+  // 1) CA des modules pilotés par la table `orders` (hors Restaurant et Bar,
+  //    dont les montants reprennent leurs inventaires de ventes respectifs).
   const [orders] = await pool.query(
     `SELECT source_module AS module, YEAR(created_at) AS annee, MONTH(created_at) AS mois,
             COALESCE(SUM(montant_total), 0) AS montant
@@ -129,8 +132,8 @@ async function buildMonthlyBuckets({ year } = {}) {
      LEFT JOIN restaurant_sale_hidden_orders hidden ON hidden.order_id = orders.id
      WHERE UPPER(COALESCE(statut, '')) IN ('PAYEE', 'PAYE')
        AND UPPER(COALESCE(source_module, '')) <> 'BAR'
+       AND UPPER(COALESCE(source_module, '')) <> 'RESTAURANT'
        AND created_at IS NOT NULL
-       AND (UPPER(COALESCE(source_module, '')) <> 'RESTAURANT' OR hidden.order_id IS NULL)
        ${yearFilter}
      GROUP BY source_module, YEAR(created_at), MONTH(created_at)`,
     yearParams
@@ -139,6 +142,15 @@ async function buildMonthlyBuckets({ year } = {}) {
     const department = normaliseModule(row.module);
     if (!department) return;
     getBucket(department, row.annee, row.mois).ca += Number(row.montant) || 0;
+  });
+
+  const restaurantSales = await getRestaurantProductHistory({
+    dateFrom: Number.isInteger(year) ? `${year}-01-01` : undefined,
+    dateTo: Number.isInteger(year) ? `${year}-12-31` : undefined,
+  });
+  restaurantSales.forEach((row) => {
+    const [saleYear, saleMonth] = row.date_vente.split('-').map(Number);
+    getBucket('restaurant', saleYear, saleMonth).ca += Number(row.montant_total) || 0;
   });
 
   // 2) CA (ENTREE) et charges (SORTIE) portés directement par le grand livre
@@ -420,7 +432,7 @@ async function periodDepartmentBreakdown({ period, department, startDate, endDat
      LEFT JOIN restaurant_sale_hidden_orders hidden ON hidden.order_id = orders.id
      WHERE UPPER(COALESCE(statut, '')) IN ('PAYEE', 'PAYE')
        AND UPPER(COALESCE(source_module, '')) <> 'BAR'
-       AND (UPPER(COALESCE(source_module, '')) <> 'RESTAURANT' OR hidden.order_id IS NULL)
+       AND UPPER(COALESCE(source_module, '')) <> 'RESTAURANT'
        AND created_at IS NOT NULL AND ${dateFilter('created_at')}
      GROUP BY source_module, ${periodStart('created_at')}, ${periodEnd('created_at')}`,
     [startDate, endDate]
@@ -428,6 +440,18 @@ async function periodDepartmentBreakdown({ period, department, startDate, endDat
   orders.forEach((row) => {
     const module = normaliseModule(row.module);
     if (module) getBucket(module, row.period_start, row.period_end).ca += Number(row.montant) || 0;
+  });
+
+  const restaurantSales = await getRestaurantProductHistory({ dateFrom: startDate, dateTo: endDate });
+  restaurantSales.forEach((row) => {
+    const [year, month, day] = row.date_vente.split('-').map(Number);
+    const saleDate = new Date(Date.UTC(year, month - 1, day));
+    if (period === 'weekly') saleDate.setUTCDate(saleDate.getUTCDate() - ((saleDate.getUTCDay() + 6) % 7));
+    const periodStartDate = saleDate.toISOString().slice(0, 10);
+    const periodEndDate = period === 'daily'
+      ? periodStartDate
+      : new Date(saleDate.getTime() + 6 * 86400000).toISOString().slice(0, 10);
+    getBucket('restaurant', periodStartDate, periodEndDate).ca += Number(row.montant_total) || 0;
   });
 
   const [ledger] = await pool.query(
