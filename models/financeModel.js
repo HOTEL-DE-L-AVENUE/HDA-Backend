@@ -211,11 +211,21 @@ async function financialSummary() {
     }
   });
 
-  // Le CA Bar reprend exactement les ventes visibles dans l'inventaire.
-  // Les suppressions faites dans l'inventaire sont deja prises en compte.
-  const { getProductHistory } = require('./barProductHistory.model');
-  const barInventorySales = await getProductHistory();
-  add('bar', 'entrees', barInventorySales.reduce((sum, row) => sum + Number(row.montant_total || 0), 0));
+  // Les entrees Bar reprennent le total des commandes cloturees de l'inventaire,
+  // avec le montant final de la commande (remises comprises).
+  const { ensureBarOrderTables, listBarHistoryExclusions } = require('./barOrder.model');
+  await ensureBarOrderTables();
+  await listBarHistoryExclusions();
+  const [[barClosedOrdersTotal]] = await pool.query(
+    `SELECT COALESCE(SUM(bo.montant_total), 0) AS montant
+       FROM bar_orders bo
+       LEFT JOIN bar_history_exclusions hidden
+         ON hidden.entry_type = 'cash_order'
+        AND hidden.entry_key = CAST(bo.id AS CHAR)
+      WHERE UPPER(COALESCE(bo.statut, '')) = 'CLOTUREE'
+        AND hidden.entry_key IS NULL`
+  );
+  add('bar', 'entrees', barClosedOrdersTotal?.montant);
 
   // Les sorties sont les montants d'achats fournisseur enregistrés, pas la
   // valeur du stock disponible ni les transferts internes entre services.
