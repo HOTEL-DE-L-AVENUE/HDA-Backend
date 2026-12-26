@@ -211,6 +211,11 @@ async function deleteStockHandler(req, res) {
   return ok(res, { message: 'Stock supprimé avec succès' });
 }
 
+async function deleteSupplierHandler(req, res) {
+  const deleted = await stock.deleteSupplier(req.params.id);
+  return ok(res, deleted);
+}
+
 /**
  * Enregistre un mouvement de stock manuel ou provenant d'un module tiers
  */
@@ -894,6 +899,7 @@ module.exports = {
   stocksCrud,
   stockMovementsCrud,
   suppliersCrud,
+  deleteSupplierHandler,
   purchasesCrud,
   purchaseItemsCrud,
   movementHandler,

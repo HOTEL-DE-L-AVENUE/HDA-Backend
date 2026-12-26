@@ -545,6 +545,37 @@ const migrations = [
       await pool.query("UPDATE stock_locations SET nom = 'Alcool & Rooftop' WHERE id = 2");
     },
   },
+  {
+    id: '20261226_stock_article_supplier',
+    up: async () => {
+      const [columns] = await pool.query("SHOW COLUMNS FROM products LIKE 'supplier_id'");
+      if (!columns.length) {
+        await pool.query('ALTER TABLE products ADD COLUMN supplier_id BIGINT UNSIGNED NULL');
+      }
+      const [indexes] = await pool.query("SHOW INDEX FROM products WHERE Key_name = 'idx_products_supplier_id'");
+      if (!indexes.length) {
+        await pool.query('CREATE INDEX idx_products_supplier_id ON products (supplier_id)');
+      }
+    },
+  },
+  {
+    id: '20261226_central_stock_item_supplier',
+    up: async () => {
+      for (const table of ['bar_products', 'restaurant_ingredients']) {
+        const [tables] = await pool.query(`SHOW TABLES LIKE '${table}'`);
+        if (!tables.length) continue;
+        const [columns] = await pool.query(`SHOW COLUMNS FROM \`${table}\` LIKE 'supplier_id'`);
+        if (!columns.length) {
+          await pool.query(`ALTER TABLE \`${table}\` ADD COLUMN supplier_id BIGINT UNSIGNED NULL`);
+        }
+        const indexName = `idx_${table}_supplier_id`;
+        const [indexes] = await pool.query(`SHOW INDEX FROM \`${table}\` WHERE Key_name = '${indexName}'`);
+        if (!indexes.length) {
+          await pool.query(`CREATE INDEX \`${indexName}\` ON \`${table}\` (supplier_id)`);
+        }
+      }
+    },
+  },
 ];
 
 async function runDatabaseMigrations() {
