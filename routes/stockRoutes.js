@@ -70,6 +70,7 @@ router.use('/movements', managementRoles, createCrudRouter(ctrl.stockMovementsCr
 
 router.post('/consume-portion', managementRoles, ctrl.consumePortionHandler);       // POST /api/stock/consume-portion
 
+router.delete('/suppliers/:id', managementRoles, ctrl.deleteSupplierHandler);
 router.use('/suppliers', managementRoles, createCrudRouter(ctrl.suppliersCrud));
 
 router.post('/purchases', managementRoles, ctrl.createPurchaseHandler);            // POST /api/stock/purchases (avec lignes + réception auto)

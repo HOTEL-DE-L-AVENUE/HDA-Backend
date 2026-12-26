@@ -34,7 +34,7 @@ const Units = createCrudModel({
 
 const Products = createCrudModel({
   table: 'products', pk: 'id',
-  fields: ['category_id', 'subcategory_id', 'code', 'nom', 'unite', 'prix_achat', 'prix_vente', 'actif', 'type_produit', 'portion_size', 'portion_unite', 'source_module', 'afficher_dans_bar', 'envoyer_en_cuisine'],
+  fields: ['category_id', 'subcategory_id', 'code', 'nom', 'unite', 'prix_achat', 'prix_vente', 'actif', 'type_produit', 'portion_size', 'portion_unite', 'source_module', 'afficher_dans_bar', 'envoyer_en_cuisine', 'supplier_id'],
   sortable: ['id', 'nom', 'code', 'prix_vente'],
   filterable: ['category_id', 'subcategory_id', 'actif', 'type_produit'],
 });
@@ -81,6 +81,38 @@ const StockMovements = createCrudModel({
 const Suppliers = createCrudModel({
   table: 'suppliers', pk: 'id', fields: ['nom', 'telephone', 'email'], sortable: ['id', 'nom'],
 });
+
+async function deleteSupplier(id) {
+  const supplierId = Number(id);
+  if (!Number.isInteger(supplierId) || supplierId <= 0) throw ApiError.badRequest('Fournisseur invalide');
+  if (!(await Suppliers.findById(supplierId))) throw ApiError.notFound('Fournisseur introuvable');
+
+  const referenceTables = [
+    'products',
+    'bar_products',
+    'restaurant_ingredients',
+    'purchases',
+    'stock_central_receipts',
+    'stock_movements',
+    'restaurant_ingredient_stock_movements',
+  ];
+  for (const table of referenceTables) {
+    const [tables] = await pool.query(`SHOW TABLES LIKE '${table}'`);
+    if (tables.length === 0) continue;
+    const [columns] = await pool.query(`SHOW COLUMNS FROM \`${table}\` LIKE 'supplier_id'`);
+    if (columns.length === 0) continue;
+    const [[reference]] = await pool.query(
+      `SELECT 1 AS used FROM \`${table}\` WHERE supplier_id = ? LIMIT 1`,
+      [supplierId]
+    );
+    if (reference) {
+      throw ApiError.conflict('Ce fournisseur est utilis\u00e9 par des articles ou des mouvements. Retirez d\'abord ces r\u00e9f\u00e9rences.');
+    }
+  }
+
+  await Suppliers.remove(supplierId);
+  return { id: supplierId };
+}
 
 const Purchases = createCrudModel({
   table: 'purchases', pk: 'id',
@@ -1702,13 +1734,22 @@ async function createArticle(payload = {}, userId = null) {
   const prixAchat = optionalNumber(payload.prix_achat, 'Le prix d’achat') ?? 0;
   const prixVente = optionalNumber(payload.prix_vente, 'Le prix de vente') ?? 0;
   const description = String(payload.description || '').trim() || null;
+  const supplierId = payload.supplier_id === undefined || payload.supplier_id === null || payload.supplier_id === ''
+    ? null : Number(payload.supplier_id);
 
   if (!nom) throw ApiError.badRequest('Le nom de l’article est requis');
   if (!['BAR', 'RESTAURANT', 'HOTEL', 'HEBERGEMENT', 'CASINO', 'STOCK'].includes(moduleName)) {
     throw ApiError.badRequest('Module de stock invalide');
   }
+  if (supplierId !== null && (!Number.isInteger(supplierId) || supplierId <= 0)) {
+    throw ApiError.badRequest('Fournisseur invalide');
+  }
 
   return withTransaction(async (conn) => {
+    if (supplierId !== null) {
+      const [[supplier]] = await conn.query('SELECT id FROM suppliers WHERE id = ? LIMIT 1', [supplierId]);
+      if (!supplier) throw ApiError.badRequest('Fournisseur introuvable');
+    }
     if (moduleName === 'BAR' && ![quantite, seuilMinimum, seuilMaximum ?? 0].every(Number.isInteger)) {
       throw ApiError.badRequest('Les quantités du Bar doivent être des nombres entiers');
     }
@@ -1727,9 +1768,9 @@ async function createArticle(payload = {}, userId = null) {
     const code = String(payload.code || '').trim()
       || `${sourceModule.slice(0, 3)}-${Date.now()}-${Math.floor(Math.random() * 1000)}`;
     const [productResult] = await conn.query(
-      `INSERT INTO products (category_id, code, nom, unite, prix_achat, prix_vente, actif, type_produit, source_module, description)
-       VALUES (?, ?, ?, ?, ?, ?, 1, 'CONSOMMABLE', ?, ?)`,
-      [categoryId, code, nom, unite, prixAchat, prixVente, sourceModule, description]
+      `INSERT INTO products (category_id, code, nom, unite, prix_achat, prix_vente, actif, type_produit, source_module, description, supplier_id)
+       VALUES (?, ?, ?, ?, ?, ?, 1, 'CONSOMMABLE', ?, ?, ?)`,
+      [categoryId, code, nom, unite, prixAchat, prixVente, sourceModule, description, supplierId]
     );
     const productId = productResult.insertId;
     const [stockResult] = await conn.query(
@@ -1910,45 +1951,96 @@ async function listCentralDepotItems() {
     `SELECT 'PRODUCT' AS item_type, p.id AS item_id, p.nom, p.unite,
             cat.nom AS categorie,
             s.location_id AS depot_location_id, sl.nom AS depot_nom, s.quantite,
-            p.prix_achat, p.prix_vente, p.description, s.seuil_minimum, s.seuil_maximum
+            p.prix_achat, p.prix_vente, p.description, s.seuil_minimum, s.seuil_maximum,
+            COALESCE(sup.nom, (SELECT receipt_supplier.nom FROM stock_central_receipts receipt
+              JOIN suppliers receipt_supplier ON receipt_supplier.id = receipt.supplier_id
+             WHERE receipt.item_type = 'PRODUCT' AND receipt.item_id = p.id
+               AND receipt.depot_location_id = s.location_id AND receipt.supplier_id IS NOT NULL
+             ORDER BY receipt.id DESC LIMIT 1)) AS fournisseur_nom,
+            COALESCE(p.supplier_id, (SELECT receipt.supplier_id FROM stock_central_receipts receipt
+             WHERE receipt.item_type = 'PRODUCT' AND receipt.item_id = p.id
+               AND receipt.depot_location_id = s.location_id AND receipt.supplier_id IS NOT NULL
+             ORDER BY receipt.id DESC LIMIT 1)) AS fournisseur_id
        FROM stocks s JOIN products p ON p.id = s.product_id
        JOIN stock_locations sl ON sl.id = s.location_id
        LEFT JOIN categories cat ON cat.id = p.category_id
+       LEFT JOIN suppliers sup ON sup.id = p.supplier_id
       WHERE s.location_id IN (1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12) AND p.actif = 1
         AND (s.location_id NOT IN (6, 7) OR COALESCE(p.type_produit, '') <> 'PRODUIT_FINI')
         AND NOT EXISTS (SELECT 1 FROM stock_central_item_exclusions x WHERE x.item_type = 'PRODUCT' AND x.item_id = p.id AND x.depot_location_id = s.location_id)
       UNION ALL
-     SELECT 'BAR_PRODUCT', p.id, p.nom, COALESCE(s.unite, 'unités'), p.categorie, 6, 'Dépôt central Bar',
-            COALESCE(c.quantite, 0), p.prix_achat, p.prix, p.description,
-            COALESCE(s.seuil_minimum, 0), s.seuil_maximum
+     SELECT 'BAR_PRODUCT', p.id, p.nom, COALESCE(s.unite, 'unit\u00e9s'), p.categorie, 6,
+            (SELECT nom FROM stock_locations WHERE id = 6), COALESCE(c.quantite, 0),
+            p.prix_achat, p.prix, p.description, COALESCE(s.seuil_minimum, 0), s.seuil_maximum,
+            COALESCE(sup.nom, (SELECT receipt_supplier.nom FROM stock_central_receipts receipt
+              JOIN suppliers receipt_supplier ON receipt_supplier.id = receipt.supplier_id
+             WHERE receipt.item_type = 'BAR_PRODUCT' AND receipt.item_id = p.id
+               AND receipt.depot_location_id = 6 AND receipt.supplier_id IS NOT NULL
+             ORDER BY receipt.id DESC LIMIT 1)),
+            COALESCE(p.supplier_id, (SELECT receipt.supplier_id FROM stock_central_receipts receipt
+             WHERE receipt.item_type = 'BAR_PRODUCT' AND receipt.item_id = p.id
+               AND receipt.depot_location_id = 6 AND receipt.supplier_id IS NOT NULL
+             ORDER BY receipt.id DESC LIMIT 1))
        FROM bar_products p LEFT JOIN bar_stock s ON s.product_id = p.id
        LEFT JOIN bar_central_stock c ON c.product_id = p.id
-       WHERE LOWER(TRIM(COALESCE(p.categorie, ''))) NOT IN ('pizza', 'tapas', 'billard')
-         AND NOT EXISTS (SELECT 1 FROM stock_central_item_exclusions x WHERE x.item_type = 'BAR_PRODUCT' AND x.item_id = p.id AND x.depot_location_id = 6)
+       LEFT JOIN suppliers sup ON sup.id = p.supplier_id
+      WHERE LOWER(TRIM(COALESCE(p.categorie, ''))) NOT IN ('pizza', 'tapas', 'billard')
+        AND NOT EXISTS (SELECT 1 FROM stock_central_item_exclusions x WHERE x.item_type = 'BAR_PRODUCT' AND x.item_id = p.id AND x.depot_location_id = 6)
       UNION ALL
-     SELECT 'BAR_PRODUCT', p.id, p.nom, COALESCE(s.unite, 'unitÃ©s'), p.categorie, 3, 'Bar', COALESCE(s.quantite, 0),
-            p.prix_achat, p.prix, p.description, COALESCE(s.seuil_minimum, 0), s.seuil_maximum
-        FROM bar_products p JOIN bar_stock s ON s.product_id = p.id
-       WHERE LOWER(TRIM(COALESCE(p.categorie, ''))) NOT IN ('pizza', 'tapas', 'billard')
+     SELECT 'BAR_PRODUCT', p.id, p.nom, COALESCE(s.unite, 'unit\u00e9s'), p.categorie, 3,
+            (SELECT nom FROM stock_locations WHERE id = 3), COALESCE(s.quantite, 0),
+            p.prix_achat, p.prix, p.description, COALESCE(s.seuil_minimum, 0), s.seuil_maximum,
+            COALESCE(sup.nom, (SELECT receipt_supplier.nom FROM stock_central_receipts receipt
+              JOIN suppliers receipt_supplier ON receipt_supplier.id = receipt.supplier_id
+             WHERE receipt.item_type = 'BAR_PRODUCT' AND receipt.item_id = p.id
+               AND receipt.depot_location_id = 6 AND receipt.supplier_id IS NOT NULL
+             ORDER BY receipt.id DESC LIMIT 1)),
+            COALESCE(p.supplier_id, (SELECT receipt.supplier_id FROM stock_central_receipts receipt
+              WHERE receipt.item_type = 'BAR_PRODUCT' AND receipt.item_id = p.id
+                AND receipt.depot_location_id = 6 AND receipt.supplier_id IS NOT NULL
+              ORDER BY receipt.id DESC LIMIT 1))
+       FROM bar_products p JOIN bar_stock s ON s.product_id = p.id
+       LEFT JOIN suppliers sup ON sup.id = p.supplier_id
+      WHERE LOWER(TRIM(COALESCE(p.categorie, ''))) NOT IN ('pizza', 'tapas', 'billard')
       UNION ALL
-     SELECT 'INGREDIENT', i.id, i.nom, i.unite, NULL, 7, 'Dépôt central Cuisine', COALESCE(s.quantite, 0),
-            i.prix_achat, NULL, i.description, COALESCE(s.seuil_minimum, 0), s.seuil_maximum
+     SELECT 'INGREDIENT', i.id, i.nom, i.unite, NULL, 7,
+            (SELECT nom FROM stock_locations WHERE id = 7), COALESCE(s.quantite, 0),
+            i.prix_achat, NULL, i.description, COALESCE(s.seuil_minimum, 0), s.seuil_maximum,
+            COALESCE(sup.nom, (SELECT receipt_supplier.nom FROM stock_central_receipts receipt
+              JOIN suppliers receipt_supplier ON receipt_supplier.id = receipt.supplier_id
+             WHERE receipt.item_type = 'INGREDIENT' AND receipt.item_id = i.id
+               AND receipt.depot_location_id = 7 AND receipt.supplier_id IS NOT NULL
+             ORDER BY receipt.id DESC LIMIT 1)),
+            COALESCE(i.supplier_id, (SELECT receipt.supplier_id FROM stock_central_receipts receipt
+              WHERE receipt.item_type = 'INGREDIENT' AND receipt.item_id = i.id
+                AND receipt.depot_location_id = 7 AND receipt.supplier_id IS NOT NULL
+              ORDER BY receipt.id DESC LIMIT 1))
        FROM restaurant_ingredients i
        LEFT JOIN restaurant_ingredient_stocks s ON s.ingredient_id = i.id AND s.location_id = 7
+       LEFT JOIN suppliers sup ON sup.id = i.supplier_id
       WHERE i.actif = 1
         AND NOT EXISTS (SELECT 1 FROM stock_central_item_exclusions x WHERE x.item_type = 'INGREDIENT' AND x.item_id = i.id AND x.depot_location_id = 7)
       UNION ALL
      SELECT 'INGREDIENT', i.id, i.nom, i.unite, NULL, s.location_id, sl.nom, COALESCE(s.quantite, 0),
-            i.prix_achat, NULL, i.description, COALESCE(s.seuil_minimum, 0), s.seuil_maximum
+            i.prix_achat, NULL, i.description, COALESCE(s.seuil_minimum, 0), s.seuil_maximum,
+            COALESCE(sup.nom, (SELECT receipt_supplier.nom FROM stock_central_receipts receipt
+              JOIN suppliers receipt_supplier ON receipt_supplier.id = receipt.supplier_id
+             WHERE receipt.item_type = 'INGREDIENT' AND receipt.item_id = i.id
+               AND receipt.depot_location_id = s.location_id AND receipt.supplier_id IS NOT NULL
+             ORDER BY receipt.id DESC LIMIT 1)),
+            COALESCE(i.supplier_id, (SELECT receipt.supplier_id FROM stock_central_receipts receipt
+              WHERE receipt.item_type = 'INGREDIENT' AND receipt.item_id = i.id
+                AND receipt.depot_location_id = s.location_id AND receipt.supplier_id IS NOT NULL
+              ORDER BY receipt.id DESC LIMIT 1))
        FROM restaurant_ingredients i
        JOIN restaurant_ingredient_stocks s ON s.ingredient_id = i.id AND s.location_id IN (2, 8, 9, 11)
        JOIN stock_locations sl ON sl.id = s.location_id
+       LEFT JOIN suppliers sup ON sup.id = i.supplier_id
       WHERE i.actif = 1
       ORDER BY depot_location_id, nom`
   );
   return products;
 }
-
 async function updateCentralDepotItem(itemType, itemId, depotLocationId, quantity, userId = null, movement = {}) {
   const type = String(itemType || '').toUpperCase();
   const id = Number(itemId);
@@ -1958,6 +2050,9 @@ async function updateCentralDepotItem(itemType, itemId, depotLocationId, quantit
   const movementMotif = movement.motif ? String(movement.motif).trim().slice(0, 200) : 'Modification du dépôt principal';
   const movementReference = movement.reference_externe ? String(movement.reference_externe).trim().slice(0, 120) : null;
   const movementComment = movement.commentaire ? String(movement.commentaire).trim().slice(0, 500) : null;
+  const hasSupplierUpdate = Object.prototype.hasOwnProperty.call(movement, 'supplier_id');
+  const supplierId = movement.supplier_id === undefined || movement.supplier_id === null || movement.supplier_id === ''
+    ? null : Number(movement.supplier_id);
   const expectedLocation = type === 'BAR_PRODUCT' ? 6 : type === 'INGREDIENT' ? 7 : locationId;
   if (!['PRODUCT', 'BAR_PRODUCT', 'INGREDIENT'].includes(type) || !Number.isInteger(id) || id <= 0
     || ![6, 7].includes(locationId) || locationId !== expectedLocation) {
@@ -1968,7 +2063,14 @@ async function updateCentralDepotItem(itemType, itemId, depotLocationId, quantit
     throw ApiError.badRequest('Les quantités du dépôt central Bar doivent être des nombres entiers');
   }
 
+  if (hasSupplierUpdate && supplierId !== null && (!Number.isInteger(supplierId) || supplierId <= 0)) {
+    throw ApiError.badRequest('Fournisseur invalide');
+  }
   return withTransaction(async (conn) => {
+    if (hasSupplierUpdate && supplierId !== null) {
+      const [[supplier]] = await conn.query('SELECT id FROM suppliers WHERE id = ? LIMIT 1', [supplierId]);
+      if (!supplier) throw ApiError.badRequest('Fournisseur introuvable');
+    }
     const [[pending]] = await conn.query(
       `SELECT COALESCE(SUM(quantite), 0) AS total FROM stock_transfer_requests
         WHERE item_type = ? AND item_id = ? AND statut = 'EN_ATTENTE'`, [type, id]
@@ -1994,6 +2096,7 @@ async function updateCentralDepotItem(itemType, itemId, depotLocationId, quantit
       if (movement.prix_achat !== undefined) { productFields.push('prix_achat = ?'); productParams.push(optionalNumber(movement.prix_achat, 'Le prix d’achat')); }
       if (movement.prix_vente !== undefined) { productFields.push('prix_vente = ?'); productParams.push(optionalNumber(movement.prix_vente, 'Le prix de vente')); }
       if (movement.description !== undefined) { productFields.push('description = ?'); productParams.push(String(movement.description || '').trim() || null); }
+      if (hasSupplierUpdate) { productFields.push('supplier_id = ?'); productParams.push(supplierId); }
       if (productFields.length) await conn.query(`UPDATE products SET ${productFields.join(', ')} WHERE id = ?`, [...productParams, id]);
       const stockFields = [];
       const stockParams = [];
@@ -2020,6 +2123,7 @@ async function updateCentralDepotItem(itemType, itemId, depotLocationId, quantit
       if (movement.prix_achat !== undefined) { productFields.push('prix_achat = ?'); productParams.push(optionalNumber(movement.prix_achat, 'Le prix d’achat')); }
       if (movement.prix_vente !== undefined) { productFields.push('prix = ?'); productParams.push(optionalNumber(movement.prix_vente, 'Le prix de vente')); }
       if (movement.description !== undefined) { productFields.push('description = ?'); productParams.push(String(movement.description || '').trim() || null); }
+      if (hasSupplierUpdate) { productFields.push('supplier_id = ?'); productParams.push(supplierId); }
       if (productFields.length) await conn.query(`UPDATE bar_products SET ${productFields.join(', ')} WHERE id = ?`, [...productParams, id]);
       const stockFields = [];
       const stockParams = [];
@@ -2060,6 +2164,7 @@ async function updateCentralDepotItem(itemType, itemId, depotLocationId, quantit
       if (movement.unite !== undefined) { ingredientFields.push('unite = ?'); ingredientParams.push(newUnit); }
       if (movement.prix_achat !== undefined) { ingredientFields.push('prix_achat = ?'); ingredientParams.push(optionalNumber(movement.prix_achat, 'Le prix d’achat')); }
       if (movement.description !== undefined) { ingredientFields.push('description = ?'); ingredientParams.push(String(movement.description || '').trim() || null); }
+      if (hasSupplierUpdate) { ingredientFields.push('supplier_id = ?'); ingredientParams.push(supplierId); }
       if (ingredientFields.length) {
         await conn.query(`UPDATE restaurant_ingredients SET ${ingredientFields.join(', ')} WHERE id = ?`, [...ingredientParams, id]);
       }
@@ -2644,7 +2749,7 @@ async function consumePortion({ productId, locationId, portionSize, portionUnit,
 
 module.exports = {
   Categories, Subcategories, ProductTypes, Units, Products, StockLocations, Stocks, StockMovements,
-  Suppliers, Purchases, PurchaseItems,
+  Suppliers, Purchases, PurchaseItems, deleteSupplier,
   recordMovement, createPurchaseWithItems, lowStock, stockByProduct, stockOverview, stockItemDetails,
   updateStockItem, deleteStockItem, clearDepartmentStocks, getProductsWithStock, consumePortion, getStockQuantity,
   recordBarMovement, recordIngredientMovement, recordItemMovement,
