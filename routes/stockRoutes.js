@@ -3,9 +3,35 @@ const express = require('express');
 const ctrl = require('../controllers/stockController');
 const { createCrudRouter } = require('./routeFactory');
 const { requireAuth, requireRole } = require('../middlewares/auth');
+const { ensureVipOperationalTables } = require('../config/db');
+const { runWithBusinessModule } = require('../utils/businessModuleContext');
 
 const router = express.Router();
 router.use(requireAuth);
+router.use(async (req, res, next) => {
+  const requestedModule = String(req.query?.business_module || req.body?.business_module || '').trim().toLowerCase();
+  if (requestedModule !== 'vip') return next();
+
+  let assigned = req.user?.module;
+  if (typeof assigned === 'string') {
+    try { assigned = JSON.parse(assigned); } catch { assigned = assigned.split(',').map((item) => item.trim()); }
+  }
+  if (!Array.isArray(assigned)) assigned = [];
+  assigned = assigned.map((item) => typeof item === 'string' ? item : item?.id ?? item?.name)
+    .filter(Boolean).map((item) => String(item).trim().toLowerCase());
+  const role = String(req.user?.role || '').trim().toLowerCase();
+  const elevated = ['admin', 'super_admin', 'superadmin', 'super admin', 'manager', 'stock_manager'].includes(role);
+  if (!elevated && !assigned.includes('vip')) {
+    return next(require('../utils/ApiError').forbidden('Le module VIP doit être attribué à ce compte.'));
+  }
+
+  try {
+    await ensureVipOperationalTables();
+    return runWithBusinessModule('vip', next);
+  } catch (error) {
+    return next(error);
+  }
+});
 router.use((req, res, next) => {
   const role = String(req.user?.role || '').trim().toLowerCase();
   if (role === 'receptioniste') {

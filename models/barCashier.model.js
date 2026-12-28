@@ -1,4 +1,5 @@
 const { createCrudModel } = require('./crudFactory');
+const { getFinanceModule } = require('../utils/businessModuleContext');
 const { ensureActiveReportStateTable, clearActiveReportState } = require('./activeReportState.model');
 
 const BarCashiers = createCrudModel({
@@ -32,6 +33,7 @@ async function closeCashierSession(sessionId, fondFinal) {
     await pool.query('ALTER TABLE financial_transactions ADD COLUMN cloture_at DATETIME NULL AFTER cloturee');
   }
   return withTransaction(async (conn) => {
+    const financeModule = getFinanceModule();
     const [[session]] = await conn.query(
       'SELECT id, cashier_id FROM bar_sessions WHERE id = ? AND fermeture_at IS NULL FOR UPDATE',
       [sessionId]
@@ -49,8 +51,9 @@ async function closeCashierSession(sessionId, fondFinal) {
     await conn.query(
       `UPDATE financial_transactions
           SET cloturee = 1, cloture_at = NOW()
-        WHERE UPPER(COALESCE(module, '')) = 'BAR'
-          AND (cloturee = 0 OR cloturee IS NULL)`
+        WHERE UPPER(COALESCE(module, '')) = ?
+          AND (cloturee = 0 OR cloturee IS NULL)`,
+      [financeModule]
     );
 
     const [result] = await conn.query(
@@ -59,7 +62,7 @@ async function closeCashierSession(sessionId, fondFinal) {
     );
     if (result.affectedRows > 0) {
       await conn.query('UPDATE bar_cashiers SET statut = ? WHERE id = ?', ['FERMEE', session.cashier_id]);
-      await clearActiveReportState('BAR', conn);
+      await clearActiveReportState(financeModule, conn);
     }
     return result.affectedRows > 0;
   });

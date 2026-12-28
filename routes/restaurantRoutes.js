@@ -20,12 +20,13 @@ router.use(requireAuth, (req, res, next) => {
   const role = String(req.user?.role || '').trim().toLowerCase();
   const path = req.path;
   const method = req.method;
-  const hasBar = assignedModules(req.user?.module).includes('bar');
+  const assigned = assignedModules(req.user?.module).map((module) => String(module).trim().toLowerCase());
+  const hasBar = assigned.includes('bar') || assigned.includes('vip');
   if (role === 'receptioniste') {
     return next(ApiError.forbidden('Le rôle réceptionniste ne peut pas accéder au module Restaurant'));
   }
-  // The Bar catalogue combines Bar and Restaurant products. Any user assigned
-  // to Bar may read that catalogue, including cashiers and service staff.
+  // Bar and VIP share the catalogue; assigned users may read Restaurant dishes
+  // marked for display in Bar/VIP, including cashiers and service staff.
   if (hasBar && method === 'GET' && path === '/products') return next();
   if (role === 'cuisine') {
     if (method === 'GET' && path === '/kitchen/orders') return next();

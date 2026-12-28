@@ -21,6 +21,7 @@ function moduleFromPath(pathname = '') {
     hotel: 'hotel',
     planning: 'planning',
     restaurant: 'restaurant',
+    vip: 'vip',
     rh: 'rh',
     stock: 'stock',
     admin: 'admin',

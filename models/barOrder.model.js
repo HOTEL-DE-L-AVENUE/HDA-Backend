@@ -2,6 +2,7 @@
 const { createOrder, ensureBarTransactionsSchema } = require('./barTransaction.model');
 const stockModel = require('./stockModel');
 const ApiError = require('../utils/ApiError');
+const { getFinanceModule } = require('../utils/businessModuleContext');
 const restaurantModel = require('./restaurantModel');
 const { convertQuantity } = require('../utils/unitConversion');
 const {
@@ -1034,7 +1035,7 @@ async function updateBarOrder(id, { clientName, tableId, nombrePersonnes = 1, mo
       const stockTransactionRef = `BAR-ORDER-${id}-STOCK`;
       const [[stockTransaction]] = await conn.query(
         'SELECT id FROM financial_transactions WHERE module = ? AND ref_flux_global = ? FOR UPDATE',
-        ['BAR', stockTransactionRef]
+        [getFinanceModule(), stockTransactionRef]
       );
       if (stockTransaction) {
         await conn.query(
