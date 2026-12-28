@@ -1380,7 +1380,7 @@ async function resolveBarFridgeSales(conn, items) {
          FROM bar_products bp
          LEFT JOIN bar_stock bs ON bs.product_id = bp.id
          JOIN products p ON LOWER(TRIM(p.nom)) = LOWER(TRIM(bp.nom))
-           AND COALESCE(p.unite, '') = COALESCE(bs.unite, 'unités') AND p.actif = 1
+           AND COALESCE(NULLIF(TRIM(p.unite), ''), 'unités') = COALESCE(NULLIF(TRIM(bs.unite), ''), 'unités') AND p.actif = 1
          JOIN stocks s ON s.product_id = p.id AND s.location_id = 10
         WHERE bp.id = ? ORDER BY s.location_id, p.id FOR UPDATE`,
       [barProductId]
