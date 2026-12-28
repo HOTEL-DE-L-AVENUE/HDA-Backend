@@ -514,7 +514,14 @@ async function stockOverview(month = null) {
             s.seuil_maximum, s.stock_initial, COALESCE(s.unite, 'unités') AS unite, s.updated_at, p.prix AS prix_vente, p.description
        FROM bar_products p
        LEFT JOIN bar_stock s ON s.product_id = p.id
-       WHERE p.archived_at IS NULL AND COALESCE(s.quantite, 0) > 0
+       WHERE p.archived_at IS NULL
+         AND (
+           COALESCE(s.quantite, 0) > 0
+           OR EXISTS (
+             SELECT 1 FROM bar_stock_movements bsm
+              WHERE bsm.product_id = p.id AND bsm.location_id = 3
+           )
+         )
          AND LOWER(TRIM(COALESCE(p.categorie, ''))) NOT IN ('pizza', 'tapas', 'billard')
      UNION ALL
      SELECT CONCAT('STK-', s.id), CASE WHEN s.location_id = 6 THEN 'STOCK' WHEN s.location_id = 7 THEN 'RESTAURANT' WHEN s.location_id = 10 THEN 'FRIGO_BAR' WHEN s.location_id = 11 THEN 'FRIGO_ROOFTOP' ELSE UPPER(COALESCE(p.source_module, sl.nom)) END, sl.nom,

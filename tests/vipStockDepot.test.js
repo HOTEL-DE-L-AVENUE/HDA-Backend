@@ -109,6 +109,22 @@ test('the consolidated stock overview exposes VIP as its own service location', 
     && item.module === 'VIP' && item.location_id === 13), true);
 });
 
+test('the consolidated overview keeps exhausted Bar and Frigo Bar items visible', async () => {
+  queryCalls.length = 0;
+  await runWithBusinessModule('bar', () => stockModel.stockOverview());
+
+  const overviewSql = queryCalls.find(({ sql }) => sql.includes("CONCAT('BAR-', p.id)"))?.sql;
+  assert.ok(overviewSql);
+  assert.match(overviewSql, /COALESCE\(s\.quantite, 0\) > 0\s+OR EXISTS\s+\(\s+SELECT 1 FROM bar_stock_movements bsm\s+WHERE bsm\.product_id = p\.id AND bsm\.location_id = 3\s+\)/);
+
+  const fridgeSql = overviewSql.slice(
+    overviewSql.indexOf("SELECT CONCAT('STK-'"),
+    overviewSql.indexOf("SELECT CONCAT('ING-'")
+  );
+  assert.match(fridgeSql, /s\.location_id NOT IN \(6, 7\)/);
+  assert.doesNotMatch(fridgeSql, /s\.quantite\s*>\s*0/i);
+});
+
 test('VIP stock history filters by the VIP location instead of treating the key as a regular stock row', async () => {
   queryCalls.length = 0;
   await runWithBusinessModule('vip', () => stockModel.listStockHistory({ cle: 'VIP-42' }));
