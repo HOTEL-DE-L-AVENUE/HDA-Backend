@@ -24,7 +24,8 @@
 // qui n'ont jamais été journalisés restent invisibles ici, même s'ils sont
 // comptés dans le total global de /finance/summary via l'instantané.
 
-const { pool } = require('../config/db');
+const { pool, ensureVipOperationalTables } = require('../config/db');
+const { runWithBusinessModule } = require('../utils/businessModuleContext');
 const { ensureHotelHiddenSales } = require('./hotelSalesHistory.model');
 const {
   ensureRestaurantSaleHides,
@@ -43,6 +44,11 @@ function monthKey(department, year, month) {
 
 function emptyBucket(department, year, month) {
   return { department, year, month, ca: 0, charges: 0, resultat_final: 0 };
+}
+
+async function withVipTables(callback) {
+  await ensureVipOperationalTables();
+  return runWithBusinessModule('vip', callback);
 }
 
 // --- Résultat final Casino (fiche « Calcul final ») ------------------------
@@ -282,6 +288,38 @@ async function buildMonthlyBuckets({ year } = {}) {
   barClosedOrders.forEach((row) => {
     getBucket('bar', row.annee, row.mois).ca += Number(row.montant) || 0;
   });
+  const [vipClosedOrders] = await withVipTables(() => pool.query(
+    `SELECT YEAR(${barClosureDate}) AS annee, MONTH(${barClosureDate}) AS mois,
+            COALESCE(SUM(bo.montant_total), 0) AS montant
+       FROM bar_orders bo
+       LEFT JOIN bar_history_exclusions hidden
+         ON hidden.entry_type = 'cash_order'
+        AND hidden.entry_key = CAST(bo.id AS CHAR)
+      WHERE UPPER(COALESCE(bo.statut, '')) = 'CLOTUREE'
+        AND hidden.entry_key IS NULL
+        AND ${barClosureDate} IS NOT NULL
+        ${barYearFilter}
+      GROUP BY YEAR(${barClosureDate}), MONTH(${barClosureDate})`,
+    yearParams
+  ));
+  vipClosedOrders.forEach((row) => {
+    getBucket('vip', row.annee, row.mois).ca += Number(row.montant) || 0;
+  });
+  const [vipManualFlows] = await pool.query(
+    `SELECT type_flux, YEAR(created_at) AS annee, MONTH(created_at) AS mois,
+            COALESCE(SUM(montant), 0) AS montant
+       FROM financial_transactions
+      WHERE UPPER(module) = 'VIP'
+        AND COALESCE(ref_flux_global, '') NOT LIKE 'BAR-ORDER-%'
+        AND created_at IS NOT NULL ${yearFilter}
+      GROUP BY type_flux, YEAR(created_at), MONTH(created_at)`,
+    yearParams
+  );
+  vipManualFlows.forEach((row) => {
+    const bucket = getBucket('vip', row.annee, row.mois);
+    if (String(row.type_flux || '').toUpperCase().startsWith('ENTREE')) bucket.ca += Number(row.montant) || 0;
+    else if (String(row.type_flux || '').toUpperCase().startsWith('SORTIE')) bucket.charges += Number(row.montant) || 0;
+  });
 
   // Charges du Bar : valoriser les produits vendus au prix d'achat, jamais au
   // prix de vente inscrit dans BAR-ORDER-*-STOCK.
@@ -310,6 +348,31 @@ async function buildMonthlyBuckets({ year } = {}) {
   barStockCosts.forEach((row) => {
     getBucket('bar', row.annee, row.mois).charges += Number(row.montant) || 0;
   });
+  const [vipBarStockCosts] = await withVipTables(() => pool.query(
+    `SELECT YEAR(bm.created_at) AS annee, MONTH(bm.created_at) AS mois,
+            COALESCE(SUM(bm.quantite * COALESCE(bp.prix_achat, 0)), 0) AS montant
+       FROM bar_stock_movements bm
+       JOIN bar_products bp ON bp.id = bm.product_id
+      WHERE UPPER(COALESCE(bm.source_module, '')) = 'VENTE_BAR'
+        AND UPPER(COALESCE(bm.type_mouvement, '')) = 'SORTIE'
+        AND bm.created_at IS NOT NULL
+        AND NOT EXISTS (
+          SELECT 1 FROM bar_history_exclusions hidden_bar
+           WHERE hidden_bar.entry_type = 'cash_order'
+             AND hidden_bar.entry_key = CAST(bm.reference_id AS CHAR)
+        )
+        AND NOT EXISTS (
+          SELECT 1 FROM bar_product_history_exclusions hidden_product
+           WHERE hidden_product.product_id = bm.product_id
+             AND hidden_product.sale_date = DATE(bm.created_at)
+        )
+        ${yearFilter.replace('created_at', 'bm.created_at')}
+      GROUP BY YEAR(bm.created_at), MONTH(bm.created_at)`,
+    yearParams
+  ));
+  vipBarStockCosts.forEach((row) => {
+    getBucket('vip', row.annee, row.mois).charges += Number(row.montant) || 0;
+  });
 
   // 3) Charges issues de la consommation de stock (toutes localisations),
   //    seule source datée disponible pour valoriser des sorties mensuelles.
@@ -331,6 +394,22 @@ async function buildMonthlyBuckets({ year } = {}) {
     const department = normaliseModule(row.module);
     if (!department || department === 'hotel') return;
     getBucket(department, row.annee, row.mois).charges += Number(row.montant) || 0;
+  });
+  const [vipStockMovements] = await withVipTables(() => pool.query(
+    `SELECT YEAR(sm.created_at) AS annee, MONTH(sm.created_at) AS mois,
+            COALESCE(SUM(sm.quantite * COALESCE(p.prix_achat, 0)), 0) AS montant
+       FROM stock_movements sm
+       JOIN products p ON p.id = sm.product_id
+      WHERE UPPER(sm.type_mouvement) = 'SORTIE'
+        AND COALESCE(sm.motif, '') <> 'Suppression depuis la page Stock'
+        AND UPPER(COALESCE(sm.source_module, '')) NOT IN ('TRANSFERT', 'TRANSFERT_APPROUVE')
+        AND sm.created_at IS NOT NULL
+        ${yearFilter.replace('created_at', 'sm.created_at')}
+      GROUP BY YEAR(sm.created_at), MONTH(sm.created_at)`,
+    yearParams
+  ));
+  vipStockMovements.forEach((row) => {
+    getBucket('vip', row.annee, row.mois).charges += Number(row.montant) || 0;
   });
 
   const [hotelPurchases] = await pool.query(
@@ -567,6 +646,40 @@ async function periodDepartmentBreakdown({ period, department, startDate, endDat
   barClosedOrders.forEach((row) => {
     getBucket('bar', row.period_start, row.period_end).ca += Number(row.montant) || 0;
   });
+  const [vipClosedOrders] = await withVipTables(() => pool.query(
+    `SELECT DATE_FORMAT(${periodStart(barClosureDate)}, '%Y-%m-%d') AS period_start,
+            DATE_FORMAT(${periodEnd(barClosureDate)}, '%Y-%m-%d') AS period_end,
+            COALESCE(SUM(bo.montant_total), 0) AS montant
+       FROM bar_orders bo
+       LEFT JOIN bar_history_exclusions hidden
+         ON hidden.entry_type = 'cash_order'
+        AND hidden.entry_key = CAST(bo.id AS CHAR)
+      WHERE UPPER(COALESCE(bo.statut, '')) = 'CLOTUREE'
+        AND hidden.entry_key IS NULL
+        AND ${barClosureDate} IS NOT NULL
+        AND ${dateFilter(barClosureDate)}
+      GROUP BY ${periodStart(barClosureDate)}, ${periodEnd(barClosureDate)}`,
+    [startDate, endDate]
+  ));
+  vipClosedOrders.forEach((row) => {
+    getBucket('vip', row.period_start, row.period_end).ca += Number(row.montant) || 0;
+  });
+  const [vipManualFlows] = await pool.query(
+    `SELECT type_flux, DATE_FORMAT(${periodStart('created_at')}, '%Y-%m-%d') AS period_start,
+            DATE_FORMAT(${periodEnd('created_at')}, '%Y-%m-%d') AS period_end,
+            COALESCE(SUM(montant), 0) AS montant
+       FROM financial_transactions
+      WHERE UPPER(module) = 'VIP'
+        AND COALESCE(ref_flux_global, '') NOT LIKE 'BAR-ORDER-%'
+        AND created_at IS NOT NULL AND ${dateFilter('created_at')}
+      GROUP BY type_flux, ${periodStart('created_at')}, ${periodEnd('created_at')}`,
+    [startDate, endDate]
+  );
+  vipManualFlows.forEach((row) => {
+    const bucket = getBucket('vip', row.period_start, row.period_end);
+    if (String(row.type_flux || '').toUpperCase().startsWith('ENTREE')) bucket.ca += Number(row.montant) || 0;
+    else if (String(row.type_flux || '').toUpperCase().startsWith('SORTIE')) bucket.charges += Number(row.montant) || 0;
+  });
 
   const [barStockCosts] = await pool.query(
     `SELECT DATE_FORMAT(${periodStart('bm.created_at')}, '%Y-%m-%d') AS period_start,
@@ -594,6 +707,32 @@ async function periodDepartmentBreakdown({ period, department, startDate, endDat
   barStockCosts.forEach((row) => {
     getBucket('bar', row.period_start, row.period_end).charges += Number(row.montant) || 0;
   });
+  const [vipBarStockCosts] = await withVipTables(() => pool.query(
+    `SELECT DATE_FORMAT(${periodStart('bm.created_at')}, '%Y-%m-%d') AS period_start,
+            DATE_FORMAT(${periodEnd('bm.created_at')}, '%Y-%m-%d') AS period_end,
+            COALESCE(SUM(bm.quantite * COALESCE(bp.prix_achat, 0)), 0) AS montant
+       FROM bar_stock_movements bm
+       JOIN bar_products bp ON bp.id = bm.product_id
+      WHERE UPPER(COALESCE(bm.source_module, '')) = 'VENTE_BAR'
+        AND UPPER(COALESCE(bm.type_mouvement, '')) = 'SORTIE'
+        AND bm.created_at IS NOT NULL
+        AND ${dateFilter('bm.created_at')}
+        AND NOT EXISTS (
+          SELECT 1 FROM bar_history_exclusions hidden_bar
+           WHERE hidden_bar.entry_type = 'cash_order'
+             AND hidden_bar.entry_key = CAST(bm.reference_id AS CHAR)
+        )
+        AND NOT EXISTS (
+          SELECT 1 FROM bar_product_history_exclusions hidden_product
+           WHERE hidden_product.product_id = bm.product_id
+             AND hidden_product.sale_date = DATE(bm.created_at)
+        )
+      GROUP BY ${periodStart('bm.created_at')}, ${periodEnd('bm.created_at')}`,
+    [startDate, endDate]
+  ));
+  vipBarStockCosts.forEach((row) => {
+    getBucket('vip', row.period_start, row.period_end).charges += Number(row.montant) || 0;
+  });
 
   const [stockMovements] = await pool.query(
     `SELECT sl.nom AS module, DATE_FORMAT(${periodStart('sm.created_at')}, '%Y-%m-%d') AS period_start,
@@ -612,6 +751,22 @@ async function periodDepartmentBreakdown({ period, department, startDate, endDat
   stockMovements.forEach((row) => {
     const module = normaliseModule(row.module);
     if (module && module !== 'hotel') getBucket(module, row.period_start, row.period_end).charges += Number(row.montant) || 0;
+  });
+  const [vipStockMovements] = await withVipTables(() => pool.query(
+    `SELECT DATE_FORMAT(${periodStart('sm.created_at')}, '%Y-%m-%d') AS period_start,
+            DATE_FORMAT(${periodEnd('sm.created_at')}, '%Y-%m-%d') AS period_end,
+            COALESCE(SUM(sm.quantite * COALESCE(p.prix_achat, 0)), 0) AS montant
+       FROM stock_movements sm
+       JOIN products p ON p.id = sm.product_id
+      WHERE UPPER(sm.type_mouvement) = 'SORTIE'
+        AND COALESCE(sm.motif, '') <> 'Suppression depuis la page Stock'
+        AND UPPER(COALESCE(sm.source_module, '')) NOT IN ('TRANSFERT', 'TRANSFERT_APPROUVE')
+        AND sm.created_at IS NOT NULL AND ${dateFilter('sm.created_at')}
+      GROUP BY ${periodStart('sm.created_at')}, ${periodEnd('sm.created_at')}`,
+    [startDate, endDate]
+  ));
+  vipStockMovements.forEach((row) => {
+    getBucket('vip', row.period_start, row.period_end).charges += Number(row.montant) || 0;
   });
 
   const [hotelPurchases] = await pool.query(

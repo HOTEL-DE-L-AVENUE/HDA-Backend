@@ -4,6 +4,8 @@ const ctrl = require('../controllers/barController');
 const { createCrudRouter } = require('./routeFactory');
 const { requireAuth, requireRole } = require('../middlewares/auth');
 const ApiError = require('../utils/ApiError');
+const { pool, ensureVipOperationalTables } = require('../config/db');
+const { runWithBusinessModule } = require('../utils/businessModuleContext');
 
 const router = express.Router();
 const managementRoles = requireRole('admin', 'manager');
@@ -38,7 +40,7 @@ router.use(requireAuth, (req, res, next) => {
 	if (role === 'receptioniste') {
 		return next(require('../utils/ApiError').forbidden('Le rôle réceptionniste est limité au PAF dans le module Bar'));
 	}
-	if (!['serveur', 'hotesse', 'caisse', 'caissier'].includes(role)) return next();
+	if (!['serveur', 'hotesse', 'caisse', 'caissier', 'barman', 'water', 'croupier'].includes(role)) return next();
 	let modules = req.user?.module;
 	if (typeof modules === 'string') {
 		try { modules = JSON.parse(modules); } catch { modules = modules.split(',').map((item) => item.trim()); }
@@ -48,12 +50,10 @@ router.use(requireAuth, (req, res, next) => {
 		.map((item) => typeof item === 'string' ? item : item?.id ?? item?.name)
 		.filter(Boolean)
 		.map((item) => String(item).trim().toLowerCase());
-	const canReadRestaurantDrinkMenu = ['serveur', 'hotesse', 'caisse', 'caissier'].includes(role)
-		&& req.method === 'GET'
-		&& /^\/products(?:\/\d+)?$/.test(req.path);
-	if (!modules.includes('bar')) {
-		if (canReadRestaurantDrinkMenu) return next();
-		return next(require('../utils/ApiError').forbidden('Accès au module Bar refusé. Vérifiez que le module Bar est attribué à ce compte.'));
+ const isVipRoute = /(?:^|\/)vip(?:\/|$)/i.test(String(req.baseUrl || ''));
+ const requiredModule = isVipRoute ? 'vip' : 'bar';
+ if (!modules.includes(requiredModule)) {
+  return next(require('../utils/ApiError').forbidden(`Accès refusé. Le module ${isVipRoute ? 'VIP' : 'Bar'} doit être attribué à ce compte.`));
 	}
 	const method = req.method;
 	const path = req.path;
@@ -83,6 +83,31 @@ router.use(requireAuth, (req, res, next) => {
 		|| method === 'POST' && /^\/orders\/active-table\/\d+\/items$/.test(path);
 	if (canViewProducts || canManageOrders || canReadOwnPaidOrderHistory) return next();
 	return next(require('../utils/ApiError').forbidden('Le rÃ´le serveur est limitÃ© aux produits et aux commandes'));
+});
+
+router.use(async (req, res, next) => {
+ const isVipRoute = /(?:^|\/)vip(?:\/|$)/i.test(String(req.baseUrl || ''));
+ if (isVipRoute) {
+  try {
+   await ensureVipOperationalTables();
+   return runWithBusinessModule('vip', next);
+  } catch (error) {
+   return next(error);
+  }
+ }
+ return runWithBusinessModule('bar', next);
+});
+
+router.use(async (req, res, next) => {
+ if (req.method !== 'GET' || !/^\/(?:products(?:\/\d+)?|stock)$/.test(req.path)) return next();
+ try {
+  await pool.query(
+   "INSERT IGNORE INTO bar_stock (product_id, quantite, seuil_minimum, unite) SELECT id, 0, 5, 'unitÃ©s' FROM bar_products"
+  );
+  return next();
+ } catch (error) {
+  return next(error);
+ }
 });
 
 // Stock bar

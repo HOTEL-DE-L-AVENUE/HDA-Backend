@@ -576,6 +576,14 @@ const migrations = [
       }
     },
   },
+  {
+    id: '20261228_vip_stock_depot',
+    up: async () => {
+      await pool.query(
+        "INSERT INTO stock_locations (id, nom) VALUES (13, 'VIP') ON DUPLICATE KEY UPDATE nom = VALUES(nom)"
+      );
+    },
+  },
 ];
 
 async function runDatabaseMigrations() {

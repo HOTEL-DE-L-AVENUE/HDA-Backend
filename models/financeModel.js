@@ -1,5 +1,6 @@
 // models/financeModel.js
-const { pool, withTransaction } = require('../config/db');
+const { pool, withTransaction, ensureVipOperationalTables } = require('../config/db');
+const { runWithBusinessModule } = require('../utils/businessModuleContext');
 const { createCrudModel } = require('./crudFactory');
 const { ensureRestaurantSaleHides } = require('./restaurantProductHistory.model');
 const { ensureHotelHiddenSales } = require('./hotelSalesHistory.model');
@@ -53,11 +54,12 @@ async function findFinancialTransactionsWithDetails(options = {}) {
 
 // --- Départements / modules suivis par le reporting financier -------------
 
-const DEPARTMENTS = ['hebergement', 'hotel', 'restaurant', 'bar', 'casino'];
+const DEPARTMENTS = ['hebergement', 'hotel', 'restaurant', 'bar', 'vip', 'casino'];
 
 function normaliseModule(value) {
   const key = String(value || '').trim().toLowerCase();
   if (key.includes('restaurant')) return 'restaurant';
+  if (key.includes('vip')) return 'vip';
   if (key.includes('bar')) return 'bar';
   if (key.includes('casino')) return 'casino';
   if (key.includes('hotel') || key.includes('hôtel')) return 'hotel';
@@ -144,6 +146,7 @@ async function financialSummary() {
     ['hotel', { module: 'hotel', entrees: 0, sorties: 0 }],
     ['restaurant', { module: 'restaurant', entrees: 0, sorties: 0 }],
     ['bar', { module: 'bar', entrees: 0, sorties: 0 }],
+    ['vip', { module: 'vip', entrees: 0, sorties: 0 }],
     ['casino', { module: 'casino', entrees: 0, sorties: 0 }],
   ]);
   const add = (module, field, amount) => {
@@ -223,6 +226,34 @@ async function financialSummary() {
         AND hidden.entry_key IS NULL`
   );
   add('bar', 'entrees', barClosedOrdersTotal?.montant);
+
+  const [vipLedgerRows] = await pool.query(
+    `SELECT type_flux, COALESCE(SUM(montant), 0) AS montant
+       FROM financial_transactions
+      WHERE UPPER(module) = 'VIP'
+        AND COALESCE(ref_flux_global, '') NOT LIKE 'BAR-ORDER-%'
+      GROUP BY type_flux`
+  );
+  vipLedgerRows.forEach((row) => {
+    if (String(row.type_flux || '').toUpperCase().startsWith('ENTREE')) add('vip', 'entrees', row.montant);
+    else if (String(row.type_flux || '').toUpperCase().startsWith('SORTIE')) add('vip', 'sorties', row.montant);
+  });
+  await ensureVipOperationalTables();
+  const [vipClosedOrders] = await runWithBusinessModule('vip', async () => {
+    const { ensureBarOrderTables, listBarHistoryExclusions } = require('./barOrder.model');
+    await ensureBarOrderTables();
+    await listBarHistoryExclusions();
+    return pool.query(
+      `SELECT COALESCE(SUM(bo.montant_total), 0) AS montant
+         FROM bar_orders bo
+         LEFT JOIN bar_history_exclusions hidden
+           ON hidden.entry_type = 'cash_order'
+          AND hidden.entry_key = CAST(bo.id AS CHAR)
+        WHERE UPPER(COALESCE(bo.statut, '')) = 'CLOTUREE'
+          AND hidden.entry_key IS NULL`
+    );
+  });
+  add('vip', 'entrees', vipClosedOrders[0]?.montant);
 
   // Les sorties sont les montants d'achats fournisseur enregistrés, pas la
   // valeur du stock disponible ni les transferts internes entre services.

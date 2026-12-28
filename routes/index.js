@@ -25,7 +25,7 @@ router.get('/', (req, res) => res.json({
   success: true,
   data: {
     message: 'API HDA opérationnelle',
-    modules: ['auth', 'admin', 'clients', 'casino', 'hebergement', 'restaurant', 'stock', 'finance', 'bar', 'paf', 'alcool', 'alchool', 'signatures', 'rh', 'planning'],
+    modules: ['auth', 'admin', 'clients', 'casino', 'hebergement', 'restaurant', 'stock', 'finance', 'bar', 'vip', 'paf', 'alcool', 'alchool', 'signatures', 'rh', 'planning'],
   },
 }));
 
@@ -39,6 +39,7 @@ router.use('/restaurant', restaurantRoutes);
 router.use('/stock', stockRoutes);
 router.use('/finance', financeRoutes);
 router.use('/bar', barRoutes);
+router.use('/vip', barRoutes);
 router.use('/paf', pafRoutes);
 router.use('/alcool', alcoolRoutes);
 router.use('/alchool', alcoolRoutes);

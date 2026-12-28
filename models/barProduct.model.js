@@ -3,7 +3,7 @@ const { withTransaction } = require('../config/db');
 const stockModel = require('./stockModel');
 
 let consumptionUnitSchemaReady;
-let fridgeMenuSyncPromise;
+let serviceMenuSyncPromise;
 
 async function ensureConsumptionUnitColumn() {
   if (!consumptionUnitSchemaReady) {
@@ -26,25 +26,23 @@ const barProducts = createCrudModel({
   sortable: ['id', 'nom', 'categorie'],
 });
 
-// Les articles du Frigo Bar sont stockés dans products/stocks (emplacement 10),
-// alors que la carte et les commandes Bar utilisent bar_products/bar_stock.
-// Créer une fiche Bar liée par nom et unité permet aux deux vues d'afficher et
-// de vendre ces articles en consommant le stock réel du Frigo Bar.
-async function ensureFridgeProductsInBarMenu() {
-  if (!fridgeMenuSyncPromise) {
-    fridgeMenuSyncPromise = withTransaction(async (conn) => {
+// La carte Bar peut reprendre les articles des stocks Alcool & Rooftop (2),
+// Bar (3) et Frigo Bar (10). Le dépôt principal Bar (6) reste exclu.
+async function ensureServiceProductsInBarMenu() {
+  if (!serviceMenuSyncPromise) {
+    serviceMenuSyncPromise = withTransaction(async (conn) => {
       const [archiveColumns] = await conn.query("SHOW COLUMNS FROM bar_products LIKE 'archived_at'");
       const hasArchiveColumn = archiveColumns.length > 0;
-      const [fridgeProducts] = await conn.query(`
+      const [serviceProducts] = await conn.query(`
         SELECT p.id, p.nom, p.unite, p.prix_vente, c.nom AS categorie
           FROM products p
-          JOIN stocks s ON s.product_id = p.id AND s.location_id = 10
+          JOIN stocks s ON s.product_id = p.id AND s.location_id IN (2, 3, 10)
           LEFT JOIN categories c ON c.id = p.category_id
          WHERE p.actif = 1
          ORDER BY p.id
       `);
 
-      for (const product of fridgeProducts) {
+      for (const product of serviceProducts) {
         const unit = String(product.unite || 'unités').trim() || 'unités';
         const [[existing]] = await conn.query(`
           SELECT bp.id${hasArchiveColumn ? ', bp.archived_at' : ''}
@@ -74,16 +72,16 @@ async function ensureFridgeProductsInBarMenu() {
         );
       }
     }).finally(() => {
-      fridgeMenuSyncPromise = undefined;
+      serviceMenuSyncPromise = undefined;
     });
   }
-  return fridgeMenuSyncPromise;
+  return serviceMenuSyncPromise;
 }
 
 async function getBarProductsWithStock() {
   const pool = require('../config/db').pool;
   await ensureConsumptionUnitColumn();
-  await ensureFridgeProductsInBarMenu();
+  await ensureServiceProductsInBarMenu();
   // Keep the menu readable on deployments where the archive migration has not
   // been applied yet. The archive filter is only available after that column
   // exists; without this check the whole list request fails with SQL error 1054.
@@ -93,20 +91,31 @@ async function getBarProductsWithStock() {
   const archiveFilter = archiveColumn.length ? 'WHERE bp.archived_at IS NULL' : '';
   const [rows] = await pool.query(`
     SELECT bp.*, bp.id AS product_id,
-           GREATEST(COALESCE(bs.quantite, 0), COALESCE(fridge.fridge_quantite, 0)) AS quantite,
-           bs.quantite AS stock_bar_quantite, COALESCE(fridge.fridge_quantite, 0) AS stock_frigo_quantite,
+           GREATEST(COALESCE(bs.quantite, 0), COALESCE(service_stock.stock_bar_quantite, 0),
+                    COALESCE(service_stock.stock_alcool_quantite, 0), COALESCE(service_stock.stock_frigo_quantite, 0)) AS quantite,
+           bs.quantite AS stock_bar_quantite,
+           COALESCE(service_stock.stock_frigo_quantite, 0) AS stock_frigo_quantite,
+           service_stock.stock_frigo_product_id AS fridge_product_id,
+           service_stock.stock_bar_product_id, service_stock.stock_alcool_product_id,
+           service_stock.stock_frigo_product_id,
            bs.seuil_minimum, bs.unite
     FROM bar_products bp
     LEFT JOIN bar_stock bs ON bs.product_id = bp.id
     LEFT JOIN (
-      SELECT bp2.id AS bar_product_id, MAX(s.quantite) AS fridge_quantite
+      SELECT bp2.id AS bar_product_id,
+             MAX(CASE WHEN s.location_id = 3 THEN s.quantite END) AS stock_bar_quantite,
+             MAX(CASE WHEN s.location_id = 2 THEN s.quantite END) AS stock_alcool_quantite,
+             MAX(CASE WHEN s.location_id = 10 THEN s.quantite END) AS stock_frigo_quantite,
+             MAX(CASE WHEN s.location_id = 3 THEN p.id END) AS stock_bar_product_id,
+             MAX(CASE WHEN s.location_id = 2 THEN p.id END) AS stock_alcool_product_id,
+             MAX(CASE WHEN s.location_id = 10 THEN p.id END) AS stock_frigo_product_id
         FROM bar_products bp2
         LEFT JOIN bar_stock bs2 ON bs2.product_id = bp2.id
         JOIN products p ON LOWER(TRIM(p.nom)) = LOWER(TRIM(bp2.nom))
           AND COALESCE(NULLIF(TRIM(p.unite), ''), 'unités') = COALESCE(NULLIF(TRIM(bs2.unite), ''), 'unités') AND p.actif = 1
-        JOIN stocks s ON s.product_id = p.id AND s.location_id = 10
+        JOIN stocks s ON s.product_id = p.id AND s.location_id IN (2, 3, 10)
        GROUP BY bp2.id
-    ) fridge ON fridge.bar_product_id = bp.id
+    ) service_stock ON service_stock.bar_product_id = bp.id
     ${archiveFilter}
     ORDER BY bp.id DESC
   `);
