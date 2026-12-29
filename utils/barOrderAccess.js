@@ -10,7 +10,7 @@ function getUserId(user) {
 }
 
 function canViewBarOrder(order, user) {
-  const role = String(user?.role || '').toLowerCase();
+  const role = String(user?.role || '').trim().toLowerCase();
   if (ADMIN_ROLES.has(role) || ['manager', 'caisse', 'caissier', 'croupier', 'barman', 'water'].includes(role)) return true;
   if (role !== 'hotesse') return false;
 
@@ -20,7 +20,7 @@ function canViewBarOrder(order, user) {
 }
 
 function getBarOrderVisibilityFilter(user) {
-  const role = String(user?.role || '').toLowerCase();
+  const role = String(user?.role || '').trim().toLowerCase();
   if (role !== 'hotesse') return { sql: '1 = 1', values: [] };
   const userId = getUserId(user);
   if (userId === null) return { sql: '1 = 0', values: [] };
@@ -49,7 +49,7 @@ function canAppendToBarOrderByUser(order, user) {
 }
 
 function canModifyBarOrderMetadata(order, actorRole, actorUserId, updates) {
-  const role = String(actorRole || '').toLowerCase();
+  const role = String(actorRole || '').trim().toLowerCase();
   if (['caisse', 'caissier'].includes(role)) {
     // Cashiers manage service regardless of who opened the order/table.
     return true;
@@ -78,19 +78,19 @@ function canModifyBarOrderMetadata(order, actorRole, actorUserId, updates) {
 }
 
 function canUserStartBarOrder(user) {
-  return ORDER_START_ROLES.has(String(user?.role || '').toLowerCase());
+  return ORDER_START_ROLES.has(String(user?.role || '').trim().toLowerCase());
 }
 
 function canUserMarkBarOrderReady(user) {
-  return ORDER_READY_ROLES.has(String(user?.role || '').toLowerCase());
+  return ORDER_READY_ROLES.has(String(user?.role || '').trim().toLowerCase());
 }
 
 function canUserServeBarOrder(user) {
-  return ORDER_SERVE_ROLES.has(String(user?.role || '').toLowerCase());
+  return ORDER_SERVE_ROLES.has(String(user?.role || '').trim().toLowerCase());
 }
 
 function canCancelBarOrder(order, user) {
-  const role = String(user?.role || '').toLowerCase();
+  const role = String(user?.role || '').trim().toLowerCase();
   const status = String(order?.statut || '').toUpperCase();
   const hasPayments = Boolean(order?.has_payments) || Number(order?.montant_paye || 0) > 0;
   if (hasPayments || !['EN_ATTENTE', 'EN_PREPARATION', 'PRETE', 'SERVIE'].includes(status)) return false;
