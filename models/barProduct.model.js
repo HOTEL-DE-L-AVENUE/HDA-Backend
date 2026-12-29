@@ -75,8 +75,10 @@ async function ensureServiceProductsInBarMenu() {
     serviceMenuSyncPromise = withTransaction(async (conn) => {
       const [archiveColumns] = await conn.query("SHOW COLUMNS FROM bar_products LIKE 'archived_at'");
       const hasArchiveColumn = archiveColumns.length > 0;
+      const [barVisibilityColumns] = await conn.query("SHOW COLUMNS FROM products LIKE 'afficher_dans_bar'");
+      const hasBarVisibilityColumn = barVisibilityColumns.length > 0;
       const [serviceProducts] = await conn.query(`
-        SELECT p.id, p.nom, p.unite, p.prix_vente, c.nom AS categorie
+        SELECT p.id, p.nom, p.unite, p.prix_vente, p.source_module, c.nom AS categorie
           FROM products p
           JOIN stocks s ON s.product_id = p.id AND s.location_id IN (2, 3, 10)
           LEFT JOIN categories c ON c.id = p.category_id
@@ -92,13 +94,17 @@ async function ensureServiceProductsInBarMenu() {
             LEFT JOIN bar_stock bs ON bs.product_id = bp.id
            WHERE LOWER(TRIM(bp.nom)) = LOWER(TRIM(?))
              AND COALESCE(NULLIF(TRIM(bs.unite), ''), 'unités') = ?
-           ORDER BY bp.id
+            ORDER BY ${hasArchiveColumn ? '(bp.archived_at IS NULL) DESC, ' : ''}bp.id
            LIMIT 1 FOR UPDATE
         `, [product.nom, unit]);
 
         if (existing) {
-          if (hasArchiveColumn && existing.archived_at) {
-            await conn.query('UPDATE bar_products SET archived_at = NULL WHERE id = ?', [existing.id]);
+          if (hasArchiveColumn && existing.archived_at && hasBarVisibilityColumn
+              && product.source_module === 'RESTAURANT') {
+            await conn.query(
+              "UPDATE products SET afficher_dans_bar = 0 WHERE id = ? AND source_module = 'RESTAURANT'",
+              [product.id]
+            );
           }
           continue;
         }
@@ -268,11 +274,29 @@ async function deleteBarProductWithStock(id) {
     const [products] = await conn.query('SELECT id, nom FROM bar_products WHERE id = ? FOR UPDATE', [id]);
     if (!products.length) throw new Error(`Produit bar #${id} introuvable`);
 
+    const [archiveColumns] = await conn.query("SHOW COLUMNS FROM bar_products LIKE 'archived_at'");
+    const [stockRows] = await conn.query(
+      "SELECT COALESCE(NULLIF(TRIM(unite), ''), 'unités') AS unite FROM bar_stock WHERE product_id = ? LIMIT 1",
+      [id]
+    );
+    const productUnit = stockRows[0]?.unite || 'unités';
+    const [serviceStockProducts] = archiveColumns.length ? await conn.query(
+      `SELECT p.id, p.source_module
+         FROM products p
+         JOIN stocks s ON s.product_id = p.id AND s.location_id IN (2, 3, 10)
+        WHERE p.actif = 1
+          AND LOWER(TRIM(p.nom)) = LOWER(TRIM(?))
+          AND COALESCE(NULLIF(TRIM(p.unite), ''), 'unités') = ?`,
+      [products[0].nom, productUnit]
+    ) : [[]];
     const [[sales]] = await conn.query(
       'SELECT COUNT(*) AS total FROM bar_transactions WHERE product_id = ?',
       [id]
     );
-    if (Number(sales.total) > 0) {
+    if (Number(sales.total) > 0 || serviceStockProducts.length > 0) {
+      if (Number(sales.total) === 0) {
+        await conn.query('DELETE FROM bar_stock_movements WHERE product_id = ?', [id]);
+      }
       await conn.query(
         'UPDATE bar_stock SET quantite = 0 WHERE product_id = ?',
         [id]
@@ -281,6 +305,21 @@ async function deleteBarProductWithStock(id) {
         'UPDATE bar_products SET archived_at = COALESCE(archived_at, NOW()) WHERE id = ?',
         [id]
       );
+      const restaurantProductIds = [...new Set(serviceStockProducts
+        .filter((product) => product.source_module === 'RESTAURANT')
+        .map((product) => Number(product.id))
+        .filter((productId) => Number.isSafeInteger(productId) && productId > 0))];
+      if (restaurantProductIds.length > 0) {
+        const [barVisibilityColumns] = await conn.query("SHOW COLUMNS FROM products LIKE 'afficher_dans_bar'");
+        if (barVisibilityColumns.length > 0) {
+          await conn.query(
+            `UPDATE products SET afficher_dans_bar = 0
+              WHERE source_module = 'RESTAURANT'
+                AND id IN (${restaurantProductIds.map(() => '?').join(', ')})`,
+            restaurantProductIds
+          );
+        }
+      }
       return { id, archived: true };
     }
 
