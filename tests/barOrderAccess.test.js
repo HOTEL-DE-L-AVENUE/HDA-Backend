@@ -6,6 +6,7 @@ const {
   canAppendToBarOrderByUser,
   canModifyBarOrderMetadata,
   canUserStartBarOrder,
+  canStartBarOrder,
   canUserMarkBarOrderReady,
   canUserServeBarOrder,
   canCancelBarOrder,
@@ -60,22 +61,27 @@ test('only the owner hostess can cancel their waiting order; managers can cancel
   assert.equal(canCancelBarOrder({ ...waitingOrder, statut: 'ENCAISSEE' }, { role: 'admin' }), false);
 });
 
-test('Bar order status actions follow the Restaurant role split', () => {
-  for (const role of ['admin', 'manager', 'caisse', 'caissier', 'barman', 'water', 'hotesse', 'serveur']) {
+test('cashiers can manage Bar order lifecycle while hostesses start only their own orders', () => {
+  for (const role of ['admin', 'manager', 'caisse', 'caissier', 'barman', 'water', 'hotesse', 'croupier', 'receptioniste']) {
     assert.equal(canUserStartBarOrder({ role }), true);
   }
-  for (const role of ['admin', 'manager', 'barman', 'water']) {
+  for (const role of ['admin', 'manager', 'caisse', 'caissier']) {
     assert.equal(canUserMarkBarOrderReady({ role }), true);
   }
-  for (const role of ['caisse', 'caissier', 'hotesse', 'serveur']) {
+  for (const role of ['hotesse', 'serveur', 'barman', 'water']) {
     assert.equal(canUserMarkBarOrderReady({ role }), false);
   }
-  for (const role of ['admin', 'manager', 'hotesse', 'serveur']) {
+  for (const role of ['admin', 'manager', 'caisse', 'caissier']) {
     assert.equal(canUserServeBarOrder({ role }), true);
   }
-  for (const role of ['caisse', 'caissier', 'barman', 'water']) {
+  for (const role of ['hotesse', 'serveur']) {
     assert.equal(canUserServeBarOrder({ role }), false);
   }
+
+  const hostessOrder = { created_by: 14 };
+  assert.equal(canStartBarOrder(hostessOrder, { role: 'hotesse', id_admin: 14 }), true);
+  assert.equal(canStartBarOrder(hostessOrder, { role: 'hotesse', id_admin: 15 }), false);
+  assert.equal(canStartBarOrder(hostessOrder, { role: 'caisse', id_admin: 15 }), true);
 });
 
 test('a different server or hostess can add items without changing Bar order metadata', () => {

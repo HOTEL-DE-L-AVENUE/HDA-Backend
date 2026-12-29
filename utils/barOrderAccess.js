@@ -81,6 +81,13 @@ function canUserStartBarOrder(user) {
   return ORDER_START_ROLES.has(String(user?.role || '').toLowerCase());
 }
 
+function canStartBarOrder(order, user) {
+  if (!canUserStartBarOrder(user)) return false;
+  if (String(user?.role || '').toLowerCase() !== 'hotesse') return true;
+  const userId = getUserId(user);
+  return userId !== null && Number(order?.created_by) === userId;
+}
+
 function canUserMarkBarOrderReady(user) {
   return ORDER_READY_ROLES.has(String(user?.role || '').toLowerCase());
 }
@@ -112,6 +119,7 @@ module.exports = {
   canAppendToBarOrderByUser,
   canModifyBarOrderMetadata,
   canUserStartBarOrder,
+  canStartBarOrder,
   canUserMarkBarOrderReady,
   canUserServeBarOrder,
   canCancelBarOrder,

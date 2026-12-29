@@ -15,7 +15,7 @@ const {
   canAppendToBarOrder,
   canAppendToBarOrderByUser,
   canModifyBarOrderMetadata,
-  canUserStartBarOrder,
+  canStartBarOrder,
   canUserMarkBarOrderReady,
   canUserServeBarOrder,
   canCancelBarOrder,
@@ -1384,12 +1384,17 @@ async function mergeBarOrders({ sourceOrderId, targetOrderId, user } = {}) {
 
 async function updateBarOrderItemStatus(itemId, statut, actor = null) {
   await ensureBarOrderTables();
-  const role = String(actor?.role || '').toLowerCase();
-  if (!['admin', 'super_admin', 'superadmin', 'super admin', 'caisse', 'caissier', 'barman'].includes(role)) {
-    throw ApiError.forbidden('Le barman, la caisse ou l’administrateur peut mettre à jour la préparation et le service des articles.');
-  }
-  if (!['PRETE', 'SERVIE'].includes(String(statut).toUpperCase())) {
+  const normalizedStatus = String(statut).toUpperCase();
+  if (!['PRETE', 'SERVIE'].includes(normalizedStatus)) {
     throw ApiError.badRequest('Statut d’article invalide.');
+  }
+  const canUpdateStatus = normalizedStatus === 'PRETE'
+    ? canUserMarkBarOrderReady(actor)
+    : normalizedStatus === 'SERVIE'
+      ? canUserServeBarOrder(actor)
+      : false;
+  if (!canUpdateStatus) {
+    throw ApiError.forbidden('Le barman, la caisse ou l’administrateur peut mettre à jour la préparation et le service des articles.');
   }
   return withTransaction(async (conn) => {
     const [[item]] = await conn.query(
@@ -1408,13 +1413,13 @@ async function updateBarOrderItemStatus(itemId, statut, actor = null) {
     }
     const requiresPreparation = Boolean(Number(item.requires_preparation));
     const currentItemStatus = String(item.statut_traitement || 'EN_ATTENTE').toUpperCase();
-    if (statut === 'SERVIE' && requiresPreparation && currentItemStatus !== 'PRETE') {
+    if (normalizedStatus === 'SERVIE' && requiresPreparation && currentItemStatus !== 'PRETE') {
       throw ApiError.conflict('Marquez d’abord cet article comme prêt.');
     }
     const actorId = Number(actor?.id_admin ?? actor?.id) || null;
-    const timestampColumn = String(statut).toUpperCase() === 'PRETE' ? 'ready_at' : 'served_at';
-    const actorColumn = String(statut).toUpperCase() === 'PRETE' ? 'ready_by' : 'served_by';
-    await conn.query(`UPDATE bar_order_items SET statut_traitement = ?, ${timestampColumn} = NOW(), ${actorColumn} = ? WHERE id = ?`, [statut, actorId, item.id]);
+    const timestampColumn = normalizedStatus === 'PRETE' ? 'ready_at' : 'served_at';
+    const actorColumn = normalizedStatus === 'PRETE' ? 'ready_by' : 'served_by';
+    await conn.query(`UPDATE bar_order_items SET statut_traitement = ?, ${timestampColumn} = NOW(), ${actorColumn} = ? WHERE id = ?`, [normalizedStatus, actorId, item.id]);
 
     const [[summary]] = await conn.query(
       `SELECT COUNT(*) AS total,
@@ -1430,7 +1435,7 @@ async function updateBarOrderItemStatus(itemId, statut, actor = null) {
     if (Number(summary.total || 0) > 0 && Number(summary.pending_service || 0) === 0) nextOrderStatus = 'SERVIE';
     else if (Number(summary.prepared_count || 0) > 0 && Number(summary.pending_preparation || 0) === 0) nextOrderStatus = 'PRETE';
     await conn.query('UPDATE bar_orders SET statut = ? WHERE id = ?', [nextOrderStatus, item.order_id]);
-    return { order_id: Number(item.order_id), item_id: Number(item.id), item_status: statut, statut: nextOrderStatus };
+    return { order_id: Number(item.order_id), item_id: Number(item.id), item_status: normalizedStatus, statut: nextOrderStatus };
   });
 }
 
@@ -1537,7 +1542,6 @@ async function updateBarOrderStatus(id, statut, moyenPaiement, actor = null) {
   }
   const role = String(typeof actor === 'string' ? actor : actor?.role || '').toLowerCase();
   const actorUser = typeof actor === 'string' ? { role: actor } : actor;
-  const isPreparationRole = canUserStartBarOrder(actorUser);
   const canMarkReady = canUserMarkBarOrderReady(typeof actor === 'string' ? { role: actor } : actor);
   const isServingRole = canUserServeBarOrder(typeof actor === 'string' ? { role: actor } : actor);
   const allowedTransitions = {
@@ -1554,11 +1558,11 @@ async function updateBarOrderStatus(id, statut, moyenPaiement, actor = null) {
     if (!orders.length) return null;
 
     const currentStatus = orders[0].statut;
+    if (statut === 'EN_PREPARATION' && role && !canStartBarOrder(orders[0], actorUser)) {
+      throw ApiError.forbidden('Vous ne pouvez démarrer que vos propres commandes.');
+    }
     if (String(currentStatus).toUpperCase() === statut) {
       return { id: Number(id), statut, already_started: true };
-    }
-    if (role && statut === 'EN_PREPARATION' && !isPreparationRole) {
-      throw ApiError.forbidden('Votre rôle ne peut pas démarrer cette commande.');
     }
     if (role && statut === 'PRETE' && !canMarkReady) {
       throw ApiError.forbidden('Seule la préparation peut marquer une commande comme prête.');
