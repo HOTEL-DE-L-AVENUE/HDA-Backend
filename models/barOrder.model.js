@@ -517,14 +517,22 @@ async function listBarHistory({ includeClosed = false, user } = {}) {
   }));
 }
 
+let barHistoryExclusionsSchemaPromise;
+
 async function ensureBarHistoryExclusions() {
-  await pool.query(`CREATE TABLE IF NOT EXISTS bar_history_exclusions (
-    entry_type VARCHAR(32) NOT NULL,
-    entry_key VARCHAR(128) NOT NULL,
-    deleted_by BIGINT UNSIGNED NULL,
-    deleted_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
-    PRIMARY KEY (entry_type, entry_key)
-  ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`);
+  if (!barHistoryExclusionsSchemaPromise) {
+    barHistoryExclusionsSchemaPromise = pool.query(`CREATE TABLE IF NOT EXISTS bar_history_exclusions (
+      entry_type VARCHAR(32) NOT NULL,
+      entry_key VARCHAR(128) NOT NULL,
+      deleted_by BIGINT UNSIGNED NULL,
+      deleted_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+      PRIMARY KEY (entry_type, entry_key)
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`).catch((error) => {
+      barHistoryExclusionsSchemaPromise = undefined;
+      throw error;
+    });
+  }
+  await barHistoryExclusionsSchemaPromise;
 }
 
 async function listBarHistoryExclusions() {
