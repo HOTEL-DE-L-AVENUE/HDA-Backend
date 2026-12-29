@@ -1,6 +1,48 @@
 const { createCrudModel } = require('./crudFactory');
 const { withTransaction } = require('../config/db');
 const stockModel = require('./stockModel');
+const ApiError = require('../utils/ApiError');
+
+const FORMAT_REGEX = /(\d+(?:[.,]\d+)?)\s*(cl|ml|l)\b|\b(pm|gm)\b/g;
+
+function getNameParts(value) {
+  const normalized = String(value || '')
+    .toLowerCase()
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .replace(/(\d)[.,](\d)/g, '$1§$2')
+    .replace(/[&'’`´.\-_/()[\]]/g, ' ')
+    .replace(/§/g, '.')
+    .replace(/\s+/g, ' ')
+    .trim();
+  const formats = new Set();
+  const base = normalized.replace(FORMAT_REGEX, (_match, qty, unit, size) => {
+    formats.add(size || `${String(qty).replace(',', '.')}${unit}`);
+    return ' ';
+  }).replace(/\s+/g, '');
+  return { base, formats };
+}
+
+function isSimilarBarProductName(firstName, secondName) {
+  const first = getNameParts(firstName);
+  const second = getNameParts(secondName);
+  if (!first.base || first.base !== second.base) return false;
+  if (first.formats.size === 0 || second.formats.size === 0) return true;
+  return [...first.formats].some((format) => second.formats.has(format));
+}
+
+async function rejectSimilarProductName(conn, name, excludedId = null) {
+  const [archiveColumn] = await conn.query("SHOW COLUMNS FROM bar_products LIKE 'archived_at'");
+  const [products] = await conn.query(
+    `SELECT id, nom FROM bar_products${archiveColumn.length ? ' WHERE archived_at IS NULL' : ''}`
+  );
+  const duplicate = products.find((product) => (
+    Number(product.id) !== Number(excludedId) && isSimilarBarProductName(product.nom, name)
+  ));
+  if (duplicate) {
+    throw ApiError.conflict(`Un article similaire (« ${duplicate.nom} ») est déjà enregistré.`);
+  }
+}
 
 let consumptionUnitSchemaReady;
 let serviceMenuSyncPromise;
@@ -143,6 +185,7 @@ async function addBarProductWithStock(data) {
   }
 
   return withTransaction(async (conn) => {
+    await rejectSimilarProductName(conn, nom);
     const [result] = await conn.query(
       'INSERT INTO bar_products (nom, ingredients, prix, categorie, alcool, type_produit, source_module) VALUES (?, ?, ?, ?, ?, ?, ?)',
       [nom, ingredients, Number.isFinite(prix) ? prix : 0, categorie, alcool, 'PRODUIT_FINI', 'BAR']
@@ -187,6 +230,7 @@ async function updateBarProductWithStock(id, data) {
   return withTransaction(async (conn) => {
     const [products] = await conn.query('SELECT id FROM bar_products WHERE id = ? FOR UPDATE', [id]);
     if (!products.length) throw new Error(`Produit bar #${id} introuvable`);
+    await rejectSimilarProductName(conn, nom, id);
 
     const uniteConsommation = String(data.unite_consommation ?? '').trim();
     await conn.query(
@@ -264,4 +308,5 @@ module.exports = {
   updateBarProductWithStock,
   deleteBarProductWithStock,
   archiveBarProduct,
+  isSimilarBarProductName,
 };
