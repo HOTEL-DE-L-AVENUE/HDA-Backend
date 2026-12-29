@@ -23,7 +23,35 @@ const mergeOrderRoles = (req, res, next) => {
 	const createOrderRoles = requireRole('admin', 'manager', 'receptioniste', 'croupier', 'caisse', 'caissier', 'water', 'barman', 'hotesse');
 
 const orderStatusRoles = (req, res, next) => {
-	const statut = String(req.body?.statut || '').toUpperCase();
+	const rawStatut = String(req.body?.statut ?? req.body?.status ?? '').trim()
+		.normalize('NFD')
+		.replace(/[\u0300-\u036f]/g, '')
+		.toUpperCase()
+		.replace(/[\s-]+/g, '_');
+	const statusAliases = {
+		EN_ATTENTE: 'EN_ATTENTE',
+		EN_PREPARATION: 'EN_PREPARATION',
+		EN_COURS: 'EN_PREPARATION',
+		ENCOURS: 'EN_PREPARATION',
+		DEMARRER: 'EN_PREPARATION',
+		DEMARRAGE: 'EN_PREPARATION',
+		DEMARREE: 'EN_PREPARATION',
+		COMMENCEE: 'EN_PREPARATION',
+		PRETE: 'PRETE',
+		READY: 'PRETE',
+		SERVIE: 'SERVIE',
+		SERVED: 'SERVIE',
+		ENCAISSEE: 'ENCAISSEE',
+		PAYEE: 'ENCAISSEE',
+		PAID: 'ENCAISSEE',
+		ANNULEE: 'ANNULEE',
+		CANCELLED: 'ANNULEE',
+	};
+	const statut = statusAliases[rawStatut];
+	if (statut && req.body) {
+		req.body.statut = statut;
+		delete req.body.status;
+	}
 	const rolesByStatus = {
 		ENCAISSEE: ['admin', 'manager', 'croupier', 'caisse', 'caissier'],
 		EN_PREPARATION: ['admin', 'manager', 'receptioniste', 'croupier', 'barman', 'water', 'hotesse', 'caisse', 'caissier'],
@@ -31,12 +59,17 @@ const orderStatusRoles = (req, res, next) => {
 		SERVIE: ['admin', 'manager', 'croupier', 'barman', 'water', 'caisse', 'caissier'],
 		ANNULEE: ['admin', 'manager', 'croupier'],
 	};
-	const middleware = requireRole(...(rolesByStatus[statut] || ['admin', 'manager']));
+	// Unknown values are rejected by the controller's status validation. Keep
+	// operational roles from receiving a misleading admin/manager 403 before
+	// that validation runs; recognized statuses still use their specific matrix.
+	const middleware = requireRole(...(rolesByStatus[statut] || [
+		'admin', 'manager', 'croupier', 'barman', 'water', 'hotesse', 'caisse', 'caissier',
+	]));
 	return middleware(req, res, next);
 };
 
 router.use(requireAuth, (req, res, next) => {
-	const role = String(req.user?.role || '').toLowerCase();
+	const role = String(req.user?.role || '').trim().toLowerCase();
 	if (role === 'receptioniste') {
 		return next(require('../utils/ApiError').forbidden('Le rôle réceptionniste est limité au PAF dans le module Bar'));
 	}
@@ -151,7 +184,9 @@ router.use('/sessions', managementRoles, createCrudRouter(ctrl.sessionsCrud));
 // Commandes bar
 router.get('/sales-report/:year', cashierRoles, ctrl.getMonthlySalesReportHandler);
 router.get('/history', barHistoryRoles, ctrl.listBarHistoryHandler);
-router.get('/history/exclusions', managementRoles, ctrl.listBarHistoryExclusionsHandler);
+// Operational Bar roles need the exclusion list to render their scoped history;
+// only managers/admins can modify exclusions.
+router.get('/history/exclusions', barHistoryRoles, ctrl.listBarHistoryExclusionsHandler);
 router.delete('/history/exclusions', managementRoles, ctrl.hideBarHistoryEntryHandler);
 router.get('/reports/current', cashierRoles, ctrl.getActiveBarReportHandler);
 router.get('/reports/:date', cashierRoles, ctrl.getBarReportHandler);

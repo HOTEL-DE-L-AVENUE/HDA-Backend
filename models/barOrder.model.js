@@ -1553,9 +1553,20 @@ async function updateBarOrderStatus(id, statut, moyenPaiement, actor = null) {
     );
     if (!orders.length) return null;
 
-    const currentStatus = orders[0].statut;
-    if (String(currentStatus).toUpperCase() === statut) {
+    const currentStatus = String(orders[0].statut || '')
+      .trim()
+      .normalize('NFD')
+      .replace(/[\u0300-\u036f]/g, '')
+      .toUpperCase()
+      .replace(/[\s-]+/g, '_');
+    if (currentStatus === statut) {
       return { id: Number(id), statut, already_started: true };
+    }
+    // Another cashier/hostess may have started or advanced the same order
+    // while this screen still showed it as pending. Treat a stale start click
+    // as successful and let the client refresh the authoritative status.
+    if (statut === 'EN_PREPARATION' && ['PRETE', 'SERVIE'].includes(currentStatus)) {
+      return { id: Number(id), statut: currentStatus, already_started: true };
     }
     if (role && statut === 'EN_PREPARATION' && !isPreparationRole) {
       throw ApiError.forbidden('Votre rôle ne peut pas démarrer cette commande.');
